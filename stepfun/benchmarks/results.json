@@ -1,0 +1,166 @@
+{
+  "meta": {
+    "project": "600073 阶跃星辰 · 端侧 AI 推理性能优化与 seekdb 混合检索",
+    "generated_at": "2026-10-26T15:45:00Z",
+    "policy": "题面 §3.2：固定设备/浏览器/语料/查询集；体积按 onnx 实际文件字节；质量用 Recall@K/nDCG@K；分阶段计时；首次与预热后分开；重复测量取中位数，不只报最快一次。",
+    "status_legend": {
+      "measured": "本次真实实测，含原始样本文件",
+      "pending": "本开发环境无法测量（无带 GPU 的浏览器），已写明测量方法与填写位置"
+    },
+    "data_source_files": [
+      "benchmarks/results_seekdb.json（scripts/bench.mjs 原始输出）",
+      "benchmarks/eval_result_or_hash.json（scripts/eval.mjs，混合检索，hash 链路自检）",
+      "benchmarks/eval_result_vector_only_hash.json（同，纯向量消融）",
+      "benchmarks/eval_queries.json（16 条查询 + 分级相关度）"
+    ]
+  },
+
+  "environment": {
+    "client_machine": {
+      "os": "Windows 11",
+      "node": "v26.5.0",
+      "gpu": "未记录（本次未运行浏览器推理）",
+      "browser": "未运行（Chrome/Edge 实测待补，见 pending.browser）"
+    },
+    "seekdb": {
+      "mode": "server (MySQL 协议)",
+      "endpoint": "107.174.69.137:2881",
+      "database": "stepfun_kb",
+      "collection": "kb_docs",
+      "dimension": 512,
+      "distance": "cosine",
+      "collection_id": "0a6c7cccd15411f1a31cda784151fe20",
+      "index": {
+        "vector": { "type": "hnsw", "lib": "vsag", "m": 16, "ef_construction": 200, "ef_search": 64, "sync_mode": "ASYNC" },
+        "fulltext": { "analyzer": "ik", "ik_mode": "smart" }
+      },
+      "rrf": { "rank_window_size": 60, "rank_constant": 60 },
+      "note": "seekdb 位于远程 VPS，写入/检索延迟包含公网 RTT（约 0.3s/往返），不能与同机部署直接比较"
+    },
+    "corpus": { "documents": 16, "chunks": 17, "chunk_size_chars": 260, "overlap_chars": 40 },
+    "model": {
+      "id": "Xenova/bge-small-zh-v1.5",
+      "url": "https://huggingface.co/Xenova/bge-small-zh-v1.5",
+      "params": "24M",
+      "dimension": 512,
+      "runtime": "@huggingface/transformers 3.7.6 (WebGPU EP / WASM EP)",
+      "query_prefix": "为这个句子生成表示以用于检索相关文章："
+    }
+  },
+
+  "model_volume": {
+    "status": "measured",
+    "metric": "onnx/ 下实际模型文件字节数（不含 tokenizer/config），压缩比 = fp32 体积 / 该精度体积",
+    "source": "https://huggingface.co/api/models/Xenova/bge-small-zh-v1.5/tree/main/onnx?recursive=true",
+    "rows": [
+      { "dtype": "fp32", "file": "onnx/model.onnx", "bytes": 94851877, "MiB": 90.5, "ratio_vs_fp32": 1.0, "note": "量化前基线" },
+      { "dtype": "fp16", "file": "onnx/model_fp16.onnx", "bytes": 47497427, "MiB": 45.3, "ratio_vs_fp32": 2.0, "note": "半精度，几乎无损" },
+      { "dtype": "q8", "file": "onnx/model_quantized.onnx", "bytes": 24010842, "MiB": 22.9, "ratio_vs_fp32": 3.95, "note": "INT8，体积最小，默认精度" },
+      { "dtype": "uint8", "file": "onnx/model_uint8.onnx", "bytes": 23903404, "MiB": 22.8, "ratio_vs_fp32": 3.97, "note": "备选" }
+    ]
+  },
+
+  "retrieval_quality": {
+    "method": "scripts/eval.mjs：同一 16 条评测 query、同一 K=10；doc 级指标按 doc_id 去重；nDCG 分级相关度 rel∈{0,1,2}，增益 2^rel-1，折扣 1/log2(i+1)；重复 3 次取中位数。",
+    "status": "partial",
+    "measured_link_check": {
+      "status": "measured（仅验证链路，不代表模型质量）",
+      "embedder": "offline-hash（非模型）",
+      "hybrid_or": { "recall@10": 1.0, "ndcg@10": 0.916, "mrr": 0.891, "by_type": { "keyword_ndcg": 0.991, "semantic_ndcg": 0.838, "mixed_ndcg": 1.0 } },
+      "vector_only": { "recall@10": 1.0, "ndcg@10": 0.861, "mrr": 0.83, "by_type": { "keyword_ndcg": 0.924, "semantic_ndcg": 0.78, "mixed_ndcg": 1.0 } },
+      "observation": "同一查询集下混合检索 nDCG@10 提升 0.055、MRR 提升 0.061，说明全文路确实补充了向量路漏掉的命中；该结论与 embedder 是否真实模型无关（检索链路一致）。"
+    },
+    "model_rows": [
+      { "dtype": "fp32", "device": "wasm", "status": "pending", "how": "页面 dtype=fp32、后端=wasm，导入后 node scripts/eval.mjs --vectors qvec_fp32.json --k 10" },
+      { "dtype": "fp16", "device": "webgpu", "status": "pending", "how": "页面 dtype=fp16、后端=webgpu（不支持时自动降级 wasm），同样导出 query 向量后跑 eval" },
+      { "dtype": "q8", "device": "wasm", "status": "pending", "how": "页面 dtype=q8、后端=wasm" }
+    ]
+  },
+
+  "stage_timing_seekdb": {
+    "status": "measured",
+    "source": "scripts/bench.mjs --runs 3（远程 seekdb，Windows 客户端）",
+    "write_17_chunks": { "runs_ms": [1586.32, 496.0, 289.95], "median_ms": 496.0, "p95_ms": 1586.32, "per_chunk_ms_median": 29.18, "note": "run#1 含建库/建集合与连接预热；预热后中位数 496ms" },
+    "refresh_index": { "runs_ms": [817.66, 507.11, 598.01], "median_ms": 598.01, "p95_ms": 817.66 },
+    "hybrid_search": { "samples": 48, "median_ms": 1703.69, "p95_ms": 2898.42, "min_ms": 1128.27, "max_ms": 4455.56, "note": "远程 RTT 主导；16 条 query × 3 轮" },
+    "vector_only_search": { "samples": 15, "median_ms": 1339.67, "note": "ftMode=off 消融，少一次全文匹配" },
+    "explain_sql_available": true,
+    "note_on_first_vs_warm": "首次（冷连接、首次建集合）明显慢：write 1586ms / refresh 818ms；预热后 write 496ms / refresh 598ms。报表已分开。"
+  },
+
+  "stage_timing_browser": {
+    "status": "pending",
+    "reason": "本次开发环境未启动带 GPU 的 Chrome/Edge；页面已内建分阶段计时面板（首次/预热分开、逐批记录），评审可在目标机器上直接读取。",
+    "fields": [
+      "model_download_ms（含权重下载；Network 面板可去掉缓存测首次）",
+      "model_load_ms（pipeline 建立会话）",
+      "embed_docs_ms + texts_per_sec + per_batch_ms[]（batch=1/4/8/16/32）",
+      "write_ms / refresh_ms（服务端计时，页面展示）",
+      "query_embed_ms（查询向量化）",
+      "seekdb_search_ms（BFF 内计时）",
+      "e2e_query_ms（点击检索 → 结果渲染）"
+    ]
+  },
+
+  "official_table": {
+    "description": "按题面 §3.2 建议表格填写；measured 为本次实测，pending 为待浏览器实测",
+    "columns": ["配置", "模型体积", "向量化吞吐", "seekdb 检索延迟", "端到端查询延迟", "检索质量"],
+    "rows": [
+      {
+        "配置": "量化前基线 fp32 + WASM",
+        "模型体积": "90.5 MiB (94,851,877 B) [measured]",
+        "向量化吞吐": "pending（页面 batch 可调，记录 texts/sec）",
+        "seekdb 检索延迟": "~1.70 s 中位（远程 VPS，含 RTT）[measured]",
+        "端到端查询延迟": "pending",
+        "检索质量": "Recall@10 / nDCG@10 / MRR pending；链路自检 nDCG@10=0.861（纯向量）/0.916（混合）[hash]"
+      },
+      {
+        "配置": "INT8(q8) + WebGPU（不支持的算子回退 CPU）",
+        "模型体积": "22.9 MiB (24,010,842 B) · 3.95× [measured]",
+        "向量化吞吐": "pending",
+        "seekdb 检索延迟": "~1.70 s 中位（与精度无关，取决于数据层）[measured]",
+        "端到端查询延迟": "pending",
+        "检索质量": "pending"
+      },
+      {
+        "配置": "FP16 + WebGPU（推荐组合）",
+        "模型体积": "45.3 MiB (47,497,427 B) · 2.00× [measured]",
+        "向量化吞吐": "pending",
+        "seekdb 检索延迟": "~1.70 s 中位 [measured]",
+        "端到端查询延迟": "pending",
+        "检索质量": "pending"
+      },
+      {
+        "配置": "INT8(q8) + WASM（无 WebGPU 降级路径）",
+        "模型体积": "22.9 MiB · 3.95× [measured]",
+        "向量化吞吐": "pending（预期低于 WebGPU，页面会显示「已降级」）",
+        "seekdb 检索延迟": "~1.70 s 中位 [measured]",
+        "端到端查询延迟": "pending",
+        "检索质量": "pending"
+      }
+    ]
+  },
+
+  "optimizations": [
+    { "item": "embedding 批处理", "setting": "batch 1/4/8/16/32", "status": "pending", "metric": "texts_per_sec、per_batch_ms" },
+    { "item": "模型精度量化", "setting": "fp32 → fp16 → q8", "status": "measured(体积) / pending(吞吐)", "metric": "体积 90.5→45.3→22.9 MiB；3.95× 压缩" },
+    { "item": "索引刷新策略", "setting": "整批刷新 vs 逐条刷新 vs 关闭", "status": "measured(整批)", "metric": "refresh_index 中位 598ms；整批一次 vs 逐条 17 次" },
+    { "item": "候选窗口", "setting": "candidateLimit 50（默认）", "status": "measured", "metric": "混合 1703.69ms vs 纯向量 1339.67ms 中位" },
+    { "item": "推理后端降级", "setting": "webgpu → wasm", "status": "pending(浏览器)", "metric": "device 徽标 + fallbackReason + 单条延迟" }
+  ],
+
+  "pending": {
+    "browser": "在 Chrome/Edge 最新版上按 benchmarks/bench_plan.md §3 跑 batch×dtype×device 组合，把 7 个阶段耗时填入本文件 official_table 与 stage_timing_browser",
+    "quality": "用真实模型导出 query 向量（格式 {queryEmbeddings:{query:[...]}}）后跑 scripts/eval.mjs --vectors，替换 retrieval_quality.model_rows",
+    "local_seekdb": "把 seekdb 与本机同机部署再测一轮，用于区分网络 RTT 与数据库真实耗时"
+  },
+
+  "how_to_reproduce": [
+    "npm install",
+    "node scripts/smoke.mjs --full   # 数据层自检（含写入/刷新/混合检索/SQL 取证）",
+    "node scripts/import.mjs         # 灌入 16 篇示例语料",
+    "node scripts/eval.mjs --k 10    # Recall@10 / nDCG@10 / MRR",
+    "node scripts/bench.mjs --runs 5 # 写入/刷新/检索 中位数与 p95",
+    "npm start 后浏览器打开 http://127.0.0.1:8787 测浏览器侧各阶段"
+  ]
+}

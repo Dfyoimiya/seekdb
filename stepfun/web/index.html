@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>端侧推理 × seekdb 混合检索 · 迷你知识库</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>端侧推理 × seekdb 混合检索</h1>
+      <p class="sub">600073 阶跃星辰 · 浏览器本地向量化 + seekdb 向量/全文 RRF 融合迷你知识库</p>
+    </div>
+    <div class="badges" id="badges">
+      <span id="badge-device" class="badge badge-pending" title="当前推理后端（WebGPU / WASM）">后端：探测中…</span>
+      <span id="badge-dtype" class="badge badge-pending" title="当前模型精度">精度：—</span>
+      <span id="badge-model" class="badge badge-pending" title="来源 Hugging Face 的开源 ONNX 模型">模型：—</span>
+      <span id="badge-db" class="badge badge-pending" title="seekdb 数据层（经 Node BFF 访问）">seekdb：连接中…</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- ── 左：导入 / 推理配置 ───────────────────────────── -->
+    <section class="panel">
+      <h2><span class="step">1</span> 导入语料 <small>（向量化在浏览器本地完成）</small></h2>
+
+      <div class="controls">
+        <label>推理后端
+          <select id="device-select">
+            <option value="auto">auto（优先 WebGPU）</option>
+            <option value="webgpu">webgpu</option>
+            <option value="wasm">wasm</option>
+          </select>
+        </label>
+        <label>精度 dtype
+          <select id="dtype-select">
+            <option value="auto">auto（WebGPU→fp16 / WASM→q8）</option>
+            <option value="fp32">fp32（基线）</option>
+            <option value="fp16">fp16</option>
+            <option value="q8">q8 / INT8</option>
+          </select>
+        </label>
+        <label>批大小 batch
+          <select id="batch-select">
+            <option value="1">1</option>
+            <option value="4">4</option>
+            <option value="8" selected>8</option>
+            <option value="16">16</option>
+            <option value="32">32</option>
+          </select>
+        </label>
+        <button id="btn-reload" class="ghost" title="按当前后端/精度重新加载模型">重新加载模型</button>
+      </div>
+
+      <div class="actions">
+        <button id="btn-corpus" class="primary">导入示例语料（16 篇）</button>
+        <label class="file-btn">选择 .md / .txt
+          <input id="file-input" type="file" accept=".md,.txt,.json" multiple hidden />
+        </label>
+        <button id="btn-refresh" class="ghost">刷新索引 refresh_index()</button>
+        <button id="btn-stats" class="ghost">集合统计</button>
+        <button id="btn-reset" class="ghost danger">清空集合</button>
+      </div>
+
+      <textarea id="manual-text" rows="4"
+        placeholder="也可以直接粘贴文本，空行分隔多篇，点下面按钮导入…"></textarea>
+      <button id="btn-manual" class="ghost">导入粘贴内容</button>
+
+      <div class="progress"><div id="import-bar"></div></div>
+      <p id="import-status" class="muted">尚未导入。点击「导入示例语料」开始。</p>
+
+      <details class="fold">
+        <summary>分阶段耗时（导入：模型加载 / 向量化 / 写入 / 索引刷新）</summary>
+        <pre id="import-timing">—</pre>
+      </details>
+      <details class="fold">
+        <summary>集合与索引状态</summary>
+        <pre id="kb-status">—</pre>
+      </details>
+    </section>
+
+    <!-- ── 右：检索 ─────────────────────────────────────── -->
+    <section class="panel">
+      <h2><span class="step">2</span> 混合检索 <small>（融合在 seekdb 内完成）</small></h2>
+
+      <form id="search-form" class="searchform">
+        <input id="query" type="text" autocomplete="off"
+          placeholder="输入查询，例如：怎样让新导入的文档马上能被搜到？" />
+        <label class="inline">TopK
+          <select id="topk">
+            <option>5</option>
+            <option selected>10</option>
+            <option>20</option>
+          </select>
+        </label>
+        <label class="inline">全文路
+          <select id="ftmode">
+            <option value="or" selected>OR（默认）</option>
+            <option value="and">AND</option>
+            <option value="raw">raw query_string</option>
+            <option value="off">关闭（纯向量）</option>
+          </select>
+        </label>
+        <button type="submit" class="primary">检索</button>
+      </form>
+
+      <p id="search-meta" class="muted">支持「关键词型」与「语义型」查询：前者靠全文路，后者靠向量路，RRF 负责融合。</p>
+      <ol id="hits" class="hits"></ol>
+
+      <details class="fold">
+        <summary>检索参数与阶段耗时（查询向量化 / seekdb 检索 / 端到端）</summary>
+        <pre id="search-timing">—</pre>
+      </details>
+      <details class="fold" id="sql-fold">
+        <summary>seekdb 实际生成的混合检索 SQL（证明融合在 DB 内）</summary>
+        <pre id="sql-content">—</pre>
+      </details>
+    </section>
+  </main>
+
+  <footer>
+    <span>推理：Transformers.js v3 (ONNX Runtime Web) · 模型在浏览器本地执行，无云端推理 API</span>
+    <span>存储/检索：seekdb（MySQL 协议 2881，经 Node BFF 转发）· 仅调一次 hybridSearch，客户端不做两路拼合</span>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

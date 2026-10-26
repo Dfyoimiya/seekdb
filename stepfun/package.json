@@ -1,0 +1,20 @@
+{
+  "name": "stepfun-edge-kb",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "600073 阶跃星辰 · 端侧 AI 推理性能优化与 seekdb 混合检索 —— 浏览器本地向量化 + seekdb 向量/全文混合检索迷你知识库",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "import": "node scripts/import.mjs",
+    "eval": "node scripts/eval.mjs",
+    "bench": "node scripts/bench.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "seekdb": "^1.4.0"
+  }
+}

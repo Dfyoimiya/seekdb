@@ -1,0 +1,11 @@
+# 依赖与运行产物
+node_modules/
+npm-debug.log*
+
+# 浏览器本地模型缓存（若把模型放到 web/models/ 下）
+web/models/
+web/vendor/
+
+# 运行日志
+*.log
+.seekdb*

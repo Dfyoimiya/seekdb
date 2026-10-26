@@ -1,0 +1,28 @@
+{
+  "meta": {
+    "name": "stepfun-kb 中文评测集",
+    "version": "1.0",
+    "docs": 16,
+    "relevance": "graded：2=直接回答该问题，1=部分相关（提供背景/相邻主题），0=不相关",
+    "note": "同一评测集必须用于量化前后对比；query 与语料均为本仓库自带，可完全复现。",
+    "k_values": [1, 3, 5, 10]
+  },
+  "queries": [
+    { "id": "q01", "type": "keyword", "query": "HNSW 的 ef_search 参数调大会怎样", "graded": { "kb-03": 2 } },
+    { "id": "q02", "type": "keyword", "query": "RRF 的 rank constant 默认取多少", "graded": { "kb-05": 2 } },
+    { "id": "q03", "type": "keyword", "query": "ik 分词器 smart 与 max_word 粒度", "graded": { "kb-06": 2 } },
+    { "id": "q04", "type": "keyword", "query": "COOP COEP 响应头有什么用", "graded": { "kb-12": 2 } },
+    { "id": "q05", "type": "keyword", "query": "refresh_index 与 syncMode async", "graded": { "kb-15": 2, "kb-02": 1 } },
+    { "id": "q06", "type": "keyword", "query": "Recall@K nDCG@K MRR 区别", "graded": { "kb-13": 2 } },
+    { "id": "q07", "type": "semantic", "query": "怎么让刚导入的文档立刻能搜到", "graded": { "kb-15": 2, "kb-05": 1 } },
+    { "id": "q08", "type": "semantic", "query": "怎样判断检索结果排序质量好不好", "graded": { "kb-13": 2 } },
+    { "id": "q09", "type": "semantic", "query": "在浏览器里跑模型对隐私有什么好处", "graded": { "kb-16": 2, "kb-10": 1 } },
+    { "id": "q10", "type": "semantic", "query": "长文章要切成多长的段落才不容易丢信息", "graded": { "kb-14": 2 } },
+    { "id": "q11", "type": "semantic", "query": "把浮点权重压成 8 位整数会损失精度吗", "graded": { "kb-09": 2 } },
+    { "id": "q12", "type": "semantic", "query": "没有独立显卡时靠什么加速矩阵乘法", "graded": { "kb-12": 2, "kb-10": 1 } },
+    { "id": "q13", "type": "semantic", "query": "多个副本之间怎么保证数据不丢", "graded": { "kb-01": 2 } },
+    { "id": "q14", "type": "semantic", "query": "为什么两路检索的分数不能直接相加", "graded": { "kb-05": 2 } },
+    { "id": "q15", "type": "mixed", "query": "向量数据库如何同时做关键词和语义检索", "graded": { "kb-02": 2, "kb-05": 2 } },
+    { "id": "q16", "type": "mixed", "query": "WebGPU 不可用时怎么降级并提示用户", "graded": { "kb-10": 2, "kb-11": 1 } }
+  ]
+}
