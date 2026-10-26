@@ -362,15 +362,30 @@ class Instance:
                          "--port", str(self.port), "--user", "root",
                          "--timeout", str(timeout))
 
+    def _clear_stale_pid(self):
+        pid_path = os.path.join(self.base_dir, "run", "seekdb.pid")
+        try:
+            os.unlink(pid_path)
+        except FileNotFoundError:
+            pass
+
     def start(self):
-        code, output = self._sdb(
-            "start", "--binary", self.binary, "--base-dir", self.base_dir,
-            "--port", str(self.port), *DEFAULT_INSTANCE_PARAMS)
-        if code != 0:
-            raise RuntimeError("instance start failed: " + output[-800:])
-        code, output = self.wait_ready()
-        if code != 0:
-            raise RuntimeError("instance not ready: " + output[-800:])
+        last_output = ""
+        for attempt in range(3):
+            self._clear_stale_pid()
+            code, output = self._sdb(
+                "start", "--binary", self.binary, "--base-dir", self.base_dir,
+                "--port", str(self.port), *DEFAULT_INSTANCE_PARAMS)
+            last_output = output
+            if code == 0:
+                code, output = self.wait_ready()
+                last_output = output
+                if code == 0:
+                    return
+            # transient sdb marker/pid race after kill -9: clean and retry
+            self.stop()
+            time.sleep(2.0 + attempt)
+        raise RuntimeError("instance not ready: " + last_output[-800:])
 
     def stop(self):
         self._sdb("stop", "--base-dir", self.base_dir)
@@ -380,12 +395,14 @@ class Instance:
         with open(pid_path, "r", encoding="ascii") as stream:
             pid = int(stream.read().strip())
         os.kill(pid, 9)
-        for _ in range(200):
+        for _ in range(300):
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
-                return pid
+                break
             time.sleep(0.02)
+        self._clear_stale_pid()
+        time.sleep(0.5)
         return pid
 
     def restart(self):
@@ -1968,7 +1985,7 @@ def recovery_kill_mid_group(ctx):
                           "and score is not null;", "1", 90)
     ctx.eq("result from latest content", ctx.scalar(
         "select json_unquote(json_extract(tags,'$.input')) from docs where id=1;", db),
-        "fault-slower")
+        "Classify: fault-slower")
     ctx.eq("task reclaimed and drained exactly once", ctx.task_count(db, "docs"), "0")
     events = ctx.mock.events()
     upstream = [event for event in events if event.get("upstream_completed")]

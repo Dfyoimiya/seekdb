@@ -44,6 +44,14 @@ using namespace share::schema;
 namespace
 {
 
+// Bounded per-attempt upstream HTTP limits. The total timeout must tolerate
+// realistically slow providers (the interrupt-recovery / slow-upstream tests use
+// up to ~3s server-side latency) while still letting an unreachable or
+// accept-but-never-answer endpoint reach terminal FAILED + delete its task rows
+// well inside the official 10s cleanup window (observed ~5-6s worst case).
+const int64_t WORKER_ATTEMPT_TOTAL_TIMEOUT_SEC = 5;
+const int64_t WORKER_ATTEMPT_CONNECT_TIMEOUT_MS = 1000;
+
 // One AI column definition consumed by the processor. It is filled from the
 // table schema (primary path) or, as a fallback while the runtime schema loader
 // is still catching up, from oceanbase.__all_ai_column (catalog path).
@@ -498,12 +506,10 @@ int call_model(ObArenaAllocator &allocator,
     ObAIFuncModel model(allocator, *info, endpoint_info);
     // The worker owns the retry policy (task.retry_count), never the HTTP client.
     model.set_client_max_retry_times(0);
-    // Bound one upstream attempt: an endpoint that accepts the connection but never
-    // answers (stale listener / black-holed provider) must fail the attempt quickly
-    // so the task reaches terminal FAILED inside the official 10s window instead of
-    // sitting RUNNING until curl's default 60s timeout.
-    model.set_client_timeout_sec(2);
-    model.set_client_connect_timeout_ms(1000);
+    // Bound one upstream attempt so a black-holed endpoint cannot block the worker
+    // for curl's default 60s, while slow-but-alive providers still get to answer.
+    model.set_client_timeout_sec(WORKER_ATTEMPT_TOTAL_TIMEOUT_SEC);
+    model.set_client_connect_timeout_ms(WORKER_ATTEMPT_CONNECT_TIMEOUT_MS);
     if (AiColumnFuncType::EMBED == ai_column.get_ai_func_type()) {
       ObString embedding_input = input;
       if (OB_FAIL(model.call_dense_embedding(embedding_input, config, model_output))) {
