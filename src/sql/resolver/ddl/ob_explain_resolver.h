@@ -19,6 +19,7 @@
 #include "sql/resolver/dml/ob_select_stmt.h"
 #include "sql/resolver/dml/ob_dml_resolver.h"
 #include "sql/resolver/ddl/ob_explain_stmt.h"
+#include "lib/string/ob_sql_string.h"
 
 namespace oceanbase
 {
@@ -45,6 +46,24 @@ namespace sql
       UNUSED(order_item);
       return common::OB_SUCCESS;
     }
+  };
+
+  /**
+   * Resolver for DuckDB-style `DESCRIBE SELECT ...` schema introspection.
+   * The inner select is resolved first (file-table schema inference happens there), then the
+   * statement is rewritten into a literal SELECT producing exactly the 6 columns
+   * column_name / column_type / `null` / `key` / `default` / `extra`.
+   * `EXPLAIN SELECT ...` keeps using ObExplainResolver and its output is unchanged.
+   */
+  class ObDescribeSelectResolver : public ObStmtResolver
+  {
+  public:
+    explicit ObDescribeSelectResolver(ObResolverParams &params)
+      : ObStmtResolver(params) {}
+    virtual ~ObDescribeSelectResolver() {}
+    virtual int resolve(const ParseNode &parse_tree);
+  private:
+    int build_describe_select_sql(ObSelectStmt &inner_stmt, common::ObSqlString &sql);
   };
 
 }

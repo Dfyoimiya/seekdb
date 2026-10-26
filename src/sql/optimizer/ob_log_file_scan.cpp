@@ -11,6 +11,44 @@ namespace oceanbase
 {
 namespace sql
 {
+
+namespace
+{
+// Name of the user facing read function, for EXPLAIN only.
+const char *file_scan_function_name(const ObFileTableDef &def)
+{
+  const char *name = "read_file";
+  if (ObFileTableKind::GLOB == def.kind_) {
+    name = "glob";
+  } else if (ObFileTableKind::LIST == def.kind_) {
+    name = "file_list";
+  } else if (ObFileTableKind::SCHEMA == def.kind_) {
+    name = "file_schema";
+  } else {
+    switch (def.format_) {
+      case ObFileFormat::CSV: name = "read_csv"; break;
+      case ObFileFormat::JSONL: name = "read_json"; break;
+      case ObFileFormat::PARQUET: name = "read_parquet"; break;
+      default: name = "read_file"; break;
+    }
+  }
+  return name;
+}
+
+const char *file_scan_format_name(const ObFileFormat format)
+{
+  const char *name = "unknown";
+  switch (format) {
+    case ObFileFormat::AUTO: name = "auto"; break;
+    case ObFileFormat::CSV: name = "csv"; break;
+    case ObFileFormat::JSONL: name = "jsonl"; break;
+    case ObFileFormat::PARQUET: name = "parquet"; break;
+    default: break;
+  }
+  return name;
+}
+} // anonymous namespace
+
 int ObLogFileScan::generate_access_exprs()
 {
   int ret = OB_SUCCESS;
@@ -18,6 +56,9 @@ int ObLogFileScan::generate_access_exprs()
   if (OB_ISNULL(stmt)) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("statement is null", K(ret));
+  } else {
+    // get_op_exprs() may be invoked more than once while the plan is built; never duplicate.
+    access_exprs_.reuse();
   }
   for (int64_t i = 0; OB_SUCC(ret) && i < stmt->get_column_size(); ++i) {
     const ColumnItem *column = stmt->get_column_item(i);
@@ -49,6 +90,12 @@ int ObLogFileScan::get_op_exprs(ObIArray<ObRawExpr *> &all_exprs)
 int ObLogFileScan::allocate_expr_post(ObAllocExprContext &ctx)
 {
   int ret = OB_SUCCESS;
+  if (access_exprs_.empty() && OB_NOT_NULL(get_stmt())
+      && get_stmt()->get_column_size() > 0) {
+    if (OB_FAIL(generate_access_exprs())) {
+      LOG_WARN("failed to generate file access exprs", K(ret));
+    }
+  }
   for (int64_t i = 0; OB_SUCC(ret) && i < access_exprs_.count(); ++i) {
     ObRawExpr *expr = access_exprs_.at(i);
     if (OB_FAIL(mark_expr_produced(expr, branch_id_, id_, ctx))) {
@@ -73,10 +120,34 @@ int ObLogFileScan::get_plan_item_info(PlanText &plan_text, ObSqlPlanItem &plan_i
                      plan_item.object_alias_, plan_item.object_alias_len_);
     BUF_PRINT_STR("FILE SCAN", plan_item.object_type_, plan_item.object_type_len_);
     if (OB_NOT_NULL(file_table_def_)) {
-      BUF_PRINT_OB_STR(file_table_def_->canonical_path_.ptr(),
-                       file_table_def_->canonical_path_.length(),
-                       plan_item.special_predicates_,
-                       plan_item.special_predicates_len_);
+      const ObFileTableDef &def = *file_table_def_;
+      const char *path = def.canonical_path_.empty() ? "" : def.canonical_path_.ptr();
+      BEGIN_BUF_PRINT;
+      // Keep the whole description on one line, e.g.
+      //   read_csv('/data/t.csv', format=csv, header=true, delimiter=',', quote='"', escape='"')
+      // GLOB only has a pattern, so the CSV-only options are skipped there.
+      if (OB_FAIL(BUF_PRINTF("%s('%.*s'", file_scan_function_name(def),
+                             def.canonical_path_.length(), path))) {
+      } else if (ObFileTableKind::GLOB != def.kind_
+                 && OB_FAIL(BUF_PRINTF(", format=%s", file_scan_format_name(def.format_)))) {
+      } else if (ObFileTableKind::SCAN == def.kind_ && ObFileFormat::CSV == def.format_) {
+        if (OB_FAIL(BUF_PRINTF(", header=%s, delimiter='%c', quote='%c', escape='%c'",
+                               def.options_.header_ ? "true" : "false",
+                               def.options_.delimiter_, def.options_.quote_,
+                               def.options_.escape_))) {
+        } else if (def.options_.all_varchar_
+                   && OB_FAIL(BUF_PRINTF(", all_varchar=true"))) {
+        } else if (!def.options_.null_str_.empty()
+                   && OB_FAIL(BUF_PRINTF(", nullstr='%.*s'",
+                                         def.options_.null_str_.length(),
+                                         def.options_.null_str_.ptr()))) {
+        }
+      }
+      if (OB_SUCC(ret) && OB_FAIL(BUF_PRINTF(")"))) {
+        LOG_WARN("failed to print file scan option summary", K(ret));
+      }
+      END_BUF_PRINT(plan_item.special_predicates_,
+                    plan_item.special_predicates_len_);
     }
   }
   return ret;

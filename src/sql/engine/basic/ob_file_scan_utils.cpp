@@ -33,6 +33,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <glob.h>
+#endif
 
 #ifdef _WIN32
 #include <direct.h>
@@ -157,6 +160,7 @@ struct SchemaCacheEntry
 {
   std::string path_;
   ObFileFormat format_;
+  std::string options_key_;
   uint64_t device_;
   uint64_t inode_;
   int64_t size_;
@@ -165,10 +169,32 @@ struct SchemaCacheEntry
   int64_t row_count_;
 };
 
+// Options participate in the schema cache key: the same file inferred with different
+// read options yields different schemas.
+std::string make_options_key(const ObFileScanOptions &options)
+{
+  std::string key;
+  key.reserve(64 + options.null_str_.length());
+  key.append(std::to_string(options.header_));
+  key.push_back('\x1f');
+  key.push_back(options.delimiter_);
+  key.push_back(options.quote_);
+  key.push_back(options.escape_);
+  key.append(std::to_string(options.all_varchar_));
+  key.push_back('\x1f');
+  if (!options.null_str_.empty()) {
+    key.append(options.null_str_.ptr(), static_cast<size_t>(options.null_str_.length()));
+  }
+  key.push_back('\x1f');
+  key.append(std::to_string(options.sample_size_));
+  return key;
+}
+
 class SchemaCache
 {
 public:
   bool get(const std::string &path, const ObFileFormat format,
+           const std::string &options_key,
            const uint64_t device, const uint64_t inode,
            const int64_t size, const int64_t mtime_ns,
            std::vector<ObFileColumnSchema> &columns, int64_t &row_count)
@@ -177,6 +203,7 @@ public:
     std::lock_guard<std::mutex> guard(lock_);
     for (auto it = entries_.begin(); !found && it != entries_.end(); ++it) {
       if (it->path_ == path && it->format_ == format
+          && it->options_key_ == options_key
           && it->device_ == device && it->inode_ == inode
           && it->size_ == size && it->mtime_ns_ == mtime_ns) {
         columns = it->columns_;
@@ -189,6 +216,7 @@ public:
   }
 
   void put(const std::string &path, const ObFileFormat format,
+           const std::string &options_key,
            const uint64_t device, const uint64_t inode,
            const int64_t size, const int64_t mtime_ns,
            const std::vector<ObFileColumnSchema> &columns, const int64_t row_count)
@@ -196,6 +224,7 @@ public:
     SchemaCacheEntry entry;
     entry.path_ = path;
     entry.format_ = format;
+    entry.options_key_ = options_key;
     entry.device_ = device;
     entry.inode_ = inode;
     entry.size_ = size;
@@ -205,6 +234,7 @@ public:
     std::lock_guard<std::mutex> guard(lock_);
     for (auto it = entries_.begin(); it != entries_.end();) {
       if (it->path_ == path && it->format_ == format
+          && it->options_key_ == options_key
           && it->device_ == device && it->inode_ == inode
           && it->size_ == size && it->mtime_ns_ == mtime_ns) {
         it = entries_.erase(it);
@@ -277,16 +307,64 @@ bool is_blank_line(const std::string &line)
   return blank;
 }
 
-int read_csv_record(std::istream &stream, std::vector<std::string> &fields, bool &has_record)
+// Validates read options that only affect CSV parsing and enforces the competition
+// sample_size contract (full-file inference only).
+int validate_scan_options(const ObFileScanOptions &options)
+{
+  int ret = OB_SUCCESS;
+  if (-1 != options.sample_size_) {
+    ret = OB_NOT_SUPPORTED;
+    LOG_WARN("file scan only supports sample_size = -1 (full file inference)", K(ret),
+             K(options.sample_size_));
+  } else if ('\0' == options.delimiter_ || '\n' == options.delimiter_
+             || '\r' == options.delimiter_) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid csv delimiter", K(ret), "delimiter", static_cast<int>(options.delimiter_));
+  } else if (options.delimiter_ == options.quote_
+             || options.delimiter_ == options.escape_) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("csv delimiter must differ from quote/escape", K(ret), K(options));
+  }
+  return ret;
+}
+
+// Streaming CSV record reader.
+//   * delimiter_/quote_/escape_ come from the read options;
+//   * escape == quote means RFC4180 doubled quotes ("" inside a quoted field);
+//   * a different escape char means backslash style escaping;
+//   * `quoted_flags` (optional) reports, per field, whether it was a quoted field so the
+//     caller can distinguish NULL (unquoted empty / nullstr token) from a quoted "".
+int read_csv_record(std::istream &stream,
+                    const ObFileScanOptions &options,
+                    std::vector<std::string> &fields,
+                    std::vector<bool> *quoted_flags,
+                    bool &has_record)
 {
   int ret = OB_SUCCESS;
   fields.clear();
+  if (OB_NOT_NULL(quoted_flags)) {
+    quoted_flags->clear();
+  }
   has_record = false;
+  const char delimiter = options.delimiter_;
+  const char quote = options.quote_;
+  const char escape = options.escape_;
+  const bool doubled_quote = (escape == quote);
   std::string field;
   bool in_quotes = false;
   bool quoted_field = false;
   bool after_quote = false;
   bool first_char = true;
+  auto push_field = [&]() {
+    fields.push_back(field);
+    if (OB_NOT_NULL(quoted_flags)) {
+      quoted_flags->push_back(quoted_field);
+    }
+    field.clear();
+    quoted_field = false;
+    after_quote = false;
+    first_char = true;
+  };
   while (OB_SUCC(ret)) {
     const int next = stream.get();
     if (std::char_traits<char>::eof() == next) {
@@ -295,7 +373,7 @@ int read_csv_record(std::istream &stream, std::vector<std::string> &fields, bool
       } else if (!has_record && field.empty() && fields.empty()) {
         ret = OB_ITER_END;
       } else {
-        fields.push_back(field);
+        push_field();
         has_record = true;
       }
       break;
@@ -303,58 +381,65 @@ int read_csv_record(std::istream &stream, std::vector<std::string> &fields, bool
     has_record = true;
     const char ch = static_cast<char>(next);
     if (in_quotes) {
-      if ('"' == ch) {
-        if ('"' == stream.peek()) {
-          stream.get();
-          field.push_back('"');
+      if (doubled_quote) {
+        if ('\0' != quote && ch == quote) {
+          if (quote == static_cast<char>(stream.peek())) {
+            stream.get();
+            field.push_back(quote);
+          } else {
+            in_quotes = false;
+            after_quote = true;
+          }
         } else {
-          in_quotes = false;
-          after_quote = true;
+          field.push_back(ch);
         }
+      } else if ('\0' != escape && ch == escape) {
+        const int escaped = stream.get();
+        if (std::char_traits<char>::eof() == escaped) {
+          ret = OB_INVALID_DATA;
+        } else {
+          field.push_back(static_cast<char>(escaped));
+        }
+      } else if ('\0' != quote && ch == quote) {
+        in_quotes = false;
+        after_quote = true;
       } else {
         field.push_back(ch);
-        if (field.length() > static_cast<size_t>(MAX_FIELD_SIZE)) {
-          ret = OB_SIZE_OVERFLOW;
-        }
+      }
+      if (OB_SUCC(ret) && field.length() > static_cast<size_t>(MAX_FIELD_SIZE)) {
+        ret = OB_SIZE_OVERFLOW;
       }
     } else if (after_quote) {
-      if (',' == ch) {
-        fields.push_back(field);
-        field.clear();
-        quoted_field = false;
-        after_quote = false;
-        first_char = true;
+      if (ch == delimiter) {
+        push_field();
       } else if ('\n' == ch) {
-        fields.push_back(field);
+        push_field();
         break;
       } else if ('\r' == ch) {
         if ('\n' == stream.peek()) {
           stream.get();
         }
-        fields.push_back(field);
+        push_field();
         break;
       } else {
         ret = OB_INVALID_DATA;
       }
-    } else if (first_char && '"' == ch) {
+    } else if (first_char && '\0' != quote && ch == quote) {
       in_quotes = true;
       quoted_field = true;
       first_char = false;
-    } else if (',' == ch) {
-      fields.push_back(field);
-      field.clear();
-      quoted_field = false;
-      first_char = true;
+    } else if (ch == delimiter) {
+      push_field();
     } else if ('\n' == ch) {
-      fields.push_back(field);
+      push_field();
       break;
     } else if ('\r' == ch) {
       if ('\n' == stream.peek()) {
         stream.get();
       }
-      fields.push_back(field);
+      push_field();
       break;
-    } else if ('"' == ch && !quoted_field) {
+    } else if ('\0' != quote && ch == quote && !quoted_field) {
       ret = OB_INVALID_DATA;
     } else {
       field.push_back(ch);
@@ -406,12 +491,36 @@ bool parse_strict_datetime(const std::string &text, int64_t &datetime_value)
   return valid;
 }
 
-ParsedValue parse_csv_value(const std::string &text)
+// Parses one CSV field. NULL semantics (competition contract):
+//   * unquoted empty field is NULL when null_str is empty (default);
+//   * with a non-empty null_str, an unquoted field equal to null_str is NULL (an unquoted
+//     empty field then stays an empty string);
+//   * a quoted field is never NULL: `""` is an empty string.
+ParsedValue parse_csv_value(const std::string &text,
+                            const bool quoted,
+                            const ObFileScanOptions &options)
 {
   ParsedValue value;
+  bool is_null = false;
+  if (!quoted) {
+    if (options.null_str_.empty()) {
+      is_null = text.empty();
+    } else {
+      const int64_t null_str_length = static_cast<int64_t>(options.null_str_.length());
+      is_null = static_cast<int64_t>(text.length()) == null_str_length
+          && (0 == null_str_length
+              || 0 == std::memcmp(text.data(), options.null_str_.ptr(),
+                                  static_cast<size_t>(null_str_length)));
+    }
+  }
+  if (is_null) {
+    value.type_ = ObFileColumnType::NULL_TYPE;
+    return value;
+  }
   value.text_ = text;
   if (text.empty()) {
-    value.type_ = ObFileColumnType::NULL_TYPE;
+    // quoted empty string: a non-NULL empty VARCHAR value
+    value.type_ = ObFileColumnType::VARCHAR;
   } else if (ascii_iequal(text, "true") || ascii_iequal(text, "false")) {
     value.type_ = ObFileColumnType::BOOLEAN;
     value.bool_value_ = ascii_iequal(text, "true");
@@ -646,7 +755,44 @@ int convert_value(const ParsedValue &value, const ObFileColumnType target_type, 
   return ret;
 }
 
+// Merges one CSV record into the inference state.
+int append_csv_record(const std::vector<std::string> &fields,
+                      const std::vector<bool> &quoted_flags,
+                      const ObFileScanOptions &options,
+                      std::vector<ObFileColumnSchema> &columns,
+                      int64_t &row_count)
+{
+  int ret = OB_SUCCESS;
+  if (fields.size() > columns.size()) {
+    ret = OB_INVALID_DATA;
+  } else {
+    ++row_count;
+    for (size_t i = 0; OB_SUCC(ret) && i < columns.size(); ++i) {
+      const bool quoted = i < quoted_flags.size() ? quoted_flags[i] : false;
+      const ParsedValue value = i < fields.size()
+          ? parse_csv_value(fields[i], quoted, options) : ParsedValue();
+      columns[i].nullable_ = columns[i].nullable_
+          || ObFileColumnType::NULL_TYPE == value.type_;
+      columns[i].type_ = merge_type(columns[i].type_, value.type_);
+      columns[i].max_length_ = std::max(columns[i].max_length_,
+                                        static_cast<int64_t>(value.text_.length()));
+    }
+  }
+  return ret;
+}
+
+void strip_utf8_bom(std::string &text)
+{
+  if (text.length() >= 3
+      && static_cast<unsigned char>(text[0]) == 0xEF
+      && static_cast<unsigned char>(text[1]) == 0xBB
+      && static_cast<unsigned char>(text[2]) == 0xBF) {
+    text.erase(0, 3);
+  }
+}
+
 int infer_csv_schema(const std::string &path,
+                     const ObFileScanOptions &options,
                      std::vector<ObFileColumnSchema> &columns,
                      int64_t &row_count)
 {
@@ -654,51 +800,71 @@ int infer_csv_schema(const std::string &path,
   std::unique_ptr<std::streambuf> stream_buffer;
   std::unique_ptr<std::istream> stream;
   std::vector<std::string> fields;
+  std::vector<bool> quoted_flags;
   bool has_record = false;
   columns.clear();
   row_count = 0;
-  if (OB_FAIL(open_safe_input_stream(path, stream_buffer, stream))) {
+  if (OB_FAIL(validate_scan_options(options))) {
+    LOG_WARN("invalid csv read options", K(ret), K(options));
+  } else if (OB_FAIL(open_safe_input_stream(path, stream_buffer, stream))) {
     LOG_WARN("failed to safely open csv file", K(ret));
-  } else if (OB_FAIL(read_csv_record(*stream, fields, has_record))) {
-    if (OB_ITER_END == ret) {
-      ret = OB_INVALID_DATA;
-    }
   } else {
-    for (size_t i = 0; i < fields.size(); ++i) {
-      ObFileColumnSchema column;
-      if (0 == i && fields[i].length() >= 3
-          && static_cast<unsigned char>(fields[i][0]) == 0xEF
-          && static_cast<unsigned char>(fields[i][1]) == 0xBB
-          && static_cast<unsigned char>(fields[i][2]) == 0xBF) {
-        fields[i].erase(0, 3);
+    int read_ret = read_csv_record(*stream, options, fields, &quoted_flags, has_record);
+    if (OB_ITER_END == read_ret) {
+      // an empty file can not describe a schema
+      ret = OB_INVALID_DATA;
+      LOG_WARN("csv file is empty", K(ret), KCSTRING(path.c_str()));
+    } else if (OB_FAIL(read_ret)) {
+      ret = read_ret;
+      LOG_WARN("failed to read the first csv record", K(ret), KCSTRING(path.c_str()));
+    } else if (options.header_) {
+      for (size_t i = 0; OB_SUCC(ret) && i < fields.size(); ++i) {
+        if (0 == i) {
+          strip_utf8_bom(fields[i]);
+        }
+        ObFileColumnSchema column;
+        column.source_name_ = fields[i];
+        column.column_name_ = make_unique_column_name(fields[i], static_cast<int64_t>(i),
+                                                      columns);
+        columns.push_back(column);
+        if (columns.size() > static_cast<size_t>(MAX_COLUMN_COUNT)) {
+          ret = OB_SIZE_OVERFLOW;
+        }
       }
-      column.source_name_ = fields[i];
-      column.column_name_ = make_unique_column_name(fields[i], i, columns);
-      columns.push_back(column);
-      if (columns.size() > static_cast<size_t>(MAX_COLUMN_COUNT)) {
-        ret = OB_SIZE_OVERFLOW;
+    } else {
+      // header = false: the first record determines the column count and is data as well
+      for (size_t i = 0; OB_SUCC(ret) && i < fields.size(); ++i) {
+        ObFileColumnSchema column;
+        column.source_name_ = "column" + std::to_string(i);
+        column.column_name_ = column.source_name_;
+        columns.push_back(column);
+        if (columns.size() > static_cast<size_t>(MAX_COLUMN_COUNT)) {
+          ret = OB_SIZE_OVERFLOW;
+        }
+      }
+      if (OB_SUCC(ret)) {
+        ret = append_csv_record(fields, quoted_flags, options, columns, row_count);
       }
     }
   }
   while (OB_SUCC(ret)) {
     fields.clear();
+    quoted_flags.clear();
     has_record = false;
-    ret = read_csv_record(*stream, fields, has_record);
-    if (OB_ITER_END == ret) {
-      ret = OB_SUCCESS;
+    const int read_ret = read_csv_record(*stream, options, fields, &quoted_flags, has_record);
+    if (OB_ITER_END == read_ret) {
       break;
-    } else if (OB_FAIL(ret)) {
-      break;
-    } else if (fields.size() > columns.size()) {
-      ret = OB_INVALID_DATA;
-    } else {
-      ++row_count;
-      for (size_t i = 0; i < columns.size(); ++i) {
-        const ParsedValue value = i < fields.size() ? parse_csv_value(fields[i]) : ParsedValue();
-        columns[i].nullable_ = columns[i].nullable_ || ObFileColumnType::NULL_TYPE == value.type_;
-        columns[i].type_ = merge_type(columns[i].type_, value.type_);
-        columns[i].max_length_ = std::max(columns[i].max_length_, static_cast<int64_t>(value.text_.length()));
-      }
+    } else if (OB_FAIL(read_ret)) {
+      ret = read_ret;
+      LOG_WARN("failed to read csv record", K(ret), KCSTRING(path.c_str()), K(row_count));
+    } else if (OB_FAIL(append_csv_record(fields, quoted_flags, options, columns, row_count))) {
+      LOG_WARN("failed to infer csv record", K(ret), KCSTRING(path.c_str()), K(row_count));
+    }
+  }
+  if (OB_SUCC(ret) && options.all_varchar_) {
+    // all_varchar forces every column to VARCHAR while keeping the observed nullability
+    for (size_t i = 0; i < columns.size(); ++i) {
+      columns[i].type_ = ObFileColumnType::VARCHAR;
     }
   }
   for (size_t i = 0; OB_SUCC(ret) && i < columns.size(); ++i) {
@@ -794,13 +960,19 @@ int ObFileScanUtils::parse_format(const std::string &format_name, ObFileFormat &
     format = ObFileFormat::AUTO;
   } else if (ascii_iequal(format_name, "csv")) {
     format = ObFileFormat::CSV;
-  } else if (ascii_iequal(format_name, "jsonl")) {
+  } else if (ascii_iequal(format_name, "jsonl")
+             || ascii_iequal(format_name, "ndjson")
+             || ascii_iequal(format_name, "newline_delimited")) {
+    // read_json(..., format = 'newline_delimited') / read_ndjson are the same JSONL reader
     format = ObFileFormat::JSONL;
   } else if (ascii_iequal(format_name, "parquet")) {
     format = ObFileFormat::PARQUET;
   } else {
+    // e.g. format = 'json' / 'array': a whole-file JSON array is not supported by this
+    // competition reader; reject deterministically instead of silently mis-parsing.
     format = ObFileFormat::INVALID;
     ret = OB_NOT_SUPPORTED;
+    LOG_WARN("unsupported file format name", K(ret), KCSTRING(format_name.c_str()));
   }
   return ret;
 }
@@ -817,6 +989,111 @@ int ObFileScanUtils::detect_format(const std::string &path, ObFileFormat &format
   } else {
     format = ObFileFormat::INVALID;
     ret = OB_NOT_SUPPORTED;
+  }
+  return ret;
+}
+
+int ObFileScanUtils::canonicalize_glob_pattern(const std::string &pattern,
+                                               std::string &canonical_pattern)
+{
+  int ret = OB_SUCCESS;
+  canonical_pattern.clear();
+  bool absolute = false;
+  if (pattern.empty()) {
+    absolute = false;
+  } else if ('/' == pattern[0]) {
+    absolute = true;
+#ifdef _WIN32
+  } else if (pattern.length() > 2 && std::isalpha(static_cast<unsigned char>(pattern[0]))
+             && ':' == pattern[1]
+             && ('/' == pattern[2] || '\\' == pattern[2])) {
+    absolute = true;
+#endif
+  }
+  if (!absolute) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("glob pattern must be an absolute path", K(ret), KCSTRING(pattern.c_str()));
+  } else {
+    size_t last_sep = std::string::npos;
+    for (size_t i = pattern.length(); i > 0 && std::string::npos == last_sep; --i) {
+      const char ch = pattern[i - 1];
+      if ('/' == ch
+#ifdef _WIN32
+          || '\\' == ch
+#endif
+      ) {
+        last_sep = i - 1;
+      }
+    }
+    if (std::string::npos == last_sep) {
+      ret = OB_INVALID_ARGUMENT;
+      LOG_WARN("glob pattern has no directory part", K(ret), KCSTRING(pattern.c_str()));
+    } else {
+      const std::string directory =
+          (0 == last_sep) ? std::string("/") : pattern.substr(0, last_sep);
+      const std::string filename_pattern = pattern.substr(last_sep + 1);
+      std::string canonical_directory;
+      if (filename_pattern.empty()) {
+        ret = OB_INVALID_ARGUMENT;
+        LOG_WARN("glob pattern has an empty file name pattern", K(ret), KCSTRING(pattern.c_str()));
+      } else if (OB_FAIL(canonicalize_path(directory, canonical_directory))) {
+        LOG_WARN("failed to canonicalize glob directory", K(ret), KCSTRING(pattern.c_str()), KCSTRING(directory.c_str()));
+      } else {
+        struct stat directory_stat;
+        if (0 != stat(canonical_directory.c_str(), &directory_stat)) {
+          ret = OB_FILE_NOT_OPENED;
+          LOG_WARN("glob directory does not exist", K(ret), KCSTRING(canonical_directory.c_str()));
+        } else if (!S_ISDIR(directory_stat.st_mode)) {
+          ret = OB_INVALID_DATA;
+          LOG_WARN("glob directory is not a directory", K(ret), KCSTRING(canonical_directory.c_str()));
+        } else {
+          canonical_pattern = canonical_directory;
+          if (canonical_pattern.empty() || '/' != canonical_pattern.back()) {
+            canonical_pattern.push_back('/');
+          }
+          canonical_pattern.append(filename_pattern);
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+int ObFileScanUtils::glob_files(const std::string &canonical_pattern,
+                                std::vector<std::string> &files)
+{
+  int ret = OB_SUCCESS;
+  files.clear();
+  if (canonical_pattern.empty()) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("glob pattern is empty", K(ret));
+  } else {
+#ifdef _WIN32
+    ret = OB_NOT_SUPPORTED;
+    LOG_WARN("glob is not supported on this platform", K(ret));
+#else
+    glob_t glob_result;
+    std::memset(&glob_result, 0, sizeof(glob_result));
+    const int glob_ret = ::glob(canonical_pattern.c_str(), 0, nullptr, &glob_result);
+    if (GLOB_NOMATCH == glob_ret) {
+      // no matching file is a valid, empty result
+    } else if (0 != glob_ret) {
+      ret = (GLOB_NOSPACE == glob_ret) ? OB_ALLOCATE_MEMORY_FAILED : OB_ERR_UNEXPECTED;
+      LOG_WARN("failed to expand glob pattern", K(ret), K(glob_ret), KCSTRING(canonical_pattern.c_str()));
+    } else {
+      for (size_t i = 0; i < glob_result.gl_pathc; ++i) {
+        const char *matched_path = glob_result.gl_pathv[i];
+        struct stat file_stat;
+        if (nullptr != matched_path
+            && 0 == stat(matched_path, &file_stat)
+            && S_ISREG(file_stat.st_mode)) {
+          files.push_back(std::string(matched_path));
+        }
+      }
+      std::sort(files.begin(), files.end());
+    }
+    ::globfree(&glob_result);
+#endif
   }
   return ret;
 }
@@ -938,7 +1215,25 @@ int ObFileScanUtils::infer_schema(const std::string &path,
                                   int64_t &file_size,
                                   int64_t &modified_time_ns)
 {
+  return infer_schema(path, requested_format, ObFileScanOptions(), columns, row_count,
+                      canonical_path, actual_format, device, inode, file_size,
+                      modified_time_ns);
+}
+
+int ObFileScanUtils::infer_schema(const std::string &path,
+                                  ObFileFormat requested_format,
+                                  const ObFileScanOptions &options,
+                                  std::vector<ObFileColumnSchema> &columns,
+                                  int64_t &row_count,
+                                  std::string &canonical_path,
+                                  ObFileFormat &actual_format,
+                                  uint64_t &device,
+                                  uint64_t &inode,
+                                  int64_t &file_size,
+                                  int64_t &modified_time_ns)
+{
   int ret = OB_SUCCESS;
+  std::string options_key;
   uint64_t initial_device = 0;
   uint64_t initial_inode = 0;
   int64_t initial_file_size = 0;
@@ -947,8 +1242,11 @@ int ObFileScanUtils::infer_schema(const std::string &path,
   uint64_t verified_inode = 0;
   bool cache_hit = false;
   std::string verified_path;
-  if (OB_FAIL(get_file_fingerprint(path, canonical_path, initial_device, initial_inode,
-                                   initial_file_size, initial_modified_time_ns))) {
+  options_key = make_options_key(options);
+  if (OB_FAIL(validate_scan_options(options))) {
+    LOG_WARN("invalid file scan options", K(ret), K(options));
+  } else if (OB_FAIL(get_file_fingerprint(path, canonical_path, initial_device, initial_inode,
+                                          initial_file_size, initial_modified_time_ns))) {
     LOG_WARN("failed to fingerprint file scan path", K(ret));
   } else if (initial_file_size > MAX_FILE_SIZE) {
     ret = OB_SIZE_OVERFLOW;
@@ -961,12 +1259,12 @@ int ObFileScanUtils::infer_schema(const std::string &path,
       actual_format = requested_format;
     }
     if ((cache_hit = schema_cache().get(
-           canonical_path, actual_format, initial_device, initial_inode,
+           canonical_path, actual_format, options_key, initial_device, initial_inode,
            initial_file_size, initial_modified_time_ns, columns, row_count))) {
       // bounded process-local cache hit
     } else switch (actual_format) {
       case ObFileFormat::CSV:
-        ret = infer_csv_schema(canonical_path, columns, row_count);
+        ret = infer_csv_schema(canonical_path, options, columns, row_count);
         break;
       case ObFileFormat::JSONL:
         ret = infer_jsonl_schema(canonical_path, columns, row_count);
@@ -994,7 +1292,7 @@ int ObFileScanUtils::infer_schema(const std::string &path,
       device = verified_device;
       inode = verified_inode;
       if (!cache_hit) {
-        schema_cache().put(canonical_path, actual_format, device, inode,
+        schema_cache().put(canonical_path, actual_format, options_key, device, inode,
                            file_size, modified_time_ns, columns, row_count);
       }
     }
@@ -1066,7 +1364,8 @@ int ObFileScanReader::open(const std::string &path,
   for (size_t i = 0; i < columns.size(); ++i) {
     projected_column_idxs.push_back(static_cast<int64_t>(i));
   }
-  return open(path, format, columns, expected_device, expected_inode,
+  // legacy entry point: valid for the default (competition default) read options
+  return open(path, format, columns, ObFileScanOptions(), expected_device, expected_inode,
               expected_file_size, expected_modified_time_ns, projected_column_idxs);
 }
 
@@ -1079,24 +1378,43 @@ int ObFileScanReader::open(const std::string &path,
                            const int64_t expected_modified_time_ns,
                            const std::vector<int64_t> &projected_column_idxs)
 {
+  return open(path, format, columns, ObFileScanOptions(), expected_device, expected_inode,
+              expected_file_size, expected_modified_time_ns, projected_column_idxs);
+}
+
+int ObFileScanReader::open(const std::string &path,
+                           const ObFileFormat format,
+                           const std::vector<ObFileColumnSchema> &columns,
+                           const ObFileScanOptions &options,
+                           const uint64_t expected_device,
+                           const uint64_t expected_inode,
+                           const int64_t expected_file_size,
+                           const int64_t expected_modified_time_ns,
+                           const std::vector<int64_t> &projected_column_idxs)
+{
   int ret = OB_SUCCESS;
-  path_ = path;
-  format_ = format;
-  columns_ = columns;
-  projected_columns_.assign(columns.size(), false);
-  for (size_t i = 0; OB_SUCC(ret) && i < projected_column_idxs.size(); ++i) {
-    if (projected_column_idxs[i] < 0
-        || projected_column_idxs[i] >= static_cast<int64_t>(columns.size())) {
-      ret = OB_INVALID_ARGUMENT;
-    } else {
-      projected_columns_[projected_column_idxs[i]] = true;
+  if (OB_FAIL(validate_scan_options(options))) {
+    LOG_WARN("invalid file scan options", K(ret), K(options));
+  } else {
+    path_ = path;
+    format_ = format;
+    columns_ = columns;
+    options_ = options;
+    projected_columns_.assign(columns.size(), false);
+    for (size_t i = 0; OB_SUCC(ret) && i < projected_column_idxs.size(); ++i) {
+      if (projected_column_idxs[i] < 0
+          || projected_column_idxs[i] >= static_cast<int64_t>(columns.size())) {
+        ret = OB_INVALID_ARGUMENT;
+      } else {
+        projected_columns_[projected_column_idxs[i]] = true;
+      }
     }
+    expected_device_ = expected_device;
+    expected_inode_ = expected_inode;
+    expected_file_size_ = expected_file_size;
+    expected_modified_time_ns_ = expected_modified_time_ns;
+    if (OB_SUCC(ret)) ret = open_inner();
   }
-  expected_device_ = expected_device;
-  expected_inode_ = expected_inode;
-  expected_file_size_ = expected_file_size;
-  expected_modified_time_ns_ = expected_modified_time_ns;
-  if (OB_SUCC(ret)) ret = open_inner();
   return ret;
 }
 
@@ -1155,14 +1473,19 @@ int ObFileScanReader::open_inner()
   csv_header_read_ = false;
   if (OB_FAIL(ret)) {
   } else if (ObFileFormat::CSV == format_) {
-    std::vector<std::string> header;
-    bool has_record = false;
-    if (OB_FAIL(read_csv_record(*stream_, header, has_record))) {
-      LOG_WARN("failed to read csv header", K(ret));
-    } else if (header.size() != columns_.size()) {
-      ret = OB_INVALID_DATA;
-    } else {
+    if (!options_.header_) {
+      // header = false: the first record is already data, nothing to consume up-front
       csv_header_read_ = true;
+    } else {
+      std::vector<std::string> header;
+      bool has_record = false;
+      if (OB_FAIL(read_csv_record(*stream_, options_, header, nullptr, has_record))) {
+        LOG_WARN("failed to read csv header", K(ret));
+      } else if (header.size() != columns_.size()) {
+        ret = OB_INVALID_DATA;
+      } else {
+        csv_header_read_ = true;
+      }
     }
   }
   return ret;
@@ -1211,11 +1534,12 @@ int ObFileScanReader::get_next_csv_row(std::vector<ObFileCell> &cells)
 {
   int ret = OB_SUCCESS;
   std::vector<std::string> fields;
+  std::vector<bool> quoted_flags;
   bool has_record = false;
   cells.assign(columns_.size(), ObFileCell());
   if (!csv_header_read_) {
     ret = OB_NOT_INIT;
-  } else if (OB_FAIL(read_csv_record(*stream_, fields, has_record))) {
+  } else if (OB_FAIL(read_csv_record(*stream_, options_, fields, &quoted_flags, has_record))) {
     // return iterator end or parse error
   } else if (fields.size() > columns_.size()) {
     ret = OB_INVALID_DATA;
@@ -1223,7 +1547,8 @@ int ObFileScanReader::get_next_csv_row(std::vector<ObFileCell> &cells)
     ++current_row_number_;
     for (size_t i = 0; OB_SUCC(ret) && i < fields.size(); ++i) {
       if (projected_columns_[i]) {
-        const ParsedValue value = parse_csv_value(fields[i]);
+        const bool quoted = i < quoted_flags.size() ? quoted_flags[i] : false;
+        const ParsedValue value = parse_csv_value(fields[i], quoted, options_);
         if (OB_FAIL(convert_value(value, columns_[i].type_, cells[i]))) {
           LOG_WARN("failed to convert csv field", K(ret), K(i), K(current_row_number_));
         }

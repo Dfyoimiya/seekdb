@@ -6868,6 +6868,11 @@ int ObLogPlan::allocate_select_into_as_top(ObLogicalOperator *&old_top)
       select_into->set_escaped_cht(into_item->escaped_cht_);
       select_into->set_cs_type(into_item->cs_type_);
       select_into->set_external_properties(into_item->external_properties_);
+      // COPY ... TO extension (inactive for plain SELECT ... INTO OUTFILE).
+      select_into->set_is_copy(into_item->is_copy_);
+      select_into->set_copy_header(into_item->copy_header_);
+      select_into->set_copy_null_str(into_item->copy_null_str_);
+      select_into->set_copy_header_cols(into_item->copy_header_cols_);
       select_into->set_child(ObLogicalOperator::first_child, old_top);
       // compute property
       if (OB_FAIL(select_into->compute_property())) {

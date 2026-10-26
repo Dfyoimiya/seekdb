@@ -71,6 +71,10 @@ public:
       parallel_(1),
       buffer_size_(DEFAULT_BUFFER_SIZE),
       is_overwrite_(false),
+      is_copy_(false),
+      copy_header_(false),
+      copy_null_str_(),
+      copy_header_cols_(alloc),
       external_properties_(alloc)
   {
   }
@@ -90,6 +94,15 @@ public:
   int64_t parallel_;
   int64_t buffer_size_;
   bool is_overwrite_;
+  // ---- COPY ... TO extension (defaults keep SELECT ... INTO OUTFILE unchanged) ----
+  // true when the statement is executed as COPY (temp file + atomic rename + no overwrite).
+  bool is_copy_;
+  // write the output column names as the first CSV record.
+  bool copy_header_;
+  // text written for SQL NULL; empty means "keep the legacy NULL/N escape behavior".
+  common::ObString copy_null_str_;
+  // raw (unescaped) output column names for the header record.
+  common::ObFixedArray<common::ObString, common::ObIAllocator> copy_header_cols_;
   ObExternalFileFormat::StringData external_properties_;
   static const int64_t DEFAULT_MAX_FILE_SIZE = 256LL * 1024 * 1024;
   static const int64_t DEFAULT_BUFFER_SIZE = 1LL * 1024 * 1024;
@@ -126,7 +139,13 @@ public:
       external_properties_(),
       format_type_(ObExternalFileFormat::FormatType::CSV_FORMAT),
       block_id_(0),
-      need_commit_(true)
+      need_commit_(true),
+      copy_header_written_(false),
+      copy_failed_(false),
+      copy_field_buf_(NULL),
+      copy_field_buf_len_(0),
+      copy_delim_str_(),
+      copy_line_str_()
   {
   }
 
@@ -256,6 +275,29 @@ private:
   int create_the_only_data_writer(ObExternalFileWriter *&data_writer);
   int new_data_writer(ObExternalFileWriter *&data_writer);
   int check_secure_file_path(ObString file_name);
+  // ---- COPY ... TO helpers (inactive unless ObSelectIntoSpec::is_copy_ is set) ----
+  bool is_outfile_mode() const;
+  bool is_copy_mode() const;
+  // validate the COPY environment (CSV only, no INTO VARIABLES target) and
+  // normalize the CSV dialect knobs (delimiter/quote/escape) defensively.
+  int init_copy_env();
+  // write the CSV header record built from ObSelectIntoSpec::copy_header_cols_.
+  int write_copy_header_if_needed(ObCsvFileWriter &data_writer);
+  // RFC4180 field writer used by COPY mode for both header names and data values.
+  int print_copy_field(const ObObj &obj, ObCsvFileWriter &data_writer);
+  // write ObSelectIntoSpec::copy_null_str_ verbatim (never quoted/escaped).
+  int write_copy_null_str(ObCsvFileWriter &data_writer);
+  // RFC4180 escape %text (enclose + double/prefix the quote char when needed)
+  // and append it to the csv writer.
+  int write_copy_escaped_field(const common::ObString &text, ObCsvFileWriter &data_writer);
+  // materialize the printable text of %obj into copy_field_buf_.
+  int get_copy_field_text(const ObObj &obj, common::ObString &text);
+  // append raw bytes to the csv writer buffer (no escaping at all).
+  int write_copy_raw_bytes(const char *data, const int64_t len, ObCsvFileWriter &data_writer);
+  // whether the delimiter starts at %pos of %text.
+  bool is_copy_delimiter_at(const common::ObString &text, const int64_t pos) const;
+  // extract the raw delimiter/line-terminator bytes from the spec ObObj.
+  int get_copy_dialect_str(const ObObj &obj, const char *default_str, common::ObString &out);
   char *get_json_buf() { return json_buf_; }
   int64_t get_json_buf_len() { return json_buf_len_; }
   char *get_shared_buf() { return shared_buf_; }
@@ -292,7 +334,17 @@ private:
   ObExternalFileFormat::FormatType format_type_;
   uint32_t block_id_;
   bool need_commit_;
+  // ---- COPY ... TO runtime state ----
+  bool copy_header_written_;
+  bool copy_failed_;
+  // scratch buffer holding the raw printable text of one COPY field.
+  char *copy_field_buf_;
+  int64_t copy_field_buf_len_;
+  // normalized COPY dialect (raw bytes, derived from field_str_/line_str_).
+  common::ObString copy_delim_str_;
+  common::ObString copy_line_str_;
   static const int64_t SHARED_BUFFER_SIZE = 2LL * 1024 * 1024;
+  static const int64_t COPY_FIELD_BUF_INIT_SIZE = 4096;
 
 };
 

@@ -315,27 +315,30 @@ int ObDMLStmtPrinter::print_table(const TableItem *table_item,
         LOG_WARN("file table definition is null", K(ret));
       } else {
         const ObFileTableDef &def = *table_item->file_table_def_;
+        const char *function_name = NULL;
         if (ObFileTableKind::SCAN == def.kind_) {
-          DATA_PRINTF("FILE_SCAN(");
+          function_name = ObFileFormat::CSV == def.format_ ? "read_csv"
+                        : ObFileFormat::JSONL == def.format_ ? "read_json"
+                        : ObFileFormat::PARQUET == def.format_ ? "read_parquet" : "read_csv";
         } else if (ObFileTableKind::LIST == def.kind_) {
-          DATA_PRINTF("FILE_LIST(");
+          function_name = "file_list";
         } else if (ObFileTableKind::SCHEMA == def.kind_) {
-          DATA_PRINTF("FILE_SCHEMA(");
+          function_name = "file_schema";
+        } else if (ObFileTableKind::GLOB == def.kind_) {
+          function_name = "glob";
         } else {
           ret = OB_ERR_UNEXPECTED;
         }
         if (OB_SUCC(ret)) {
+          DATA_PRINTF("%s(", function_name);
           ObObj path_obj;
           path_obj.set_varchar(def.canonical_path_);
           OZ (path_obj.print_sql_literal(buf_, buf_len_, *pos_, print_params_));
-          if (OB_SUCC(ret) && ObFileTableKind::SCAN == def.kind_) {
-            const char *format = ObFileFormat::CSV == def.format_ ? "csv"
-                               : ObFileFormat::JSONL == def.format_ ? "jsonl"
-                               : ObFileFormat::PARQUET == def.format_ ? "parquet" : "auto";
-            DATA_PRINTF(", '%s'", format);
+          DATA_PRINTF(")");
+          if (OB_SUCC(ret) && !table_item->alias_name_.empty()) {
+            DATA_PRINTF(" ");
+            PRINT_IDENT_WITH_QUOT(table_item->alias_name_);
           }
-          DATA_PRINTF(") ");
-          PRINT_IDENT_WITH_QUOT(table_item->alias_name_);
         }
       }
       break;

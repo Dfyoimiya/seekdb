@@ -23,6 +23,7 @@
 #include "lib/container/ob_se_array.h"
 #include "lib/container/ob_bit_set.h"
 #include "lib/container/ob_vector.h"
+#include "lib/container/ob_fixed_array.h"
 #include "sql/resolver/dml/ob_dml_stmt.h"
 #include "sql/ob_sql_temp_table.h"
 
@@ -128,7 +129,11 @@ struct ObSelectIntoItem
         max_file_size_(DEFAULT_MAX_FILE_SIZE),
         escaped_cht_(),
         buffer_size_(DEFAULT_BUFFER_SIZE),
-        external_properties_()
+        external_properties_(),
+        is_copy_(false),
+        copy_header_(false),
+        copy_null_str_(),
+        copy_header_cols_()
   {
     field_str_.set_varchar(DEFAULT_FIELD_TERM_STR);
     field_str_.set_collation_type(ObCharset::get_system_collation());
@@ -143,6 +148,7 @@ struct ObSelectIntoItem
     cs_type_ = ObCharset::get_system_collation();
   }
   int assign(const ObSelectIntoItem &other) {
+    int ret = OB_SUCCESS;
     into_type_ = other.into_type_;
     outfile_name_ = other.outfile_name_;
     field_str_ = other.field_str_;
@@ -155,7 +161,14 @@ struct ObSelectIntoItem
     cs_type_ = other.cs_type_;
     buffer_size_ = other.buffer_size_;
     external_properties_ = other.external_properties_;
-    return user_vars_.assign(other.user_vars_);
+    is_copy_ = other.is_copy_;
+    copy_header_ = other.copy_header_;
+    copy_null_str_ = other.copy_null_str_;
+    if (OB_FAIL(copy_header_cols_.assign(other.copy_header_cols_))) {
+    } else {
+      ret = user_vars_.assign(other.user_vars_);
+    }
+    return ret;
   }
   int deep_copy(ObIAllocator &allocator,
                 ObIRawExprCopier &copier,
@@ -171,7 +184,11 @@ struct ObSelectIntoItem
                K_(escaped_cht),
                K_(cs_type),
                K_(buffer_size),
-               K_(external_properties));
+               K_(external_properties),
+               K_(is_copy),
+               K_(copy_header),
+               K_(copy_null_str),
+               K_(copy_header_cols));
   ObItemType into_type_;
   common::ObObj outfile_name_;
   common::ObObj field_str_; // field terminated str
@@ -186,6 +203,14 @@ struct ObSelectIntoItem
   common::ObCollationType cs_type_;
   int64_t buffer_size_;
   common::ObString external_properties_;
+  // COPY ... TO 'path' (FORMAT CSV, HEADER, NULLSTR '...') semantics carried to the
+  // ObLogSelectInto/ObSelectIntoOp writer. The CSV layout itself is expressed with the legacy
+  // fields above (field_str_, line_str_, closed_cht_, escaped_cht_, is_optional_) and
+  // external_properties_ stays empty for a COPY.
+  bool is_copy_;                          // true iff stmt is COPY ... TO ...
+  bool copy_header_;                      // write a header row
+  common::ObString copy_null_str_;        // NULLSTR text (empty means writer default)
+  common::ObFixedArray<common::ObString, common::ObIAllocator> copy_header_cols_; // raw header names
 
   static const char* const DEFAULT_FIELD_TERM_STR;
   static const char* const DEFAULT_LINE_TERM_STR;

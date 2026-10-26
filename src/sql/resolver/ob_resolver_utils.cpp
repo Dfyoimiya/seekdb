@@ -1724,6 +1724,11 @@ stmt::StmtType ObResolverUtils::get_stmt_type_by_item_type(const ObItemType item
       SET_STMT_TYPE(T_VARIABLE_SET);
       // get diagnostics
       SET_STMT_TYPE(T_DIAGNOSTICS);
+      // file SQL: both are rewritten into a plain select statement by their resolvers
+      case T_DESCRIBE_SELECT:
+      case T_COPY_STMT: {
+        type = stmt::T_SELECT;
+      } break;
       // read only
       SET_STMT_TYPE(T_EXPLAIN);
       SET_STMT_TYPE(T_SHOW_COLUMNS);

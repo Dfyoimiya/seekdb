@@ -22,6 +22,7 @@
 #include "sql/resolver/dml/ob_standard_group_checker.h"
 #include "sql/rewrite/ob_stmt_comparer.h"
 #include "lib/utility/ob_smart_call.h"
+#include "lib/string/ob_sql_string.h"
 
 # define SYNTHETIC_FIELD_NAME "Name_exp_"
 
@@ -350,7 +351,28 @@ private:
   DISALLOW_COPY_AND_ASSIGN(ObSelectResolver);
 };
 
-
+/**
+ * Resolver for DuckDB-style
+ *   COPY relation [(column, ...)] TO 'path' [(options)]
+ *   COPY (select ...) TO 'path' [(options)]
+ * The copied query (or a generated `select [columns] from relation`) is resolved as an
+ * ordinary select, then an ObSelectIntoItem carrying the COPY options is attached so the
+ * existing SELECT ... INTO OUTFILE plan/execution path is reused.
+ */
+class ObCopyResolver : public ObSelectResolver
+{
+public:
+  explicit ObCopyResolver(ObResolverParams &params)
+    : ObSelectResolver(params) {}
+  virtual ~ObCopyResolver() {}
+  virtual int resolve(const ParseNode &parse_tree);
+private:
+  int resolve_copy_options(const ParseNode *option_list, ObSelectIntoItem &into_item);
+  int build_copy_table_query(const ParseNode &relation_factor,
+                             const ParseNode *column_list,
+                             common::ObSqlString &sql);
+  int set_copy_header_columns(ObSelectStmt &select_stmt, ObSelectIntoItem &into_item);
+};
 
 } // end namespace sql
 } // end namespace oceanbase

@@ -18,6 +18,7 @@
 #include "sql/resolver/dml/ob_select_resolver.h"
 #include "sql/resolver/dml/ob_del_upd_resolver.h"
 #include "share/ob_time_utility2.h"
+#include "sql/engine/basic/ob_file_scan_utils.h"
 #include "sql/resolver/dml/ob_aggr_expr_push_up_analyzer.h"
 #include "sql/resolver/dml/ob_group_by_checker.h"
 #include "sql/resolver/dml/ob_insert_resolver.h"
@@ -4681,6 +4682,401 @@ int ObSelectResolver::resolve_values_table_from_union(const ObIArray<int64_t> &l
                                                            table_def->access_exprs_,
                                                            &table_def->column_types_))) {
     } else if (OB_FAIL(estimate_values_table_stats(*table_def))) {
+    }
+  }
+  return ret;
+}
+
+namespace {
+
+//----------------------------------------------------------------------------
+// COPY ... TO resolver helpers
+//----------------------------------------------------------------------------
+int copy_option_parse_error(const char *msg)
+{
+  int ret = OB_ERR_PARSE_SQL;
+  LOG_USER_ERROR(OB_ERR_PARSE_SQL, ob_errpkt_strerror(OB_ERR_PARSER_SYNTAX),
+                 static_cast<int32_t>(strlen(msg)), msg, 1);
+  return ret;
+}
+
+int get_copy_option_string_value(const ParseNode *node, ObString &value)
+{
+  int ret = OB_SUCCESS;
+  if (OB_ISNULL(node)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (T_VARCHAR == node->type_ || T_CHAR == node->type_ || T_IDENT == node->type_) {
+    value.assign_ptr(node->str_value_, static_cast<int32_t>(node->str_len_));
+  } else if (T_COLUMN_REF == node->type_ && 3 == node->num_child_
+             && OB_ISNULL(node->children_[1]) && OB_NOT_NULL(node->children_[2])) {
+    // unquoted identifier value such as FORMAT CSV
+    value.assign_ptr(node->children_[2]->str_value_,
+                     static_cast<int32_t>(node->children_[2]->str_len_));
+  } else {
+    ret = copy_option_parse_error("COPY option value must be a constant string");
+  }
+  return ret;
+}
+
+int get_copy_option_bool_value(const ParseNode *node, bool &value)
+{
+  int ret = OB_SUCCESS;
+  if (OB_ISNULL(node)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (T_BOOL == node->type_ || T_INT == node->type_ || T_UINT64 == node->type_) {
+    value = (0 != node->value_);
+  } else {
+    ObString str;
+    if (OB_FAIL(get_copy_option_string_value(node, str))) {
+    } else if (0 == str.case_compare("true") || 0 == str.case_compare("on")
+               || 0 == str.case_compare("1")) {
+      value = true;
+    } else if (0 == str.case_compare("false") || 0 == str.case_compare("off")
+               || 0 == str.case_compare("0")) {
+      value = false;
+    } else {
+      ret = copy_option_parse_error("COPY boolean option must be TRUE or FALSE");
+    }
+  }
+  return ret;
+}
+
+int get_copy_option_char_value(const ParseNode *node, char &value)
+{
+  int ret = OB_SUCCESS;
+  ObString str;
+  if (OB_FAIL(get_copy_option_string_value(node, str))) {
+  } else if (1 != str.length()) {
+    ret = copy_option_parse_error("COPY delimiter/quote/escape option must be one character");
+  } else {
+    value = str[0];
+  }
+  return ret;
+}
+
+int append_quoted_identifier(ObSqlString &sql, const ObString &name)
+{
+  int ret = OB_SUCCESS;
+  if (OB_FAIL(sql.append("`"))) {
+  } else {
+    for (int64_t i = 0; OB_SUCC(ret) && i < name.length(); ++i) {
+      if ('`' == name.ptr()[i]) {
+        if (OB_FAIL(sql.append("``"))) {
+        }
+      } else if (OB_FAIL(sql.append(name.ptr() + i, 1))) {
+      }
+    }
+    if (OB_SUCC(ret) && OB_FAIL(sql.append("`"))) {
+    }
+  }
+  return ret;
+}
+
+} // anonymous namespace
+
+int ObCopyResolver::resolve_copy_options(const ParseNode *option_list,
+                                         ObSelectIntoItem &into_item)
+{
+  int ret = OB_SUCCESS;
+  bool has_format = false;
+  bool header = false;
+  ObString null_str;
+  char delimiter = ',';
+  char quote = '"';
+  char escape = '"';
+  if (OB_NOT_NULL(option_list)) {
+    if (OB_UNLIKELY(T_EXPR_LIST != option_list->type_)) {
+      ret = OB_ERR_UNEXPECTED;
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < option_list->num_child_; ++i) {
+      const ParseNode *option = option_list->children_[i];
+      if (OB_ISNULL(option) || OB_UNLIKELY(T_EXPR_LIST != option->type_
+                                           || 2 != option->num_child_
+                                           || OB_ISNULL(option->children_[0]))) {
+        ret = OB_ERR_UNEXPECTED;
+      } else {
+        const ParseNode *name_node = option->children_[0];
+        const ParseNode *value_node = option->children_[1];
+        ObString option_name(name_node->str_len_, name_node->str_value_);
+        if (0 == option_name.case_compare("format")) {
+          ObString format_name;
+          if (OB_ISNULL(value_node)) {
+            ret = copy_option_parse_error("COPY format option requires a value");
+          } else if (OB_FAIL(get_copy_option_string_value(value_node, format_name))) {
+          } else if (0 != format_name.case_compare("csv")) {
+            ret = OB_NOT_SUPPORTED;
+            LOG_USER_ERROR(OB_NOT_SUPPORTED, "COPY format other than CSV");
+          } else {
+            has_format = true;
+          }
+        } else if (0 == option_name.case_compare("header")) {
+          header = true;
+          if (OB_NOT_NULL(value_node)
+              && OB_FAIL(get_copy_option_bool_value(value_node, header))) {
+          }
+        } else if (0 == option_name.case_compare("nullstr")
+                   || 0 == option_name.case_compare("null_str")) {
+          if (OB_ISNULL(value_node)) {
+            ret = copy_option_parse_error("COPY nullstr option requires a value");
+          } else if (OB_FAIL(get_copy_option_string_value(value_node, null_str))) {
+          }
+        } else if (0 == option_name.case_compare("delimiter")
+                   || 0 == option_name.case_compare("delim")
+                   || 0 == option_name.case_compare("sep")) {
+          if (OB_ISNULL(value_node)) {
+            ret = copy_option_parse_error("COPY delimiter option requires a value");
+          } else if (OB_FAIL(get_copy_option_char_value(value_node, delimiter))) {
+          }
+        } else if (0 == option_name.case_compare("quote")) {
+          if (OB_ISNULL(value_node)) {
+            ret = copy_option_parse_error("COPY quote option requires a value");
+          } else if (OB_FAIL(get_copy_option_char_value(value_node, quote))) {
+          }
+        } else if (0 == option_name.case_compare("escape")) {
+          if (OB_ISNULL(value_node)) {
+            ret = copy_option_parse_error("COPY escape option requires a value");
+          } else if (OB_FAIL(get_copy_option_char_value(value_node, escape))) {
+          }
+        } else {
+          ret = copy_option_parse_error("unsupported COPY option");
+          LOG_WARN("unsupported COPY option", K(ret), K(option_name));
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    char *delimiter_buf = nullptr;
+    char *quote_buf = nullptr;
+    char *escape_buf = nullptr;
+    if (OB_ISNULL(delimiter_buf = static_cast<char *>(allocator_->alloc(1)))
+        || OB_ISNULL(quote_buf = static_cast<char *>(allocator_->alloc(1)))
+        || OB_ISNULL(escape_buf = static_cast<char *>(allocator_->alloc(1)))) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    } else {
+      *delimiter_buf = delimiter;
+      *quote_buf = quote;
+      *escape_buf = escape;
+      into_item.field_str_.set_varchar(delimiter_buf, 1);
+      into_item.field_str_.set_collation_type(ObCharset::get_system_collation());
+      into_item.line_str_.set_varchar("\n");
+      into_item.line_str_.set_collation_type(ObCharset::get_system_collation());
+      into_item.closed_cht_.meta_.set_char();
+      into_item.closed_cht_.set_char_value(quote_buf, 1);
+      into_item.closed_cht_.set_collation_type(ObCharset::get_system_collation());
+      into_item.escaped_cht_.meta_.set_char();
+      into_item.escaped_cht_.set_char_value(escape_buf, 1);
+      into_item.escaped_cht_.set_collation_type(ObCharset::get_system_collation());
+      into_item.is_optional_ = true;
+      into_item.copy_header_ = header;
+      if (!null_str.empty()
+          && OB_FAIL(ob_write_string(*allocator_, null_str, into_item.copy_null_str_))) {
+      }
+    }
+    UNUSED(has_format);
+  }
+  return ret;
+}
+
+int ObCopyResolver::build_copy_table_query(const ParseNode &relation_factor,
+                                           const ParseNode *column_list,
+                                           ObSqlString &sql)
+{
+  int ret = OB_SUCCESS;
+  ObString table_name;
+  ObString db_name;
+  bool is_db_explicit = false;
+  if (OB_ISNULL(session_info_) || OB_ISNULL(allocator_)) {
+    ret = OB_NOT_INIT;
+  } else if (OB_FAIL(resolve_table_relation_node_v2(&relation_factor, table_name, db_name,
+                                                    is_db_explicit))) {
+  } else if (OB_FAIL(sql.append("SELECT "))) {
+  }
+  if (OB_SUCC(ret)) {
+    if (OB_ISNULL(column_list)) {
+      if (OB_FAIL(sql.append("*"))) {
+      }
+    } else if (OB_UNLIKELY(T_EXPR_LIST != column_list->type_)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      for (int64_t i = 0; OB_SUCC(ret) && i < column_list->num_child_; ++i) {
+        const ParseNode *column_node = column_list->children_[i];
+        if (OB_ISNULL(column_node)) {
+          ret = OB_ERR_UNEXPECTED;
+        } else {
+          if (i > 0 && OB_FAIL(sql.append(", "))) {
+          } else if (OB_FAIL(append_quoted_identifier(
+                       sql, ObString(column_node->str_len_, column_node->str_value_)))) {
+          }
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret) && OB_FAIL(sql.append(" FROM "))) {
+  } else if (OB_SUCC(ret) && is_db_explicit && !db_name.empty()) {
+    if (OB_FAIL(append_quoted_identifier(sql, db_name))) {
+    } else if (OB_FAIL(sql.append("."))) {
+    }
+  }
+  if (OB_SUCC(ret) && OB_FAIL(append_quoted_identifier(sql, table_name))) {
+  }
+  return ret;
+}
+
+int ObCopyResolver::set_copy_header_columns(ObSelectStmt &select_stmt,
+                                            ObSelectIntoItem &into_item)
+{
+  int ret = OB_SUCCESS;
+  const int64_t column_cnt = select_stmt.get_select_item_size();
+  into_item.copy_header_cols_.set_allocator(allocator_);
+  if (OB_FAIL(into_item.copy_header_cols_.init(column_cnt))) {
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < column_cnt; ++i) {
+    const SelectItem &select_item = select_stmt.get_select_item(i);
+    const ObString &label = select_item.alias_name_.empty()
+                            ? select_item.expr_name_ : select_item.alias_name_;
+    ObString copied_label;
+    if (OB_FAIL(ob_write_string(*allocator_, label, copied_label))) {
+    } else if (OB_FAIL(into_item.copy_header_cols_.push_back(copied_label))) {
+    }
+  }
+  return ret;
+}
+
+int ObCopyResolver::resolve(const ParseNode &parse_tree)
+{
+  int ret = OB_SUCCESS;
+  const ParseNode *type_node = nullptr;
+  const ParseNode *source_node = nullptr;
+  const ParseNode *path_node = nullptr;
+  const ParseNode *option_list = nullptr;
+  const ParseNode *column_list = nullptr;
+  const ParseNode *select_node = nullptr;
+  ObSelectIntoItem *into_item = nullptr;
+  ObSqlString select_sql;
+  bool enable_file_sql = false;
+
+  if (OB_UNLIKELY(T_COPY_STMT != parse_tree.type_ || 5 != parse_tree.num_child_)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("unexpected COPY parse tree", K(ret), K(parse_tree.type_),
+             K(parse_tree.num_child_));
+  } else {
+    type_node = parse_tree.children_[0];
+    source_node = parse_tree.children_[1];
+    path_node = parse_tree.children_[2];
+    option_list = parse_tree.children_[3];
+    column_list = parse_tree.children_[4];
+  }
+  if (OB_SUCC(ret) && (OB_ISNULL(type_node) || OB_ISNULL(source_node)
+                       || OB_ISNULL(path_node))) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_SUCC(ret) && (OB_ISNULL(session_info_) || OB_ISNULL(allocator_))) {
+    ret = OB_NOT_INIT;
+  } else if (OB_SUCC(ret)
+             && OB_FAIL(session_info_->get_sys_variable(share::SYS_VAR_ENABLE_FILE_SQL,
+                                                        enable_file_sql))) {
+    LOG_WARN("failed to get enable_file_sql", K(ret));
+  } else if (OB_SUCC(ret) && !enable_file_sql) {
+    // enable_file_sql is OFF: report 1235 before doing any file system work
+    ret = OB_NOT_SUPPORTED;
+    LOG_WARN("file sql is disabled", K(ret));
+    LOG_USER_ERROR(OB_NOT_SUPPORTED, "COPY while enable_file_sql is OFF");
+  }
+  // 1. resolve the COPY target: canonical absolute path (parent canonicalized, the target file
+  //    itself need not exist yet) + secure_file_priv guard, then build ObSelectIntoItem
+  if (OB_SUCC(ret)) {
+    ObString user_path;
+    if (OB_UNLIKELY(T_VARCHAR != path_node->type_ && T_CHAR != path_node->type_)) {
+      ret = copy_option_parse_error("COPY target must be a string literal");
+    } else if (FALSE_IT(user_path.assign_ptr(path_node->str_value_,
+                                            static_cast<int32_t>(path_node->str_len_)))) {
+    } else if (user_path.empty()) {
+      ret = copy_option_parse_error("COPY target path must not be empty");
+    } else {
+      std::string target(user_path.ptr(), user_path.length());
+      std::string parent;
+      std::string base;
+      const size_t last_slash = target.find_last_of('/');
+      if (std::string::npos == last_slash) {
+        parent = ".";
+        base = target;
+      } else {
+        parent = (0 == last_slash) ? "/" : target.substr(0, last_slash);
+        base = target.substr(last_slash + 1);
+      }
+      std::string canonical_parent;
+      std::string canonical_target;
+      ObString secure_file_priv;
+      if (base.empty()) {
+        ret = copy_option_parse_error("COPY target must be a file path");
+      } else if (OB_FAIL(ObFileScanUtils::canonicalize_path(parent, canonical_parent))) {
+        LOG_WARN("failed to canonicalize COPY target directory", K(ret), K(parent.c_str()));
+      } else if (FALSE_IT(canonical_target = canonical_parent + "/" + base)) {
+      } else if (OB_FAIL(session_info_->get_secure_file_priv(secure_file_priv))) {
+        LOG_WARN("failed to get secure_file_priv", K(ret));
+      } else if (!session_info_->is_inner()
+                 && OB_FAIL(ObResolverUtils::check_secure_path(
+                      secure_file_priv,
+                      ObString(static_cast<int32_t>(canonical_target.length()),
+                               canonical_target.data())))) {
+        LOG_WARN("COPY target is outside secure_file_priv", K(ret), K(secure_file_priv));
+      } else if (OB_ISNULL(into_item = static_cast<ObSelectIntoItem *>(
+                     allocator_->alloc(sizeof(ObSelectIntoItem))))) {
+        ret = OB_ALLOCATE_MEMORY_FAILED;
+      } else {
+        into_item = new (into_item) ObSelectIntoItem();
+        into_item->into_type_ = T_INTO_OUTFILE;
+        into_item->is_copy_ = true;
+        ObString canonical_target_str(static_cast<int32_t>(canonical_target.length()),
+                                      canonical_target.data());
+        ObString copied_target;
+        if (OB_FAIL(ob_write_string(*allocator_, canonical_target_str, copied_target))) {
+          LOG_WARN("failed to copy canonical COPY target path", K(ret));
+        } else {
+          into_item->outfile_name_.set_varchar(copied_target);
+          into_item->outfile_name_.set_collation_type(ObCharset::get_system_collation());
+        }
+        if (OB_FAIL(resolve_copy_options(option_list, *into_item))) {
+        }
+      }
+    }
+  }
+  // 2. resolve the copied query
+  if (OB_SUCC(ret)) {
+    if (2 == type_node->value_) {
+      if (OB_UNLIKELY(T_SELECT != source_node->type_)) {
+        ret = OB_ERR_UNEXPECTED;
+      } else {
+        select_node = source_node;
+      }
+    } else if (1 == type_node->value_) {
+      ParseResult parse_result;
+      if (OB_FAIL(build_copy_table_query(*source_node, column_list, select_sql))) {
+      } else {
+        ObParser parser(*allocator_, session_info_->get_sql_mode());
+        if (OB_FAIL(parser.parse(select_sql.string(), parse_result))) {
+          LOG_WARN("failed to parse COPY table query", K(ret), K(select_sql));
+        } else if (OB_ISNULL(parse_result.result_tree_)
+                   || OB_UNLIKELY(1 != parse_result.result_tree_->num_child_)
+                   || OB_ISNULL(parse_result.result_tree_->children_[0])) {
+          ret = OB_ERR_UNEXPECTED;
+        } else {
+          select_node = parse_result.result_tree_->children_[0];
+        }
+      }
+    } else {
+      ret = OB_ERR_UNEXPECTED;
+    }
+  }
+  if (OB_SUCC(ret) && OB_FAIL(ObSelectResolver::resolve(*select_node))) {
+  }
+  // 3. attach the COPY target/options to the resolved select
+  if (OB_SUCC(ret)) {
+    ObSelectStmt *select_stmt = get_select_stmt();
+    if (OB_ISNULL(select_stmt)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_FAIL(set_copy_header_columns(*select_stmt, *into_item))) {
+    } else {
+      select_stmt->set_select_into(into_item);
     }
   }
   return ret;

@@ -207,6 +207,11 @@ public:
                                   TableItem *&table_item);
   int resolve_file_table_item(const ParseNode &table_node,
                               TableItem *&table_item);
+  // DuckDB-compatible read_csv/read_json/read_ndjson/read_parquet and glob table functions
+  int resolve_file_read_table_item(const ParseNode &table_node,
+                                   TableItem *&table_item);
+  int resolve_glob_table_item(const ParseNode &table_node,
+                              TableItem *&table_item);
   int resolve_json_table_item(const ParseNode &table_node,
                               TableItem *&table_item);
   int resolve_unnest_item(const ParseNode &table_node, TableItem *&table_item);

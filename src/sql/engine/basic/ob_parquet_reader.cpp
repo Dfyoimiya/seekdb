@@ -562,6 +562,15 @@ int map_schema(const FileMeta &meta, std::vector<ObFileColumnSchema> &columns)
                || (LA_INTEGER == element.logical_annotation_
                    && !element.integer_signed_ && 64 == element.integer_bit_width_)) {
       ret = OB_NOT_SUPPORTED;
+    } else if (5 == element.converted_type_    // DECIMAL
+               || 7 == element.converted_type_  // TIME_MILLIS
+               || 8 == element.converted_type_  // TIME_MICROS
+               || 21 == element.converted_type_) {  // INTERVAL
+      // These converted types cannot be represented in the deterministic file SQL type
+      // domain; decoding their raw physical values would silently produce wrong results.
+      ret = OB_NOT_SUPPORTED;
+      LOG_WARN("parquet converted type is not supported by file sql", K(ret),
+               K(element.converted_type_));
     } else if (PT_BOOLEAN == element.physical_type_) {
       column.type_ = ObFileColumnType::BOOLEAN;
       column.source_type_name_ = "BOOLEAN";
@@ -756,6 +765,7 @@ bool parse_data_page_v2_header(CompactCursor &cursor, PageHeader &header)
     }
   } while (ok && CT_STOP != type);
   return ok && header.num_values_ >= 0 && header.num_rows_ >= 0 && header.encoding_ >= 0
+         && header.num_nulls_ >= 0 && header.num_nulls_ <= header.num_values_
          && header.definition_length_ >= 0 && header.repetition_length_ >= 0;
 }
 
@@ -898,12 +908,19 @@ int decode_hybrid(const uint8_t *data, const size_t size, const uint8_t bit_widt
       }
     } else {
       const uint64_t groups = header >> 1;
-      if (groups > (std::numeric_limits<size_t>::max() / 8)) {
-        ret = OB_SIZE_OVERFLOW;
+      if (0 == groups || groups > (std::numeric_limits<size_t>::max() / 8)) {
+        // A bit-packed run must cover at least one group; a zero-group run would never
+        // make progress and is invalid per the Parquet encodings spec.
+        ret = OB_INVALID_DATA;
       } else {
         const size_t run_values = static_cast<size_t>(groups) * 8;
-        const size_t run_bytes = (run_values * bit_width + 7) / 8;
-        if (run_bytes > size - pos) {
+        if (bit_width > 0
+            && run_values > (std::numeric_limits<size_t>::max() - 7) / bit_width) {
+          ret = OB_SIZE_OVERFLOW;
+        }
+        const size_t run_bytes =
+            bit_width > 0 ? (run_values * bit_width + 7) / 8 : 0;
+        if (OB_SUCC(ret) && run_bytes > size - pos) {
           ret = OB_INVALID_DATA;
         } else {
           for (size_t i = 0; i < run_values && values.size() < value_count; ++i) {
@@ -990,11 +1007,17 @@ int decode_plain_values(const uint8_t *data, const size_t size, const size_t val
         if (size - consumed < 12) ret = OB_INVALID_DATA;
         else {
           const uint64_t nanos_of_day = load_u64(data + consumed);
-          const int64_t julian_day = load_u32(data + consumed + 8);
-          if (nanos_of_day >= 86400ULL * 1000000000ULL) {
+          const int64_t julian_day = static_cast<int64_t>(load_u32(data + consumed + 8));
+          const int64_t days = julian_day - 2440588L;
+          // ObFileCell::datetime_value_ is microseconds since the Unix epoch, which is also the
+          // unit of ObDateTimeType in this engine version. Reject values whose microsecond
+          // representation cannot fit into int64 instead of relying on signed overflow.
+          const int64_t max_abs_days = std::numeric_limits<int64_t>::max() / 86400000000L;
+          if (nanos_of_day >= 86400ULL * 1000000000ULL
+              || days < -max_abs_days || days > max_abs_days) {
             ret = OB_INVALID_DATA;
           } else {
-            cell.datetime_value_ = (julian_day - 2440588L) * 86400L * 1000000L
+            cell.datetime_value_ = days * 86400L * 1000000L
                                  + static_cast<int64_t>(nanos_of_day / 1000L);
             consumed += 12;
           }
@@ -1131,22 +1154,39 @@ int ObParquetReader::Impl::decode_column(const RowGroupMeta &group, const size_t
     int64_t offset = column.dictionary_page_offset_ >= 0
                    ? std::min(column.dictionary_page_offset_, column.data_page_offset_)
                    : column.data_page_offset_;
-    const int64_t chunk_end = offset + column.total_compressed_size_;
+    const bool chunk_overflow = column.total_compressed_size_ < 0
+                                || (offset >= 0
+                                    && column.total_compressed_size_
+                                       > std::numeric_limits<int64_t>::max() - offset);
+    const int64_t chunk_end = chunk_overflow ? offset : offset + column.total_compressed_size_;
     std::vector<ObFileCell> dictionary;
-    if (offset < 4 || column.total_compressed_size_ < 0 || chunk_end < offset
+    if (chunk_overflow || offset < 4 || chunk_end < offset
         || chunk_end > file_size_ || column.num_values_ != group.num_rows_) {
       ret = OB_INVALID_DATA;
     }
     while (OB_SUCC(ret) && offset < chunk_end
            && values.size() < static_cast<size_t>(column.num_values_)) {
       const size_t available = static_cast<size_t>(chunk_end - offset);
-      const size_t header_probe = std::min<size_t>(available, 1024U * 1024U);
-      std::vector<uint8_t> header_bytes(header_probe);
+      std::vector<uint8_t> header_bytes;
       PageHeader header;
       size_t header_size = 0;
-      if (OB_FAIL(pread_all(fd_, offset, header_bytes.data(), header_bytes.size()))) {
-      } else if (!parse_page_header(header_bytes.data(), header_bytes.size(), header, header_size)) {
-        ret = OB_INVALID_DATA;
+      size_t header_probe = std::min<size_t>(available, 256U);
+      bool header_ok = false;
+      while (OB_SUCC(ret) && !header_ok) {
+        header_bytes.resize(header_probe);
+        if (OB_FAIL(pread_all(fd_, offset, header_bytes.data(), header_bytes.size()))) {
+          break;
+        }
+        header = PageHeader();
+        if (parse_page_header(header_bytes.data(), header_bytes.size(), header, header_size)) {
+          header_ok = true;
+        } else if (header_probe >= available || header_probe >= 1024U * 1024U) {
+          ret = OB_INVALID_DATA;
+        } else {
+          header_probe = std::min<size_t>(header_probe * 2, std::min<size_t>(available, 1024U * 1024U));
+        }
+      }
+      if (OB_FAIL(ret)) {
       } else if (header.compressed_size_ > 64 * 1024 * 1024
                  || header.uncompressed_size_ > 64 * 1024 * 1024
                  || header.num_values_ > 1024 * 1024
@@ -1188,32 +1228,33 @@ int ObParquetReader::Impl::decode_column(const RowGroupMeta &group, const size_t
                 definition_data = page.data();
                 definition_size = page.size();
               }
-            } else if (header.repetition_length_ != 0
-                       || header.definition_length_ + header.repetition_length_ > header.compressed_size_
-                       || header.definition_length_ + header.repetition_length_ > header.uncompressed_size_) {
-              ret = OB_NOT_SUPPORTED;
             } else {
-              definition_data = payload.data() + header.repetition_length_;
-              definition_size = header.definition_length_;
-              const size_t value_compressed_size = payload.size() - header.repetition_length_
-                                                - header.definition_length_;
-              const size_t value_uncompressed_size = header.uncompressed_size_
-                                                   - header.repetition_length_
-                                                   - header.definition_length_;
-              if (header.is_compressed_) {
-                if (OB_FAIL(decompress_page(column.codec_,
-                                            payload.data() + header.repetition_length_
-                                                           + header.definition_length_,
-                                            value_compressed_size, value_uncompressed_size, page))) {
-                } else {
-                  encoded_values = page.data();
-                  encoded_values_size = page.size();
-                }
-              } else if (value_compressed_size != value_uncompressed_size) {
-                ret = OB_INVALID_DATA;
+              const int64_t repetition_length = header.repetition_length_;
+              const int64_t definition_length = header.definition_length_;
+              const int64_t total_levels = repetition_length + definition_length;
+              if (repetition_length != 0 || total_levels > header.compressed_size_
+                  || total_levels > header.uncompressed_size_) {
+                ret = OB_NOT_SUPPORTED;
               } else {
-                encoded_values = payload.data() + header.repetition_length_ + header.definition_length_;
-                encoded_values_size = value_compressed_size;
+                definition_data = payload.data() + repetition_length;
+                definition_size = static_cast<size_t>(definition_length);
+                const size_t value_compressed_size = payload.size() - static_cast<size_t>(total_levels);
+                const size_t value_uncompressed_size = static_cast<size_t>(
+                    static_cast<int64_t>(header.uncompressed_size_) - total_levels);
+                if (header.is_compressed_) {
+                  if (OB_FAIL(decompress_page(column.codec_,
+                                              payload.data() + total_levels,
+                                              value_compressed_size, value_uncompressed_size, page))) {
+                  } else {
+                    encoded_values = page.data();
+                    encoded_values_size = page.size();
+                  }
+                } else if (value_compressed_size != value_uncompressed_size) {
+                  ret = OB_INVALID_DATA;
+                } else {
+                  encoded_values = payload.data() + total_levels;
+                  encoded_values_size = value_compressed_size;
+                }
               }
             }
 
@@ -1350,7 +1391,10 @@ int ObParquetReader::open(const std::string &path,
       if (0 != fstat(impl_->fd_, &st)) {
         ret = OB_IO_ERROR;
       } else {
-        impl_->file_size_ = st.st_size;
+        // All reads are bounded by the size captured at schema inference time (the snapshot),
+        // never by a file that grew after the fingerprint was taken.
+        impl_->file_size_ = (expected_file_size >= 0 && expected_file_size < st.st_size)
+                          ? expected_file_size : st.st_size;
       }
     }
     if (OB_FAIL(ret)) {
@@ -1381,16 +1425,24 @@ int ObParquetReader::get_next_row(std::vector<ObFileCell> &cells)
   if (!impl_ || impl_->fd_ < 0) {
     ret = OB_NOT_INIT;
   } else {
-    while (OB_SUCC(ret)
-           && (impl_->decoded_.empty()
-               || impl_->row_idx_ >= impl_->meta_.row_groups_[impl_->row_group_idx_].num_rows_)) {
-      if (!impl_->decoded_.empty()) {
-        ++impl_->row_group_idx_;
-      }
+    while (OB_SUCC(ret)) {
       if (impl_->row_group_idx_ >= impl_->meta_.row_groups_.size()) {
+        // Also covers every call after the first OB_ITER_END: the cursor is never
+        // dereferenced again, so repeated calls are safe and keep returning OB_ITER_END.
         ret = OB_ITER_END;
-      } else if (OB_FAIL(impl_->load_row_group())) {
-        LOG_WARN("failed to load parquet row group", K(ret), K(impl_->row_group_idx_));
+      } else if (!impl_->decoded_.empty()
+                 && impl_->row_idx_
+                    < impl_->meta_.row_groups_[impl_->row_group_idx_].num_rows_) {
+        break;
+      } else {
+        if (!impl_->decoded_.empty()) {
+          ++impl_->row_group_idx_;
+        }
+        if (impl_->row_group_idx_ >= impl_->meta_.row_groups_.size()) {
+          ret = OB_ITER_END;
+        } else if (OB_FAIL(impl_->load_row_group())) {
+          LOG_WARN("failed to load parquet row group", K(ret), K(impl_->row_group_idx_));
+        }
       }
     }
     if (OB_SUCC(ret)) {

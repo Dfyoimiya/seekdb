@@ -62,7 +62,20 @@ int ObSelectIntoItem::deep_copy(ObIAllocator &allocator,
   cs_type_ = other.cs_type_;
   buffer_size_ = other.buffer_size_;
   user_vars_.assign(other.user_vars_);
+  is_copy_ = other.is_copy_;
+  copy_header_ = other.copy_header_;
   if (OB_FAIL(ob_write_string(allocator, other.external_properties_, external_properties_))) {
+  } else if (OB_FAIL(ob_write_string(allocator, other.copy_null_str_, copy_null_str_))) {
+  }
+  copy_header_cols_.set_allocator(&allocator);
+  if (OB_FAIL(ret)) {
+  } else if (OB_FAIL(copy_header_cols_.init(other.copy_header_cols_.count()))) {
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < other.copy_header_cols_.count(); ++i) {
+    ObString copied_header;
+    if (OB_FAIL(ob_write_string(allocator, other.copy_header_cols_.at(i), copied_header))) {
+    } else if (OB_FAIL(copy_header_cols_.push_back(copied_header))) {
+    }
   }
   for (int64_t i = 0; OB_SUCC(ret) && i < other.pl_vars_.count(); ++i) {
     ObRawExpr* pl_var;

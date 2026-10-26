@@ -54,6 +54,89 @@ namespace sql
 const int64_t ObSql::max_error_length = 80;
 const int64_t ObSql::SQL_MEM_SIZE_LIMIT = 1024 * 1024 * 64;
 
+namespace
+{
+bool file_sql_char_equal(const char a, const char b)
+{
+  char ca = a;
+  char cb = b;
+  if (ca >= 'A' && ca <= 'Z') {
+    ca = static_cast<char>(ca - 'A' + 'a');
+  }
+  if (cb >= 'A' && cb <= 'Z') {
+    cb = static_cast<char>(cb - 'A' + 'a');
+  }
+  return ca == cb;
+}
+
+bool file_sql_prefix_equal(const char *str, const char *prefix, const int64_t len)
+{
+  bool equal = true;
+  for (int64_t i = 0; equal && i < len; ++i) {
+    equal = file_sql_char_equal(str[i], prefix[i]);
+  }
+  return equal;
+}
+
+bool file_sql_is_ident_char(const char c)
+{
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+         || '_' == c || '$' == c;
+}
+
+// Conservative, case-insensitive detection of the competition file SQL surface from the raw SQL
+// text: read_csv(...) / read_json(...) / read_ndjson(...) / read_parquet(...) / glob(...) and
+// COPY ... TO. It only needs to be conservative in the "detect the feature" direction: a false
+// positive merely disables the plan cache for that statement, which is always safe.
+//
+// File SQL statements must bypass the plan cache entirely:
+//  1) the plan cache lookup path runs a hand written fast parser (ObFastParser) on the raw SQL
+//     before the normal parser runs; it does not understand table functions, so the statement
+//     would fail with 1064 before resolution;
+//  2) the generated plan freezes the file schema and the resolve time file fingerprint, so it
+//     must never be reused across executions.
+bool sql_looks_like_file_sql(const ObString &sql)
+{
+  bool found = false;
+  const int64_t len = sql.length();
+  const char *ptr = sql.ptr();
+  if (len > 0 && NULL != ptr) {
+    int64_t pos = 0;
+    while (pos < len && (' ' == ptr[pos] || '\t' == ptr[pos]
+                         || '\n' == ptr[pos] || '\r' == ptr[pos])) {
+      ++pos;
+    }
+    // COPY [table|(query)] TO 'path' ... (COPY is a keyword, not a function call).
+    if (len - pos >= 4 && file_sql_prefix_equal(ptr + pos, "copy", 4)
+        && (len - pos == 4 || !file_sql_is_ident_char(ptr[pos + 4]))) {
+      found = true;
+    }
+    static const char *const FILE_SQL_FUNCS[] = {
+      "read_csv", "read_json", "read_ndjson", "read_parquet", "glob"
+    };
+    for (int64_t f = 0; !found && f < static_cast<int64_t>(ARRAYSIZEOF(FILE_SQL_FUNCS)); ++f) {
+      const char *name = FILE_SQL_FUNCS[f];
+      const int64_t name_len = static_cast<int64_t>(strlen(name));
+      for (int64_t i = 0; !found && i + name_len <= len; ++i) {
+        if (i > 0 && file_sql_is_ident_char(ptr[i - 1])) {
+          continue;
+        }
+        if (!file_sql_prefix_equal(ptr + i, name, name_len)) {
+          continue;
+        }
+        int64_t j = i + name_len;
+        while (j < len && (' ' == ptr[j] || '\t' == ptr[j] || '\n' == ptr[j] || '\r' == ptr[j])) {
+          ++j;
+        }
+        found = (j < len && '(' == ptr[j]);
+      }
+    }
+  }
+  return found;
+}
+} // anonymous namespace
+
+
 int ObSql::init(common::ObOptStatManager *opt_stat_mgr,
                 common::ObITabletScan *vt_partition_service,
                 common::ObAddr &addr,
@@ -895,7 +978,10 @@ int ObSql::do_real_prepare(const ObString &sql,
     } else if (ObStmt::is_dml_stmt(stmt_type)
               && !ObStmt::is_show_stmt(stmt_type)
               && !is_inner_sql
-              && !is_from_pl) {
+              && !is_from_pl
+              // File SQL keeps its literal path/options: parameterizing them would hide the file
+              // from the resolver on the next plan generation (schema inference needs literals).
+              && !sql_looks_like_file_sql(sql)) {
       bool is_transform_outline = false;
       if (OB_FAIL(ObSqlParameterization::parameterize_syntax_tree(allocator,
                                                                   is_transform_outline,
@@ -1197,6 +1283,10 @@ int ObSql::handle_sql_execute(const ObString &sql,
     ret = OB_INVALID_ARGUMENT;
   } else {
     use_plan_cache = session->get_local_ob_enable_plan_cache();
+    if (use_plan_cache && sql_looks_like_file_sql(sql)) {
+      // Same file SQL plan cache bypass as handle_text_query (PL / dynamic SQL statements).
+      use_plan_cache = false;
+    }
   }
 
   ObPlanCacheCtx pc_ctx(sql, mode, allocator, context, ectx);
@@ -1854,6 +1944,11 @@ int ObSql::handle_ps_execute(const ObPsStmtId client_stmt_id,
         pc_ctx.ab_params_ = ps_ab_params;
         if (OB_FAIL(construct_parameterized_params(ps_params, pc_ctx))) {
         } else {
+          if (use_plan_cache && sql_looks_like_file_sql(sql)) {
+            // File SQL PS statements are never cached/parameterized: the plan fast parser cannot
+            // parse table functions and the plan freezes the file schema/fingerprint.
+            use_plan_cache = false;
+          }
           if (!use_plan_cache) {
             /*do nothing*/
           } else if (OB_FAIL(pc_get_plan_and_fill_result(pc_ctx, result, get_plan_err,
@@ -1950,6 +2045,13 @@ OB_INLINE int ObSql::handle_text_query(const ObString &stmt, ObSqlCtx &context, 
   bool use_plan_cache = session.get_local_ob_enable_plan_cache();
   ObPlanCacheCtx *pc_ctx = NULL;
   bool is_begin_commit_stmt = false;
+
+  if (use_plan_cache && sql_looks_like_file_sql(trimed_stmt)) {
+    // File SQL (read_csv/read_json/read_ndjson/read_parquet/glob/COPY) must not go through the
+    // plan cache: its fast parser cannot parse table functions, and a file plan freezes the file
+    // schema/fingerprint. Disabling the cache here also disables parameterization and plan add.
+    use_plan_cache = false;
+  }
 
   if (OB_FAIL(ret)) {
     // do nothing
@@ -3514,6 +3616,26 @@ int ObSql::after_get_plan(ObPlanCacheCtx &pc_ctx,
   return ret;
 }
 
+namespace
+{
+// A file table (read_csv/read_json/read_ndjson/read_parquet/glob) plan embeds the file schema
+// (columns, column ids, result types) and the resolve-time fingerprint. The file may change
+// between executions and there is no re-plan/re-infer channel, so such plans must never be
+// reused from the plan cache. The resolver also sets OB_USE_PLAN_CACHE_NONE; this scan is a
+// safety net that also covers statements produced by nested/inner SQL.
+bool plan_contains_file_scan(const ObOpSpec &spec)
+{
+  bool found = PHY_FILE_SCAN == spec.get_type();
+  for (uint32_t i = 0; !found && i < spec.get_child_cnt(); ++i) {
+    const ObOpSpec *child = spec.get_child(i);
+    if (NULL != child) {
+      found = plan_contains_file_scan(*child);
+    }
+  }
+  return found;
+}
+} // anonymous namespace
+
 int ObSql::need_add_plan(const ObPlanCacheCtx &pc_ctx,
                          ObResultSet &result,
                          bool is_enable_pc,
@@ -3530,6 +3652,17 @@ int ObSql::need_add_plan(const ObPlanCacheCtx &pc_ctx,
     ret = OB_ERR_UNEXPECTED;
   } else if (result.get_exec_context().get_stmt_factory()->get_query_ctx()->has_hybrid_search()) {
     need_add_plan = false;
+  } else if (result.get_exec_context().get_stmt_factory()->get_query_ctx()->has_file_table()) {
+    need_add_plan = false;
+    LOG_TRACE("do not add plan with file table into plan cache");
+  } else {
+    ObPhysicalPlanCtx *plan_ctx = result.get_exec_context().get_physical_plan_ctx();
+    const ObPhysicalPlan *phy_plan = NULL == plan_ctx ? NULL : plan_ctx->get_phy_plan();
+    if (NULL != phy_plan && NULL != phy_plan->get_root_op_spec()
+        && plan_contains_file_scan(*phy_plan->get_root_op_spec())) {
+      need_add_plan = false;
+      LOG_TRACE("do not add plan with file scan into plan cache");
+    }
   }
   return ret;
 }

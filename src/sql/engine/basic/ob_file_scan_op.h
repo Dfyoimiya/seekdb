@@ -26,7 +26,9 @@ public:
       file_column_names_(alloc), file_column_types_(alloc),
       source_column_names_(alloc), source_original_names_(alloc),
       source_type_names_(alloc), source_column_types_(alloc), source_column_nullable_(alloc),
-      output_column_idxs_(alloc), column_exprs_(alloc)
+      output_column_idxs_(alloc), column_exprs_(alloc),
+      header_(true), delimiter_(','), quote_('"'), escape_('"'), all_varchar_(false),
+      null_str_(), sample_size_(-1)
   {}
 
   int32_t kind_;
@@ -46,6 +48,15 @@ public:
   common::ObFixedArray<int8_t, common::ObIAllocator> source_column_nullable_;
   common::ObFixedArray<int64_t, common::ObIAllocator> output_column_idxs_;
   common::ObFixedArray<ObExpr *, common::ObIAllocator> column_exprs_;
+  // File SQL read options (named parameters of read_csv/read_json/read_ndjson/read_parquet),
+  // copied from the resolve-time ObFileTableDef::options_ so execution never re-infers.
+  bool header_;
+  char delimiter_;
+  char quote_;
+  char escape_;
+  bool all_varchar_;
+  common::ObString null_str_;
+  int64_t sample_size_;
 };
 
 class ObFileScanOp : public ObOperator
@@ -53,7 +64,7 @@ class ObFileScanOp : public ObOperator
 public:
   ObFileScanOp(ObExecContext &ctx, const ObOpSpec &spec, ObOpInput *input)
     : ObOperator(ctx, spec, input), reader_(), cells_(), batch_cells_(), directory_(nullptr),
-      schema_row_idx_(0)
+      schema_row_idx_(0), glob_files_(), glob_file_idx_(0)
   {}
   virtual ~ObFileScanOp() {}
 
@@ -62,15 +73,18 @@ public:
   virtual int inner_get_next_batch(const int64_t max_row_cnt) override;
   virtual int inner_rescan() override;
   virtual int inner_close() override;
-  virtual void destroy() override { ObOperator::destroy(); }
+  virtual void destroy() override;
 
 private:
+  int check_exec_security();
   int open_scan();
   int open_directory();
+  int open_glob();
   int verify_file_fingerprint();
   int get_next_scan_row();
   int get_next_schema_row();
   int get_next_list_row();
+  int get_next_glob_row();
   int project_cells();
   int write_cell(const ObFileCell &cell, ObFileColumnType type, ObDatum &datum);
   const ObFileScanSpec &file_spec() const
@@ -82,6 +96,10 @@ private:
   std::vector<std::vector<ObFileCell> > batch_cells_;
   DIR *directory_;
   int64_t schema_row_idx_;
+  // GLOB snapshot for the current scan: absolute paths of matched regular files, in
+  // deterministic lexicographic order. Re-listed on open/rescan, never materializing file data.
+  std::vector<std::string> glob_files_;
+  int64_t glob_file_idx_;
 };
 } // namespace sql
 } // namespace oceanbase

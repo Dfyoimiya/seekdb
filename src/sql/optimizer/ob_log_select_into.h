@@ -44,6 +44,10 @@ public:
         escaped_cht_(),
         cs_type_(CS_TYPE_INVALID),
         is_overwrite_(false),
+        is_copy_(false),
+        copy_header_(false),
+        copy_null_str_(),
+        copy_header_cols_(),
         external_properties_()
   {
   }
@@ -104,6 +108,27 @@ public:
   {
     is_overwrite_ = is_overwrite;
   }
+  // ---- COPY ... TO extension (defaults keep SELECT ... INTO OUTFILE unchanged) ----
+  inline void set_is_copy(bool is_copy)
+  {
+    is_copy_ = is_copy;
+  }
+  inline void set_copy_header(bool copy_header)
+  {
+    copy_header_ = copy_header;
+  }
+  inline void set_copy_null_str(const common::ObString &copy_null_str)
+  {
+    copy_null_str_ = copy_null_str;
+  }
+  inline void set_copy_header_cols(const common::ObIArray<common::ObString> &copy_header_cols)
+  {
+    int ret = common::OB_SUCCESS;
+    copy_header_cols_.reuse();
+    for (int64_t i = 0; OB_SUCCESS == ret && i < copy_header_cols.count(); ++i) {
+      ret = copy_header_cols_.push_back(copy_header_cols.at(i));
+    }
+  }
   inline void set_external_properties(const common::ObString &external_properties)
   {
     external_properties_.assign_ptr(external_properties.ptr(), external_properties.length());
@@ -160,6 +185,22 @@ public:
   {
     return is_overwrite_;
   }
+  inline bool get_is_copy() const
+  {
+    return is_copy_;
+  }
+  inline bool get_copy_header() const
+  {
+    return copy_header_;
+  }
+  inline common::ObString get_copy_null_str() const
+  {
+    return copy_null_str_;
+  }
+  inline const common::ObIArray<common::ObString> &get_copy_header_cols() const
+  {
+    return copy_header_cols_;
+  }
   inline common::ObString get_external_properties() const
   {
     return external_properties_;
@@ -187,6 +228,11 @@ private:
   common::ObObj escaped_cht_;
   common::ObCollationType cs_type_;
   bool is_overwrite_;
+  // ---- COPY ... TO extension (defaults keep SELECT ... INTO OUTFILE unchanged) ----
+  bool is_copy_;
+  bool copy_header_;
+  common::ObString copy_null_str_;
+  common::ObSEArray<common::ObString, 4, common::ModulePageAllocator, true> copy_header_cols_;
   common::ObString external_properties_;
 };
 }

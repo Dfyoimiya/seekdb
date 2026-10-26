@@ -27,6 +27,7 @@
 #include "sql/resolver/prepare/ob_prepare_resolver.h"
 #include "sql/resolver/prepare/ob_execute_resolver.h"
 #include "sql/resolver/prepare/ob_deallocate_resolver.h"
+#include "sql/resolver/dml/ob_select_resolver.h"
 #include "sql/resolver/ddl/ob_create_table_resolver.h"
 #include "sql/resolver/ddl/ob_rename_table_resolver.h"
 #include "sql/resolver/ddl/ob_truncate_table_resolver.h"
@@ -236,6 +237,12 @@ int ObResolver::resolve(IsPrepared if_prepared, const ParseNode &parse_tree, ObS
       }
       case T_SELECT: {
         REGISTER_SELECT_STMT_RESOLVER(Select);
+        break;
+      }
+      case T_COPY_STMT: {
+        // CO-OPT: the resolved statement is an ObSelectStmt; use the select-resolver entry so
+        // calc_found_rows/top-limit flags match a normal select resolution.
+        REGISTER_SELECT_STMT_RESOLVER(Copy);
         break;
       }
       case T_INSERT: {
@@ -474,6 +481,10 @@ int ObResolver::resolve(IsPrepared if_prepared, const ParseNode &parse_tree, ObS
       }
       case T_EXPLAIN: {
         REGISTER_STMT_RESOLVER(Explain);
+        break;
+      }
+      case T_DESCRIBE_SELECT: {
+        REGISTER_STMT_RESOLVER(DescribeSelect);
         break;
       }
       case T_ALTER_SYSTEM_SET: {

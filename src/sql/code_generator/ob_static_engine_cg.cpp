@@ -5460,6 +5460,7 @@ int ObStaticEngineCG::generate_spec(ObLogSelectInto &op, ObSelectIntoSpec &spec,
   } else if (OB_FAIL(deep_copy_obj(alloc, op.get_closed_cht(), spec.closed_cht_))) {
   } else if (OB_FAIL(deep_copy_obj(alloc, op.get_escaped_cht(), spec.escaped_cht_))) {
   } else if (OB_FAIL(spec.external_properties_.store_str(op.get_external_properties()))) {
+  } else if (OB_FAIL(spec.copy_header_cols_.init(op.get_copy_header_cols().count()))) {
   } else if (OB_FAIL(spec.user_vars_.init(op.get_user_vars().count()))) {
   } else if (OB_FAIL(spec.select_exprs_.init(op.get_select_exprs().count()))) {
   } else {
@@ -5479,6 +5480,20 @@ int ObStaticEngineCG::generate_spec(ObLogSelectInto &op, ObSelectIntoSpec &spec,
       } else if (OB_FAIL(spec.select_exprs_.push_back(rt_expr))) {
       }
     }
+    // COPY ... TO extension: serialize the copy mode + header/null text so the writer
+    // (ObSelectIntoOp) can switch between legacy INTO OUTFILE and COPY semantics.
+    for (int64_t i = 0; OB_SUCC(ret) && i < op.get_copy_header_cols().count(); ++i) {
+      ObString header_col;
+      if (OB_FAIL(ob_write_string(alloc, op.get_copy_header_cols().at(i), header_col))) {
+        LOG_WARN("failed to copy COPY header column name", K(ret), K(i));
+      } else if (OB_FAIL(spec.copy_header_cols_.push_back(header_col))) {
+        LOG_WARN("failed to append COPY header column name", K(ret), K(i));
+      }
+    }
+    if (OB_SUCC(ret)
+        && OB_FAIL(ob_write_string(alloc, op.get_copy_null_str(), spec.copy_null_str_))) {
+      LOG_WARN("failed to copy COPY null string", K(ret));
+    }
     if (OB_SUCC(ret)) {
       spec.into_type_ = op.get_into_type();
       spec.is_optional_ = op.get_is_optional();
@@ -5488,6 +5503,8 @@ int ObStaticEngineCG::generate_spec(ObLogSelectInto &op, ObSelectIntoSpec &spec,
       spec.cs_type_ = op.get_cs_type();
       spec.parallel_ = op.get_parallel();
       spec.is_overwrite_ = op.get_is_overwrite();
+      spec.is_copy_ = op.get_is_copy();
+      spec.copy_header_ = op.get_copy_header();
       spec.plan_->need_drive_dml_query_ = true;
     }
   }
@@ -5565,7 +5582,15 @@ int ObStaticEngineCG::generate_spec(ObLogFileScan &op, ObFileScanSpec &spec,
     LOG_WARN("failed to copy file scan path", K(ret));
   } else if (OB_FAIL(ob_write_string(alloc, file_def->secure_file_priv_, spec.secure_file_priv_))) {
     LOG_WARN("failed to copy secure file privilege", K(ret));
+  } else if (OB_FAIL(ob_write_string(alloc, file_def->options_.null_str_, spec.null_str_))) {
+    LOG_WARN("failed to copy file scan null string", K(ret));
   } else {
+    spec.header_ = file_def->options_.header_;
+    spec.delimiter_ = file_def->options_.delimiter_;
+    spec.quote_ = file_def->options_.quote_;
+    spec.escape_ = file_def->options_.escape_;
+    spec.all_varchar_ = file_def->options_.all_varchar_;
+    spec.sample_size_ = file_def->options_.sample_size_;
     spec.kind_ = static_cast<int32_t>(file_def->kind_);
     spec.file_format_ = static_cast<int32_t>(file_def->format_);
     spec.device_ = file_def->device_;

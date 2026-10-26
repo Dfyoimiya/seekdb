@@ -41,17 +41,22 @@
 #include "../../../src/sql/parser/sql_parser_base.h"
 
 #define GEN_EXPLAN_STMT(no_use, explain_stmt, explain_type, display_type, stmt, into_table, set_statement_id) \
-  (void)(no_use); \
-  ParseNode *type_node = NULL; \
-  ParseNode *display_node = NULL; \
-  if (0 != explain_type) { \
-    malloc_terminal_node(type_node, result->malloc_pool_, explain_type); \
-  } \
-  if (0 != display_type) { \
-    malloc_terminal_node(display_node, result->malloc_pool_, display_type); \
-  } \
-  malloc_non_terminal_node(explain_stmt, result->malloc_pool_, T_EXPLAIN, 5, \
-                           type_node, display_node, into_table, set_statement_id, stmt);
+  if (NULL != (no_use) && T_INT == (no_use)->type_ && 1 == (no_use)->value_ \
+      && NULL != (stmt) && T_SELECT == (stmt)->type_) { \
+    /* DESCRIBE SELECT returns column metadata of the select; EXPLAIN keeps its own path */ \
+    malloc_non_terminal_node(explain_stmt, result->malloc_pool_, T_DESCRIBE_SELECT, 1, stmt); \
+  } else { \
+    ParseNode *type_node = NULL; \
+    ParseNode *display_node = NULL; \
+    if (0 != explain_type) { \
+      malloc_terminal_node(type_node, result->malloc_pool_, explain_type); \
+    } \
+    if (0 != display_type) { \
+      malloc_terminal_node(display_node, result->malloc_pool_, display_type); \
+    } \
+    malloc_non_terminal_node(explain_stmt, result->malloc_pool_, T_EXPLAIN, 5, \
+                             type_node, display_node, into_table, set_statement_id, stmt); \
+  }
 %}
 
 %destructor {destroy_tree($$);}<node>
@@ -330,6 +335,8 @@ END_P SET_VAR DELIMITER
         PCTFREE P_ENTITY P_CHUNK PUBLIC PROGRESSIVE_MERGE_NUM PREVIEW PS PLUS PATTERN PARTITION_TYPE
         FILES ON_ERROR
 
+        READ_CSV READ_JSON READ_NDJSON READ_PARQUET GLOB
+
         QUANTIFIER_TABLE QUARTER QUERY QUEUE_TIME QUICK
 
         RECOVER REDUNDANT REFRESH RELAY RELAYLOG RELAY_LOG_FILE RELAY_LOG_POS RELAY_THREAD RELOAD REMOVE
@@ -406,6 +413,8 @@ END_P SET_VAR DELIMITER
 %type <node> sort_list sort_key opt_asc_desc sort_list_for_group_by sort_key_for_group_by opt_asc_desc_for_group_by sort_list_opt_null sort_key_opt_null opt_asc_desc_null
 %type <node> opt_query_expression_option_list query_expression_option_list query_expression_option opt_distinct opt_distinct_or_all opt_separator projection
 %type <node> from_list table_references table_reference table_factor normal_relation_factor dot_relation_factor relation_factor
+%type <node> file_read_func file_read_args file_table_alias_opt file_read_table_expr glob_table_expr
+%type <node> copy_stmt copy_options copy_option_list copy_option copy_column_list
 %type <node> relation_factor_in_hint relation_factor_in_hint_list relation_factor_in_pq_hint opt_relation_factor_in_hint_list relation_factor_in_use_join_hint_list
 %type <node> relation_factor_in_leading_hint_list joined_table tbl_name table_subquery table_subquery_alias
 %type <node> relation_factor_with_star relation_with_star_list opt_with_star
@@ -582,6 +591,7 @@ stmt:
   | drop_table_stmt         { $$ = $1; check_question_mark($$, result); }
   | drop_view_stmt          { $$ = $1; check_question_mark($$, result); }
   | explain_stmt            { $$ = $1; question_mark_issue($$, result); }
+  | copy_stmt               { $$ = $1; question_mark_issue($$, result); }
   | create_outline_stmt     { $$ = $1; question_mark_issue($$, result); }
   | alter_outline_stmt      { $$ = $1; question_mark_issue($$, result); }
   | drop_outline_stmt       { $$ = $1; check_question_mark($$, result); }
@@ -10831,6 +10841,14 @@ tbl_name
   unname_node->sql_str_off_ = @2.first_column;
   $$->value_ = 1; //lateral
 }
+| file_read_table_expr
+{
+  $$ = $1;
+}
+| glob_table_expr
+{
+  $$ = $1;
+}
 | json_table_expr
 {
   $$ = $1;
@@ -12306,8 +12324,16 @@ explain_or_desc relation_factor opt_desc_column_option
 
 explain_or_desc:
 EXPLAIN {$$ = NULL;}
-| DESCRIBE {$$ = NULL;}
-| DESC  {$$ = NULL;}
+| DESCRIBE
+{
+  malloc_terminal_node($$, result->malloc_pool_, T_INT);
+  $$->value_ = 1; // 1: DESCRIBE (DESCRIBE SELECT becomes T_DESCRIBE_SELECT, EXPLAIN unchanged)
+}
+| DESC
+{
+  malloc_terminal_node($$, result->malloc_pool_, T_INT);
+  $$->value_ = 1;
+}
 ;
 
 explainable_stmt:
@@ -16621,6 +16647,166 @@ DAY
 
 /*===========================================================
 *
+*  FILE SQL: DuckDB-compatible read_csv/read_json/read_ndjson/
+*  read_parquet/glob table functions and COPY ... TO
+*============================================================*/
+
+file_read_func:
+READ_CSV
+{
+  make_name_node($$, result->malloc_pool_, "read_csv");
+}
+| READ_JSON
+{
+  make_name_node($$, result->malloc_pool_, "read_json");
+}
+| READ_NDJSON
+{
+  make_name_node($$, result->malloc_pool_, "read_ndjson");
+}
+| READ_PARQUET
+{
+  make_name_node($$, result->malloc_pool_, "read_parquet");
+}
+;
+
+/* Arguments are kept as a plain expression list: the resolver splits the first positional
+ * argument (path), the optional positional format argument, and the `name = value` named
+ * options (which are parsed as T_OP_EQ comparison expressions). Keeping this generic avoids
+ * LALR ambiguity between an identifier used as an option name and an identifier expression. */
+file_read_args:
+expr_list
+{
+  $$ = $1;
+}
+;
+
+file_table_alias_opt:
+/*empty*/ %prec HIGHER_PARENS
+{
+  $$ = NULL;
+}
+| relation_name
+{
+  $$ = $1;
+}
+| AS relation_name
+{
+  $$ = $2;
+}
+;
+
+file_read_table_expr:
+file_read_func '(' file_read_args ')' file_table_alias_opt
+{
+  malloc_non_terminal_node($$, result->malloc_pool_, T_FILE_READ_TABLE, 3, $1, $3, $5);
+  // The path and read options must stay literal constants: keep the whole subtree out of
+  // plan-cache parameterization (otherwise the path/format become '?' and the resolver rejects
+  // them). ObSqlParameterization honors is_tree_not_param_ for the whole subtree.
+  $$->is_tree_not_param_ = true;
+  if (result->pl_parse_info_.is_pl_parse_ && !result->pl_parse_info_.is_pl_parse_expr_) {
+    result->pl_parse_info_.is_forbid_pl_fp_ = true;
+  }
+}
+;
+
+glob_table_expr:
+GLOB '(' file_read_args ')' file_table_alias_opt
+{
+  malloc_non_terminal_node($$, result->malloc_pool_, T_GLOB_TABLE, 2, $3, $5);
+  // glob pattern must stay a literal constant (see T_FILE_READ_TABLE).
+  $$->is_tree_not_param_ = true;
+  if (result->pl_parse_info_.is_pl_parse_ && !result->pl_parse_info_.is_pl_parse_expr_) {
+    result->pl_parse_info_.is_forbid_pl_fp_ = true;
+  }
+}
+;
+
+copy_stmt:
+COPY select_with_parens TO STRING_VALUE copy_options
+{
+  ParseNode *type_node = NULL;
+  ParseNode *option_list = NULL;
+  malloc_terminal_node(type_node, result->malloc_pool_, T_INT);
+  type_node->value_ = 2; // 2: COPY (query) TO ...
+  merge_nodes(option_list, result, T_EXPR_LIST, $5);
+  malloc_non_terminal_node($$, result->malloc_pool_, T_COPY_STMT, 5,
+                           type_node, $2, $4, option_list, NULL);
+  // COPY target path and options must stay literal constants: keep the whole statement out of
+  // plan-cache parameterization.
+  $$->is_tree_not_param_ = true;
+}
+| COPY relation_factor copy_column_list TO STRING_VALUE copy_options
+{
+  ParseNode *type_node = NULL;
+  ParseNode *option_list = NULL;
+  malloc_terminal_node(type_node, result->malloc_pool_, T_INT);
+  type_node->value_ = 1; // 1: COPY table TO ...
+  merge_nodes(option_list, result, T_EXPR_LIST, $6);
+  malloc_non_terminal_node($$, result->malloc_pool_, T_COPY_STMT, 5,
+                           type_node, $2, $5, option_list, $3);
+  $$->is_tree_not_param_ = true;
+}
+;
+
+copy_column_list:
+/*empty*/
+{
+  $$ = NULL;
+}
+| '(' relation_name_list ')'
+{
+  $$ = $2;
+}
+;
+
+copy_options:
+/*empty*/
+{
+  $$ = NULL;
+}
+| '(' copy_option_list ')'
+{
+  $$ = $2;
+}
+| WITH '(' copy_option_list ')'
+{
+  $$ = $3;
+}
+;
+
+copy_option_list:
+copy_option
+{
+  $$ = $1;
+}
+| copy_option_list ',' copy_option
+{
+  malloc_non_terminal_node($$, result->malloc_pool_, T_LINK_NODE, 2, $1, $3);
+}
+;
+
+copy_option:
+relation_name
+{
+  // bare flag such as HEADER
+  malloc_non_terminal_node($$, result->malloc_pool_, T_EXPR_LIST, 2, $1, NULL);
+}
+| relation_name opt_equal_mark literal
+{
+  (void)($2);
+  malloc_non_terminal_node($$, result->malloc_pool_, T_EXPR_LIST, 2, $1, $3);
+}
+| relation_name opt_equal_mark relation_name
+{
+  // unquoted value such as FORMAT CSV
+  (void)($2);
+  malloc_non_terminal_node($$, result->malloc_pool_, T_EXPR_LIST, 2, $1, $3);
+}
+;
+
+/*===========================================================
+*
 *  JSON TABLE
 *============================================================*/
 
@@ -18181,6 +18367,11 @@ ACCOUNT
 |       INCONSISTENT 
 |       INDIVIDUAL
 |       HYBRID_SEARCH
+|       READ_CSV
+|       READ_JSON
+|       READ_NDJSON
+|       READ_PARQUET
+|       GLOB
 ;
 
 unreserved_keyword_special:

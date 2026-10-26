@@ -2278,6 +2278,11 @@ typedef enum ObItemType
   T_FILE_SCAN_TABLE = 4921,
   T_FILE_LIST_TABLE = 4922,
   T_FILE_SCHEMA_TABLE = 4923,
+  // DuckDB-compatible file SQL surface (competition task 2)
+  T_FILE_READ_TABLE = 4924, // read_csv/read_json/read_ndjson/read_parquet in FROM
+  T_GLOB_TABLE = 4925, // glob(pattern) in FROM
+  T_COPY_STMT = 4926, // COPY relation|(query) TO 'path' (options)
+  T_DESCRIBE_SELECT = 4927, // DESCRIBE SELECT ... (metadata, distinct from EXPLAIN)
   T_MAX //Attention: add a new type before T_MAX
 } ObItemType;
 

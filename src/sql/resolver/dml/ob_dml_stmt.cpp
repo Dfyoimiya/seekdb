@@ -114,6 +114,13 @@ int TableItem::deep_copy_file_table_def(const ObFileTableDef &file_def, ObIAlloc
       file_table_def_->inode_ = file_def.inode_;
       file_table_def_->file_size_ = file_def.file_size_;
       file_table_def_->modified_time_ns_ = file_def.modified_time_ns_;
+      // read options (header/delimiter/quote/escape/all_varchar/nullstr/sample_size)
+      file_table_def_->options_ = file_def.options_;
+      if (OB_SUCC(ret) && !file_def.options_.null_str_.empty()
+          && OB_FAIL(ob_write_string(*allocator, file_def.options_.null_str_,
+                                     file_table_def_->options_.null_str_))) {
+        LOG_WARN("failed to copy file scan option null string", K(ret));
+      }
       const ObIArray<ObFileTableColumnDef> *src_arrays[] = {
         &file_def.columns_, &file_def.source_columns_
       };

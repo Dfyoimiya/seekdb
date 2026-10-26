@@ -36,7 +36,10 @@ public:
     is_file_opened_(false),
     file_appender_(),
     split_file_id_(0),
-    url_()
+    url_(),
+    copy_target_url_(),
+    copy_temp_url_(),
+    copy_pending_(false)
   {}
 
   virtual ~ObExternalFileWriter() = default;
@@ -48,13 +51,46 @@ public:
   virtual int64_t get_file_size() = 0;
   int64_t get_write_bytes() { return write_bytes_; }
   void set_write_bytes(int64_t write_bytes) { write_bytes_ = write_bytes; }
+
+  // ---- COPY ... TO support -------------------------------------------------
+  // COPY statements must never leave a partial/target file behind: rows are
+  // written into "<target>.tmp.<pid>.<tid>", fsynced, then renamed onto the
+  // target only after the whole query succeeded.
+
+  // Return OB_FILE_ALREADY_EXIST when %url exists, OB_SUCCESS when it can be
+  // created, another error when the existence can not be determined.
+  static int check_target_not_exist(const common::ObString &url);
+  // Build "<target>.tmp.<pid>.<tid>[.<retry_id>]" and create it with
+  // O_CREAT|O_EXCL (through open_file()). url_ is switched to the temp file.
+  int open_copy_file(const common::ObString &target_url,
+                     common::ObIAllocator &allocator);
+  // Flush + fsync + close the temp file, verify the target still does not
+  // exist, then rename the temp file onto the target. On any error the temp
+  // file is removed (abort_copy_file()) and the error is returned.
+  int commit_copy_file();
+  // Close the temp file without fsync and unlink it. Idempotent, never
+  // overwrites the target and ignores ENOENT.
+  int abort_copy_file();
+  bool is_copy_pending() const { return copy_pending_; }
+  const common::ObString &get_copy_target_url() const { return copy_target_url_; }
+  const common::ObString &get_copy_temp_url() const { return copy_temp_url_; }
 protected:
   int64_t write_bytes_;
+private:
+  int build_copy_temp_path(const common::ObString &target_url,
+                           const int64_t retry_id,
+                           common::ObIAllocator &allocator,
+                           common::ObString &temp_url);
+  static int sys_errno_to_ob_error(const int sys_err);
 public:
   bool is_file_opened_;
   ObFileAppender file_appender_;
   int64_t split_file_id_;
   ObString url_;
+  // COPY ... TO state, all empty/false for the legacy SELECT ... INTO OUTFILE path.
+  ObString copy_target_url_;
+  ObString copy_temp_url_;
+  bool copy_pending_;
 };
 
 class ObCsvFileWriter : public ObExternalFileWriter
