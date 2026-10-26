@@ -3173,8 +3173,7 @@ int ObTableSqlService::gen_column_dml_without_check(
       cur_default_value.reset();
     }
     ObString bin_extended_type_info;
-    if (OB_SUCC(ret) && (column.is_enum_or_set() || column.is_collection()
-                         || column.is_ai_column())) {
+    if (OB_SUCC(ret) && (column.is_enum_or_set() || column.is_collection())) {
       int64_t pos = 0;
       extended_type_info_buf = static_cast<char *>(allocator.alloc(OB_MAX_VARBINARY_LENGTH));
       if (OB_ISNULL(extended_type_info_buf)) {
@@ -4724,13 +4723,17 @@ int ObTableSqlService::insert_single_ai_column(ObISQLClient &sql_client,
   ObSqlString sql;
   int64_t affected_rows = 0;
   if (OB_FAIL(gen_ai_column_dml(table_schema, ai_column, dml))) {
+    LOG_WARN("failed to gen ai column dml", K(ret));
   } else if (OB_FAIL(dml.splice_insert_sql(OB_ALL_AI_COLUMN_TNAME, sql))) {
     LOG_WARN("failed to splice ai column insert sql", K(ret));
-  } else if (OB_FAIL(sql_client.write(sql.ptr(), affected_rows))) {
-    LOG_WARN("failed to write ai column row", K(ret), K(sql));
-  } else if (!is_single_row(affected_rows)) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("unexpected affected rows for ai column row", K(ret), K(affected_rows));
+  } else {
+    if (OB_FAIL(sql_client.write(sql.ptr(), affected_rows))) {
+      LOG_WARN("failed to write ai column row", K(ret), K(sql));
+    } else if (!is_single_row(affected_rows)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("unexpected affected rows for ai column row", K(ret), K(affected_rows));
+    } else {
+    }
   }
   return ret;
 }

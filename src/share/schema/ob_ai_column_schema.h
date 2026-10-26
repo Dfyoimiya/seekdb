@@ -43,6 +43,9 @@ struct ObAiColumnInfo
   // must contain "base-10 integer"
   static const char *INTEGER_TYPE_HINT() { return "Return exactly one base-10 integer value and nothing else."; }
   static const char *VARCHAR_TYPE_HINT() { return ""; }
+  // The metadata is carried in the column comment of the AI result column:
+  //   <user comment>/*AI_COLUMN_INFO*/AI=<serialized info>
+  static const char *COMMENT_TAG() { return "/*AI_COLUMN_INFO*/AI="; }
   static const char *VECTOR_TYPE_HINT() { return ""; }
 
   ObAiColumnInfo()
@@ -134,7 +137,7 @@ struct ObAiColumnInfo
         } else {
           ++ptr;
           char *end_ptr = NULL;
-          const int64_t val = strtoll(ptr, &end_ptr, 10);
+          const int64_t val = static_cast<int64_t>(strtoull(ptr, &end_ptr, 10));
           if (NULL == end_ptr || end_ptr > end) {
             ret = common::OB_INVALID_ARGUMENT;
           } else {
@@ -189,10 +192,10 @@ private:
         ptr += name_len;
         char *len_end = NULL;
         const int64_t len = strtoll(ptr, &len_end, 10);
-        if (NULL == len_end || len_end > end || len < 0) {
+        if (NULL == len_end || len_end >= end || len < 0 || ':' != *len_end) {
           ret = common::OB_INVALID_ARGUMENT;
         } else {
-          ptr = len_end;
+          ptr = len_end + 1;
           if (end - ptr < len) {
             ret = common::OB_INVALID_ARGUMENT;
           } else {

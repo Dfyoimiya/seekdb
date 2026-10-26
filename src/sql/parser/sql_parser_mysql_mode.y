@@ -4855,10 +4855,12 @@ column_definition_ref data_type opt_column_attribute_list opt_column_reference o
 {
   (void)($10);
   ParseNode *attributes = NULL;
+  ParseNode *ai_params = NULL;
   set_data_type_collation($2, attributes, false, true);
   dup_expr_string($6, result, @6.first_column, @6.last_column);
   merge_nodes(attributes, result, T_COLUMN_ATTRIBUTES, $9);
-  malloc_non_terminal_node($$, result->malloc_pool_, T_COLUMN_DEFINITION, 6, $1, $2, attributes, $11, $6, $8);
+  merge_nodes(ai_params, result, T_LINK_NODE, $8);
+  malloc_non_terminal_node($$, result->malloc_pool_, T_COLUMN_DEFINITION, 6, $1, $2, attributes, $11, $6, ai_params);
 }
 | column_definition_ref data_type opt_collation opt_generated_keyname AS '(' expr ')' opt_storage_type opt_generated_column_attribute_list opt_column_reference opt_position_column
 {
@@ -4973,7 +4975,7 @@ ai_column_param
 ai_column_param:
 relation_name COMP_EQ ai_column_param_value
 {
-  malloc_non_terminal_node($$, result->malloc_pool_, T_LINK_NODE, 2, $1, $3);
+  malloc_non_terminal_node($$, result->malloc_pool_, T_EXPR_LIST, 2, $1, $3);
 }
 ;
 

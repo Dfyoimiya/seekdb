@@ -520,7 +520,8 @@ protected:
       const bool is_create_table_as = false,
       const bool allow_has_default = true);
   int resolve_ai_column_definition(share::schema::ObColumnSchemaV2 &column,
-                                   ParseNode *node);
+                                   ParseNode *node,
+                                   const share::schema::ObTableSchema &table_schema);
   int drop_not_null_constraint(const share::schema::ObColumnSchemaV2 &column);
   int resolve_normal_column_attribute_constr_not_null(ObColumnSchemaV2 &column,
                                                       ParseNode *attrs_node,
