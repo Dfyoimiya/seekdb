@@ -232,7 +232,10 @@ int ObSelectIntoOp::write_copy_escaped_field(const common::ObString &text,
                                              ObCsvFileWriter &data_writer)
 {
   int ret = OB_SUCCESS;
-  bool need_enclose = false;
+  // An empty value must be enclosed when quoting is available: the CSV NULL marker is either
+  // the empty unquoted field (nullstr=') or the configured nullstr text, so an unquoted empty
+  // field would otherwise be read back as NULL and lose the empty-string/NULL distinction.
+  bool need_enclose = text.empty() && has_enclose_;
   for (int64_t i = 0; OB_SUCC(ret) && !need_enclose && i < text.length(); ++i) {
     const char c = text.ptr()[i];
     if ('\n' == c || '\r' == c || (has_enclose_ && c == char_enclose_)
