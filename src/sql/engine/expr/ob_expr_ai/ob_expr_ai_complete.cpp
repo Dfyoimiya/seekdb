@@ -18,6 +18,7 @@
 #include "ob_expr_ai_complete.h"
 #include "query/ai/ob_ai_endpoint_resolver.h"
 #include "share/rc/ob_server_runtime.h"
+#include <cmath>
 
 using namespace oceanbase::common;
 using namespace oceanbase::sql;
@@ -117,25 +118,57 @@ int ObExprAIComplete::eval_ai_complete(const ObExpr &expr,
       ObJsonObject *prompt_object = nullptr;
       bool is_null = false;
       if (OB_FAIL(ObJsonExprHelper::get_json_doc(expr, ctx, temp_allocator, PROMPT_IDX, j_base, is_null))) {
-      } else if (j_base->json_type() != ObJsonNodeType::J_OBJECT) {
+      } else if (is_null || OB_ISNULL(j_base) || j_base->json_type() != ObJsonNodeType::J_OBJECT) {
         ret = OB_INVALID_ARGUMENT;
       } else if (OB_FALSE_IT(prompt_object = static_cast<ObJsonObject *>(j_base))) {
       } else if (!ObAIFuncPromptObjectUtils::is_valid_prompt_object(prompt_object)) {
         ret = OB_INVALID_ARGUMENT;
         LOG_USER_ERROR(OB_INVALID_ARGUMENT, "prompt is not valid");
         res.set_null();
-      } else if (!ObAIFuncJsonUtils::ob_is_json_array_all_str(static_cast<ObJsonArray *>(prompt_object->get_value(ObAIFuncPromptObjectUtils::prompt_args_key)))) {
-        ret = OB_NOT_SUPPORTED;
-        LOG_USER_ERROR(OB_NOT_SUPPORTED, "prompt object is not support");
       } else if (OB_FAIL(ObAIFuncPromptObjectUtils::replace_all_str_args_in_template(temp_allocator, prompt_object, prompt))) {
       }
     } else if (OB_FAIL(ObTextStringHelper::read_real_string_data(ctx.exec_ctx_, temp_allocator, *arg_prompt, expr.args_[1]->datum_meta_, expr.args_[1]->obj_meta_.has_lob_header(), prompt))) {
     }
 
     if (OB_FAIL(ret)) {
-    } else if (OB_NOT_NULL(arg_config)) {
-      if (OB_FAIL(ObTextStringHelper::read_real_string_data(ctx.exec_ctx_, temp_allocator, *arg_config, expr.args_[2]->datum_meta_, expr.args_[2]->obj_meta_.has_lob_header(), config_str))) {
+    } else if (OB_NOT_NULL(arg_config) && !arg_config->is_null()) {
+      if (ob_is_json(expr.args_[CONFIG_IDX]->datum_meta_.type_)) {
+        ObIJsonBase *json_config = nullptr;
+        bool is_null = false;
+        if (OB_FAIL(ObJsonExprHelper::get_json_doc(expr, ctx, temp_allocator,
+            CONFIG_IDX, json_config, is_null))) {
+        } else if (is_null || OB_ISNULL(json_config) ||
+                   json_config->json_type() != ObJsonNodeType::J_OBJECT) {
+          ret = OB_INVALID_ARGUMENT;
+        } else {
+          config = static_cast<ObJsonObject *>(json_config);
+        }
+      } else if (OB_FAIL(ObTextStringHelper::read_real_string_data(ctx.exec_ctx_, temp_allocator,
+          *arg_config, expr.args_[CONFIG_IDX]->datum_meta_,
+          expr.args_[CONFIG_IDX]->obj_meta_.has_lob_header(), config_str))) {
       } else if (OB_FAIL(ObAIFuncJsonUtils::get_json_object_form_str(temp_allocator, config_str, config))) {
+      }
+      if (OB_SUCC(ret) && OB_NOT_NULL(config)) {
+        ObJsonNode *temperature = config->get_value("temperature");
+        ObJsonNode *max_tokens = config->get_value("max_tokens");
+        double temperature_value = 0;
+        if (OB_NOT_NULL(temperature)) {
+          if (!share::ObJsonHelper::is_number_type(temperature)) {
+            ret = OB_INVALID_ARGUMENT;
+          } else if (OB_FAIL(temperature->to_double(temperature_value))) {
+          } else if (!std::isfinite(temperature_value)) {
+            ret = OB_INVALID_ARGUMENT;
+          }
+        }
+        if (OB_SUCC(ret) && OB_NOT_NULL(max_tokens)) {
+          if (max_tokens->json_type() == ObJsonNodeType::J_INT) {
+            if (max_tokens->get_int() <= 0) { ret = OB_INVALID_ARGUMENT; }
+          } else if (max_tokens->json_type() == ObJsonNodeType::J_UINT) {
+            if (max_tokens->get_uint() == 0) { ret = OB_INVALID_ARGUMENT; }
+          } else {
+            ret = OB_INVALID_ARGUMENT;
+          }
+        }
       }
     }
 

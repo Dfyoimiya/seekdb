@@ -35,49 +35,26 @@ ObAIFuncClient::ObAIFuncClient()
 
 void ObAIFuncClient::reset() 
 {
-  if (url_ != nullptr && allocator_ != nullptr) {
-    allocator_->free(url_);
-    url_ = nullptr;
-  } else if (url_!=nullptr && allocator_ == nullptr) {
-    int ret = OB_ERR_UNEXPECTED;
-    LOG_USER_ERROR(OB_ERR_UNEXPECTED, "can not free url_");
-  } 
-  allocator_ = nullptr;
-  if (OB_NOT_NULL(header_list_)) {
-    curl_slist_free_all(header_list_);
-    header_list_ = nullptr;
-  }
-  is_finished_.store(false);
   clean_up();
+  if (OB_NOT_NULL(curl_)) { curl_easy_cleanup(curl_); curl_ = nullptr; }
+  if (OB_NOT_NULL(curlm_)) { curl_multi_cleanup(curlm_); curlm_ = nullptr; }
+  if (OB_NOT_NULL(header_list_)) { curl_slist_free_all(header_list_); header_list_ = nullptr; }
+  if (OB_NOT_NULL(url_) && OB_NOT_NULL(allocator_)) { allocator_->free(url_); }
+  url_ = nullptr;
+  allocator_ = nullptr;
+  is_finished_.store(false);
 }
 
 ObAIFuncClient::~ObAIFuncClient() 
 {
-  if (OB_NOT_NULL(header_list_)) {
-    curl_slist_free_all(header_list_);
-    header_list_ = nullptr;
-  }
-  if (OB_NOT_NULL(curl_)) {
-    curl_easy_cleanup(curl_);
-    curl_ = nullptr;
-  }
-  if (url_ != nullptr && allocator_ != nullptr) {
-    allocator_->free(url_);
-    url_ = nullptr;
-  }
-  allocator_ = nullptr;
-  clean_up();
-  if (OB_NOT_NULL(curlm_)) {
-    curl_multi_cleanup(curlm_);
-    curlm_ = nullptr;
-  }
+  reset();
 }
 
 int ObAIFuncClient::init(common::ObIAllocator &allocator, const common::ObString &url, ObArray<ObString> &headers) 
 {
   int ret = OB_SUCCESS;
   int64_t remain_timeout_us = THIS_WORKER.is_timeout_ts_valid() ? THIS_WORKER.get_timeout_remain() : timeout_sec_ * 1000000;
-  if (OB_ISNULL(url) || headers.empty()) {
+  if (url.empty() || headers.empty()) {
     ret = OB_INVALID_ARGUMENT;
   } else {
     allocator_ = &allocator;
@@ -93,10 +70,10 @@ int ObAIFuncClient::init(common::ObIAllocator &allocator, const common::ObString
       for (uint32_t i = 0; OB_SUCC(ret) && i < num_headers; ++i) {
         ObString header_c_str;
         if (OB_FAIL(ob_write_string(*allocator_, headers.at(i), header_c_str, true))) {
-        } else if (OB_ISNULL(header_list_ = curl_slist_append(header_list_, header_c_str.ptr()))) {
-          ret = OB_ERR_UNEXPECTED;
         } else {
-          LOG_DEBUG("ai_function, header:", K(headers.at(i)));
+          curl_slist *next = curl_slist_append(header_list_, header_c_str.ptr());
+          if (OB_ISNULL(next)) { ret = OB_ALLOCATE_MEMORY_FAILED; }
+          else { header_list_ = next; }
         }
       }
     }
@@ -127,65 +104,52 @@ int ObAIFuncClient::error_handle(CURLcode res)
   return ret;
 }
 
-int ObAIFuncClient::send_post(ObJsonObject *data, ObJsonObject *&response) 
+int ObAIFuncClient::send_post(ObJsonObject *data, ObJsonObject *&response)
 {
   int ret = OB_SUCCESS;
-  if (OB_ISNULL(data)) {
+  response = nullptr;
+  if (OB_ISNULL(data) || OB_ISNULL(allocator_) || OB_ISNULL(url_)) {
     ret = OB_INVALID_ARGUMENT;
-  } else if (OB_ISNULL(curl_)) {
-    if (OB_ISNULL(curl_ = curl_easy_init())) {
-      ret = OB_INIT_FAIL;
+  } else if (OB_ISNULL(curl_) && OB_ISNULL(curl_ = curl_easy_init())) {
+    ret = OB_INIT_FAIL;
+  }
+  ObStringBuffer response_buf(allocator_);
+  CURLcode code = CURLE_OK;
+  long http_code = 0;
+  for (int64_t attempt = 0; OB_SUCC(ret) && attempt <= max_retry_times_; ++attempt) {
+    if (is_timeout()) { ret = OB_TIMEOUT; break; }
+    // DECISION plan-2026-10-26T100059-7b97124f/D-004: Never concatenate attempts or discard the last failure; each retry has its own response.
+    response_buf.reset();
+    if (OB_FAIL(init_easy_handle(curl_, data, response_buf))) { break; }
+    http_code = 0;
+    code = curl_easy_perform(curl_);
+    if (code == CURLE_OK) { code = curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &http_code); }
+    if (is_timeout()) { ret = OB_TIMEOUT; break; }
+    const bool retry = code != CURLE_OK || is_retryable_status_code(http_code);
+    if (!retry || attempt == max_retry_times_) { break; }
+    int64_t delay_us = (1000 * (1 << attempt) + rand() % 1000) * 1000;
+    int64_t remaining = abs_timeout_ts_ - ObTimeUtility::current_time();
+    if (remaining <= delay_us) { ret = OB_TIMEOUT; break; }
+    ob_usleep(delay_us);
+  }
+  if (OB_SUCC(ret)) {
+    if (code != CURLE_OK) { ret = error_handle(code); }
+    else if (http_code / 100 != 2) {
+      ret = OB_CURL_ERROR;
+      char message[1024];
+      ObString error = response_buf.string();
+      snprintf(message, sizeof(message), "http status code: %ld, error message: %.*s", http_code, error.length(), error.ptr());
+      FORWARD_USER_ERROR(ret, message);
     }
   }
   if (OB_SUCC(ret)) {
-    CURLcode res;
-    ObIJsonBase *j_tree = NULL;
-    ObStringBuffer response_buf(allocator_);
-    int64_t http_code = 0;
-    if (OB_FAIL(init_easy_handle(curl_, data, response_buf))) {
-    } 
-    // retry if need
-    for (int64_t i = 0; OB_SUCC(ret) && i <= max_retry_times_; ++i) {
-      http_code = 0;
-      if (CURLE_OK != (res = curl_easy_perform(curl_))) {
-        LOG_WARN("perform curl failed", K(res));
-      } else if (CURLE_OK != (res = curl_easy_getinfo(curl_, CURLINFO_RESPONSE_CODE, &http_code))) {
-        LOG_WARN("curl get response code failed", K(res));
-      } 
-      if (is_timeout()) {
-        ret = OB_TIMEOUT;
-      } else if (res != CURLE_OK) {
-        // retry
-      } else if (!is_retryable_status_code(http_code)) {
-        break;
-      } else {
-        LOG_WARN("retryable http status code", K(http_code), K(i));
-        int64_t delay_ms = 1000 * (1 << i) + rand() % 1000;
-        ob_usleep(delay_ms * 1000);
-        response_buf.reset();
-      }
-    }
-    if (OB_SUCC(ret)) {
-      if (res != CURLE_OK && OB_FAIL(error_handle(res))) {
-      } else if ((http_code / 100) != 2) { // http status code 2xx means success
-        ret = OB_CURL_ERROR;
-        char http_code_str[1024];
-        ObString err_msg = response_buf.string();
-        snprintf(http_code_str, sizeof(http_code_str), "http status code: %ld, error message: %s", http_code, err_msg.ptr());
-        ObString ob_http_code_str(http_code_str);
-        FORWARD_USER_ERROR(ret, http_code_str);
-      }
-    }
-
-    if (OB_SUCC(ret)) {
-        if (OB_FAIL(ObJsonBaseFactory::get_json_base(
-              allocator_, response_buf.string(), ObJsonInType::JSON_TREE,
-              ObJsonInType::JSON_TREE, j_tree))) {
-          ret = OB_ERR_INVALID_JSON_TEXT;
-        } else {
-          response = static_cast<ObJsonObject *>(j_tree);
-        }
-    }
+    ObIJsonBase *tree = nullptr;
+    if (OB_FAIL(ObJsonBaseFactory::get_json_base(allocator_, response_buf.string(),
+        ObJsonInType::JSON_TREE, ObJsonInType::JSON_TREE, tree))) {
+      ret = OB_ERR_INVALID_JSON_TEXT;
+    } else if (OB_ISNULL(tree) || tree->json_type() != ObJsonNodeType::J_OBJECT) {
+      ret = OB_INVALID_DATA;
+    } else { response = static_cast<ObJsonObject *>(tree); }
   }
   return ret;
 }
@@ -223,17 +187,23 @@ int ObAIFuncClient::send_post_batch(ObArray<ObJsonObject *> &data_array, ObArray
     const int64_t num_data = data_array.count();
     for (int64_t i = 0; OB_SUCC(ret) && i < num_data; ++i) {
       ObJsonObject *data = data_array.at(i);
-      CURL *curl_handle = curl_easy_init();
-      ObStringBuffer* response_buf = OB_NEWx(ObStringBuffer, allocator_, allocator_);
-      if (OB_FAIL(init_easy_handle(curl_handle, data, *response_buf))) {
-      } else if (OB_FAIL(curl_handles_.push_back(curl_handle))) {
-      } else if (OB_FAIL(response_buffers_.push_back(response_buf))) {
-      } else {
-        CURLMcode mc = curl_multi_add_handle(curlm_, curl_handle);
-        if (mc != CURLM_OK) {
-          ret = OB_CURL_ERROR;
+      CURL *handle = curl_easy_init();
+      ObStringBuffer *buffer = OB_NEWx(ObStringBuffer, allocator_, allocator_);
+      bool owns_handle = false;
+      bool owns_buffer = false;
+      if (OB_ISNULL(handle) || OB_ISNULL(buffer)) { ret = OB_ALLOCATE_MEMORY_FAILED; }
+      else if (OB_FAIL(curl_handles_.push_back(handle))) {}
+      else {
+        owns_handle = true;
+        if (OB_FAIL(response_buffers_.push_back(buffer))) {}
+        else {
+          owns_buffer = true;
+          if (OB_FAIL(init_easy_handle(handle, data, *buffer))) {}
+          else if (curl_multi_add_handle(curlm_, handle) != CURLM_OK) { ret = OB_CURL_ERROR; }
         }
       }
+      if (!owns_handle && OB_NOT_NULL(handle)) { curl_easy_cleanup(handle); }
+      if (!owns_buffer && OB_NOT_NULL(buffer)) { OB_DELETEx(ObStringBuffer, allocator_, buffer); }
     }
     if (OB_SUCC(ret)) {
       int running_handles = 0;
@@ -242,6 +212,7 @@ int ObAIFuncClient::send_post_batch(ObArray<ObJsonObject *> &data_array, ObArray
         ret = OB_CURL_ERROR;
       } else {
         while (running_handles > 0 && OB_SUCC(ret)) {
+          if (is_timeout()) { ret = OB_TIMEOUT; break; }
           int numfds = 0;
           mc = curl_multi_wait(curlm_, nullptr, 0, 1000, &numfds);
           if (mc != CURLM_OK) {
@@ -273,26 +244,22 @@ int ObAIFuncClient::send_post_batch(common::ObIAllocator &allocator,
                                     ObArray<ObJsonObject *> &responses) 
 {
   int ret = OB_SUCCESS;
-  if (data_array.empty()) {
-    ret = OB_INVALID_ARGUMENT;
-  }
-  if (OB_SUCC(ret)) {
-    if (OB_FAIL(init(allocator, url, headers))) {
-    }
-    // retry if need
-    for (int64_t i = 0; OB_SUCC(ret) && i < max_retry_times_; ++i) {
+  reset();
+  responses.reset();
+  if (data_array.empty()) { ret = OB_INVALID_ARGUMENT; }
+  else if (OB_FAIL(init(allocator, url, headers))) {}
+  else {
+    for (int64_t attempt = 0; attempt <= max_retry_times_; ++attempt) {
+      responses.reset();
       ret = send_post_batch(data_array, responses);
-      if (is_timeout()) {
-        ret = OB_TIMEOUT;
-      } else if (OB_CURL_ERROR == ret) {
-        ret = OB_SUCCESS;
-        int64_t delay_ms = 1000 * (1 << i) + rand() % 1000;
-        ob_usleep(delay_ms * 1000);
-      } else if (OB_SUCC(ret)) {
-        break;
-      }
-    } 
+      if (is_timeout()) { ret = OB_TIMEOUT; }
+      if (ret != OB_CURL_ERROR || attempt == max_retry_times_) { break; }
+      int64_t delay_us = (1000 * (1 << attempt) + rand() % 1000) * 1000;
+      if (abs_timeout_ts_ - ObTimeUtility::current_time() <= delay_us) { ret = OB_TIMEOUT; break; }
+      ob_usleep(delay_us);
+    }
   }
+  if (OB_FAIL(ret)) { responses.reset(); }
   return ret;
 }
 
@@ -310,27 +277,30 @@ int ObAIFuncClient::send_post_batch_no_wait(ObArray<ObJsonObject *> &data_array)
     const int64_t num_data = data_array.count();
     for (int64_t i = 0; OB_SUCC(ret) && i < num_data; ++i) {
       ObJsonObject *data_item = data_array.at(i);
-      CURL *curl_handle = curl_easy_init();
-      ObStringBuffer* response_buf = OB_NEWx(ObStringBuffer, allocator_, allocator_);
-      if (OB_ISNULL(data_item)) {
-        ret = OB_INVALID_ARGUMENT;
-      } else if (OB_ISNULL(curl_handle)) {
-        ret = OB_ALLOCATE_MEMORY_FAILED;
-      } else if (OB_FAIL(init_easy_handle(curl_handle, data_item, *response_buf))) {
-      } else if (OB_FAIL(curl_handles_.push_back(curl_handle))) {
-      } else if (OB_FAIL(response_buffers_.push_back(response_buf))) {
-      } else {
-        CURLMcode mc = curl_multi_add_handle(curlm_, curl_handle);
-        if (mc != CURLM_OK) {
-          ret = OB_CURL_ERROR;
+      CURL *handle = curl_easy_init();
+      ObStringBuffer *buffer = OB_NEWx(ObStringBuffer, allocator_, allocator_);
+      bool owns_handle = false;
+      bool owns_buffer = false;
+      if (OB_ISNULL(handle) || OB_ISNULL(buffer)) { ret = OB_ALLOCATE_MEMORY_FAILED; }
+      else if (OB_FAIL(curl_handles_.push_back(handle))) {}
+      else {
+        owns_handle = true;
+        if (OB_FAIL(response_buffers_.push_back(buffer))) {}
+        else {
+          owns_buffer = true;
+          if (OB_FAIL(init_easy_handle(handle, data_item, *buffer))) {}
+          else if (curl_multi_add_handle(curlm_, handle) != CURLM_OK) { ret = OB_CURL_ERROR; }
         }
       }
+      if (!owns_handle && OB_NOT_NULL(handle)) { curl_easy_cleanup(handle); }
+      if (!owns_buffer && OB_NOT_NULL(buffer)) { OB_DELETEx(ObStringBuffer, allocator_, buffer); }
     }
-    int running_handles = 0;
-    CURLMcode mc = curl_multi_perform(curlm_, &running_handles);
-    if (mc != CURLM_OK) {
-      ret = OB_CURL_ERROR;
+    if (OB_SUCC(ret)) {
+      int running_handles = 0;
+      if (curl_multi_perform(curlm_, &running_handles) != CURLM_OK) { ret = OB_CURL_ERROR; }
+      else if (running_handles == 0) { is_finished_.store(true); }
     }
+    if (OB_FAIL(ret)) { clean_up(); }
   }
   return ret;
 }
@@ -348,17 +318,21 @@ bool ObAIFuncClient::check_batch_finished()
 int ObAIFuncClient::get_batch_result(ObArray<ObJsonObject *> &responses) 
 {
   int ret = OB_SUCCESS;
-  if (is_finished_.load()) {
+  if (!is_finished_.load()) {
+    ret = OB_EAGAIN;
+  } else {
     CURLMsg *msg;
     int msgs_in_queue;
     while ((msg = curl_multi_info_read(curlm_, &msgs_in_queue))) {
       if (msg->msg == CURLMSG_DONE) {
         CURL *easy_handle = msg->easy_handle;
         CURLcode res = msg->data.result;
-        if (res == CURLE_OK) {
+        if (res != CURLE_OK) {
+          ret = OB_CURL_ERROR;
+        } else {
           long response_code;
-          curl_easy_getinfo(easy_handle, CURLINFO_RESPONSE_CODE, &response_code);
-          if (response_code != 200) {
+          if (curl_easy_getinfo(easy_handle, CURLINFO_RESPONSE_CODE, &response_code) != CURLE_OK ||
+              response_code / 100 != 2) {
             ret = OB_CURL_ERROR;
           }
         }
@@ -378,6 +352,8 @@ int ObAIFuncClient::get_batch_result(ObArray<ObJsonObject *> &responses)
               allocator_, response_str, ObJsonInType::JSON_TREE,
               ObJsonInType::JSON_TREE, j_tree))) {
         ret = OB_ERR_INVALID_JSON_TEXT;
+      } else if (OB_ISNULL(j_tree) || j_tree->json_type() != ObJsonNodeType::J_OBJECT) {
+        ret = OB_INVALID_DATA;
       } else if (OB_FAIL(responses.push_back(static_cast<ObJsonObject *>(j_tree)))) {
       }
     }
@@ -389,7 +365,9 @@ int ObAIFuncClient::init_easy_handle(CURL *curl, ObJsonObject *body, ObStringBuf
 {
   int ret = OB_SUCCESS;
   ObJsonBuffer j_buf(allocator_);
-  if (OB_FAIL(body->print(j_buf, false))) {
+  if (OB_ISNULL(body) || OB_ISNULL(allocator_) || OB_ISNULL(curl)) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(body->print(j_buf, false))) {
   } else if (OB_ISNULL(curl)) {
     ret = OB_INVALID_ARGUMENT;
   }
@@ -409,14 +387,16 @@ int ObAIFuncClient::init_easy_handle(CURL *curl, ObJsonObject *body, ObStringBuf
       LOG_WARN("set no delay failed", K(res), K(no_delay));
     } else if (CURLE_OK !=(res = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 10000))) {
       LOG_WARN("set connection timeout ms failed", K(res));
-    } else if (CURLE_OK != (res = curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec_))) {
+    } else if (CURLE_OK != (res = curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,
+        std::max(int64_t(1), std::min(timeout_sec_ * 1000, (abs_timeout_ts_ - ObTimeUtility::current_time()) / 1000))))) {
       LOG_WARN("set timeout failed", K(res), K(timeout_sec_));
     } else if (CURLE_OK !=(res = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, header_list_))) {
       LOG_WARN("set headers failed", K(res));
-    } else if (CURLE_OK !=(res = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body_str.ptr()))) {
-      LOG_WARN("set post failed", K(res), K(body_str.ptr()));
-    } else if (CURLE_OK != (res = curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,body_str.length()))) {
-      LOG_WARN("set post failed", K(res), K(body_str.length()));
+    } else if (CURLE_OK != (res = curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body_str.length())))) {
+      LOG_WARN("set post size failed", K(res));
+    } else if (CURLE_OK != (res = curl_easy_setopt(curl, CURLOPT_COPYPOSTFIELDS, body_str.ptr()))) {
+      // DECISION plan-2026-10-26T100059-7b97124f/D-004: Do not use POSTFIELDS with this local print buffer; curl must retain a copy.
+      LOG_WARN("copy post failed", K(res));
     } else if (CURLE_OK != (res = curl_easy_setopt(curl, CURLOPT_POST, 1))) {
       LOG_WARN("set post method failed", K(res));
     }
@@ -432,7 +412,7 @@ void ObAIFuncClient::clean_up()
   for (int64_t i = 0; i < curl_handles_.count(); ++i) {
     CURL *curl_handle = curl_handles_.at(i);
     if (curl_handle != nullptr) {
-      curl_multi_remove_handle(curlm_, curl_handle);
+      if (OB_NOT_NULL(curlm_)) { curl_multi_remove_handle(curlm_, curl_handle); }
       curl_easy_cleanup(curl_handle);
       curl_handles_.at(i) = nullptr;
     }
@@ -451,19 +431,11 @@ void ObAIFuncClient::clean_up()
 
 size_t ObAIFuncClient::write_callback(void *contents, size_t size, size_t nmemb, void *userp) 
 {
-  int ret = OB_SUCCESS;
-  size_t total_size = size * nmemb;
-  if (OB_ISNULL(contents)) {
-    ret = OB_INVALID_ARGUMENT;
-  } else if (total_size > 0) {
-    ObStringBuffer &result = *static_cast<ObStringBuffer *>(userp);
-    result.reserve(total_size);
-    if (OB_FAIL(result.append(static_cast<const char *>(contents), total_size, 0))) {
-    } else {
-      LOG_DEBUG("ai_function, http response", K(result.string()));
-    }
-  }
-  return OB_SUCC(ret) ? total_size : 0;
+  if (OB_ISNULL(contents) || OB_ISNULL(userp) || (size != 0 && nmemb > SIZE_MAX / size)) { return 0; }
+  const size_t total = size * nmemb;
+  ObStringBuffer &buffer = *static_cast<ObStringBuffer *>(userp);
+  if (total > OB_MAX_LONGTEXT_LENGTH || buffer.length() > OB_MAX_LONGTEXT_LENGTH - total) { return 0; }
+  return OB_SUCCESS == buffer.append(static_cast<const char *>(contents), total, 0) ? total : 0;
 }
 
 bool ObAIFuncClient::is_retryable_status_code(int64_t http_code)

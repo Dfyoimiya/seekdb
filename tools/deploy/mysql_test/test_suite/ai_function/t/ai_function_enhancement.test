@@ -1,0 +1,44 @@
+# Deterministic SQL-only main flow. Full inference / request-accounting coverage:
+# python3.11 unittest/sql/engine/expr/run_ai_function_enhancement.py
+# Its --serve-mock mode uses the same localhost:8000 endpoints below.
+# This mysqltest requires no running HTTP server and sends no network request.
+connection default;
+--disable_query_log
+--disable_result_log
+--disable_warnings
+DROP TABLE IF EXISTS aie_mysql_mainflow_text;
+--enable_warnings
+--error 0,11112
+CALL DBMS_AI_SERVICE.DROP_AI_MODEL_ENDPOINT('aie_mysql_mainflow_ep');
+--error 0,11118
+CALL DBMS_AI_SERVICE.DROP_AI_MODEL('aie_mysql_mainflow_model');
+--enable_result_log
+
+CREATE TABLE aie_mysql_mainflow_text(id INT PRIMARY KEY, template LONGTEXT, arg TEXT);
+INSERT INTO aie_mysql_mainflow_text VALUES(1,REPEAT('x',70000),'世界');
+SELECT JSON_TYPE(JSON_EXTRACT(AI_PROMPT('{0}/{1}',JSON_OBJECT('x',1),JSON_ARRAY(2,'中')),'$.args[0]')) AS object_arg,
+       JSON_TYPE(JSON_EXTRACT(AI_PROMPT('{0}/{1}',JSON_OBJECT('x',1),JSON_ARRAY(2,'中')),'$.args[1]')) AS array_arg;
+SELECT LENGTH(JSON_UNQUOTE(JSON_EXTRACT(AI_PROMPT(template,arg),'$.template'))) AS long_template_bytes,
+       HEX(JSON_UNQUOTE(JSON_EXTRACT(AI_PROMPT(template,arg),'$.args[0]'))) AS text_arg_utf8
+FROM aie_mysql_mainflow_text ORDER BY id;
+SELECT JSON_UNQUOTE(JSON_EXTRACT(AI_PROMPT('{0}',AI_PROMPT('nested {0}','ok')),'$.args[0].template')) AS nested_template;
+SELECT AI_EMBED(NULL,'x') IS NULL AS null_model,
+       AI_EMBED('aie_no_lookup_for_null',NULL) IS NULL AS null_content,
+       AI_EMBED(NULL,'x',NULL) IS NULL AS null_before_dimension;
+
+CALL DBMS_AI_SERVICE.CREATE_AI_MODEL('aie_mysql_mainflow_model','{"type":"dense_embedding","model_name":"fixture-model"}');
+CALL DBMS_AI_SERVICE.CREATE_AI_MODEL_ENDPOINT('aie_mysql_mainflow_ep','{"ai_model_name":"aie_mysql_mainflow_model","url":"http://127.0.0.1:8000/ollama/embed","provider":"OlLaMa"}');
+SELECT COUNT(*) AS ollama_without_key FROM oceanbase.DBA_OB_AI_MODEL_ENDPOINTS
+WHERE ENDPOINT_NAME='aie_mysql_mainflow_ep' AND LOWER(PROVIDER)='ollama';
+CALL DBMS_AI_SERVICE.ALTER_AI_MODEL_ENDPOINT('aie_mysql_mainflow_ep','{"provider":"OpEnAi","access_key":"fixture-key","url":"http://127.0.0.1:8000/openai/embed"}');
+SELECT COUNT(*) AS changed_to_openai FROM oceanbase.DBA_OB_AI_MODEL_ENDPOINTS
+WHERE ENDPOINT_NAME='aie_mysql_mainflow_ep' AND LOWER(PROVIDER)='openai';
+CALL DBMS_AI_SERVICE.ALTER_AI_MODEL_ENDPOINT('aie_mysql_mainflow_ep','{"provider":"OLLAMA","access_key":"","url":"http://127.0.0.1:8000/ollama/embed"}');
+SELECT COUNT(*) AS changed_to_ollama FROM oceanbase.DBA_OB_AI_MODEL_ENDPOINTS
+WHERE ENDPOINT_NAME='aie_mysql_mainflow_ep' AND LOWER(PROVIDER)='ollama';
+CALL DBMS_AI_SERVICE.DROP_AI_MODEL_ENDPOINT('aie_mysql_mainflow_ep');
+SELECT COUNT(*) AS endpoint_deleted FROM oceanbase.DBA_OB_AI_MODEL_ENDPOINTS WHERE ENDPOINT_NAME='aie_mysql_mainflow_ep';
+CALL DBMS_AI_SERVICE.DROP_AI_MODEL('aie_mysql_mainflow_model');
+DROP TABLE aie_mysql_mainflow_text;
+SELECT 1+2 AS ordinary_sql, JSON_LENGTH(JSON_ARRAY(1,2,3)) AS ordinary_json;
+--enable_query_log
