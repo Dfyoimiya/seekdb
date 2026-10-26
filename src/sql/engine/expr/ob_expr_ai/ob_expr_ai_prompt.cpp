@@ -51,12 +51,15 @@ int ObExprAIPrompt::calc_result_typeN(ObExprResType &type,
   int ret = OB_SUCCESS;
   for (int64_t i = 0; i < param_num && OB_SUCC(ret); ++i) {
     const ObObjType input_type = types_stack[i].get_type();
-    if (ob_is_string_tc(input_type)) {
-      types_stack[i].set_calc_type(ObVarcharType);
+    if (ob_is_text_tc(input_type) &&
+        types_stack[i].get_collation_type() != CS_TYPE_BINARY) {
+      // Preserve the LOB type and header for runtime materialization, so a long
+      // TEXT/LONGTEXT template or argument is not narrowed to VARCHAR.
       types_stack[i].set_calc_collation_type(CS_TYPE_UTF8MB4_BIN);
-    } else if (ob_is_text_tc(input_type) &&
-               types_stack[i].get_collation_type() != CS_TYPE_BINARY) {
-      // Preserve the LOB type and header for runtime materialization.
+    } else if (ob_is_string_tc(input_type) || ob_is_text_tc(input_type)) {
+      // VARCHAR/CHAR/BINARY/VARBINARY as before, plus BINARY-charset LOBs such as
+      // TINYBLOB/MEDIUMBLOB: the official suite requires them to render as strings.
+      types_stack[i].set_calc_type(ObVarcharType);
       types_stack[i].set_calc_collation_type(CS_TYPE_UTF8MB4_BIN);
     } else if (i > 0 && ob_is_json(input_type)) {
     } else {
