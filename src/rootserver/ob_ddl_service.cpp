@@ -2545,6 +2545,36 @@ int ObDDLService::check_need_table_redifinition_for_ddl_(const ObTableSchema &or
   return ret;
 }
 
+namespace {
+// AI COLUMN: an AI result column carries the persisted AI result flag OR has the deterministic
+// hidden sibling columns. The LOB->INPLACE special case below must ignore AI result columns:
+// their json/lob payload is managed by the AI pipeline, and dropping the last AI json column used
+// to force an offline table redefinition that renumbered columns and corrupted the
+// __all_ai_column / hidden-sibling id mapping (release blocker: json-first two-AI-column drop
+// sequence failed with -4016 on the second drop). AI drops stay on the instant path instead,
+// which is exactly what ObDDLService::drop_ai_column_cascade() cleans up atomically.
+bool is_ai_result_column_in_table(const ObTableSchema &table_schema,
+                                  const ObColumnSchemaV2 &column)
+{
+  bool is_ai = false;
+  if (column.has_column_flag(AI_COLUMN_RESULT_COLUMN_FLAG)) {
+    is_ai = true;
+  } else {
+    const char *prefixes[3] = {"__ai_state_", "__ai_request_", "__ai_spec_"};
+    char name[OB_MAX_COLUMN_NAME_BUF_LENGTH] = {'\0'};
+    for (int64_t i = 0; !is_ai && i < 3; ++i) {
+      if (OB_SUCCESS == databuff_printf(name, sizeof(name), "%s%lu", prefixes[i],
+                                        column.get_column_id())) {
+        if (NULL != table_schema.get_column_schema(name)) {
+          is_ai = true;
+        }
+      }
+    }
+  }
+  return is_ai;
+}
+} // namespace
+
 int ObDDLService::handle_drop_all_lob_columns_(const ObTableSchema &orig_table_schema,
                                                const uint64_t drop_lob_cols_cnt,
                                                const ObDDLType ddl_type,
@@ -2567,7 +2597,9 @@ int ObDDLService::handle_drop_all_lob_columns_(const ObTableSchema &orig_table_s
         }
       } else if (OB_ISNULL(col)) {
         ret = OB_ERR_UNEXPECTED;
-      } else if (is_lob_storage(col->get_data_type())) {
+      } else if (is_lob_storage(col->get_data_type())
+                 && !is_ai_result_column_in_table(orig_table_schema, *col)) {
+        // AI result columns do not participate in the all-LOB-columns offline rule.
         lob_cols_cnt_in_table++;
       }
     }
@@ -2675,7 +2707,10 @@ int ObDDLService::check_alter_table_column(obcall::ObAlterTableArg &alter_table_
           } else if (orig_column_schema->is_heap_table_primary_key_column() && orig_table_schema.is_heap_organized_table()) {
             ret = OB_NOT_SUPPORTED;
             LOG_USER_ERROR(OB_NOT_SUPPORTED, "dropping primary key columns in a heap table is");
-          } else if (is_lob_storage(orig_column_schema->get_data_type())) {
+          } else if (is_lob_storage(orig_column_schema->get_data_type())
+                     && !is_ai_result_column_in_table(orig_table_schema, *orig_column_schema)) {
+            // AI result columns are excluded from the "dropped all LOB columns => offline
+            // redefinition" rule; their AI cascade stays on the instant path (see helper).
             drop_lob_cols_cnt++;
           }
           if (OB_SUCC(ret)) {
@@ -22975,6 +23010,23 @@ int ObDDLService::drop_ai_column_cascade_offline(
       // ordinary (non AI) column
     } else {
       const uint64_t column_id = orig_column->get_column_id();
+      // Guard: only proceed when all 3 hidden siblings can be located in the origin schema.
+      // If the id mapping is already stale (e.g. a previous offline redefinition renumbered
+      // columns), fail this DDL so the transaction rolls back WITHOUT any catalog/ai-def
+      // mutation; otherwise a failed publish would leave catalog and columns inconsistent.
+      for (int64_t i = 0; OB_SUCC(ret) && i < 3; ++i) {
+        if (OB_FAIL(databuff_printf(sibling_name, sizeof(sibling_name), "%s%lu",
+                                    hidden_prefixes[i], column_id))) {
+        } else if (NULL == origin_table_schema.get_column_schema(sibling_name)) {
+          ret = OB_ERR_UNEXPECTED;
+          RS_LOG(WARN, "ai column hidden sibling missing on offline drop column, refuse to "
+                       "cascade so catalog stays atomic",
+                 KR(ret), K(column_id), KCSTRING(sibling_name));
+        }
+      }
+      if (OB_FAIL(ret)) {
+        break;
+      }
       // IMPORTANT: do NOT physically delete the hidden siblings from new_table_schema here.
       // This code runs while the table-redefinition new schema is being assembled; deleting
       // columns at this stage makes the redefinition data copy column-count mapping invalid

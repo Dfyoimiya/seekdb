@@ -1667,14 +1667,13 @@ def vector_invalidate(ctx):
         "update docs set content='vec-zero' where id=2",
         "select emb is null from docs where id=2",
         task_count_sql(db, "docs", "task.rowkey_predicate='`id` = 2'"),
-        "select count(*) from (select id from docs "
-        "order by l2_distance(emb,[0,0,0,0]) approximate limit 3) ann "
-        "where id = 2",
+        "select count(*) = 2 and sum(id = 2) = 0 from (select id from docs "
+        "order by l2_distance(emb,[0,0,0,0]) approximate limit 3) ann",
         "commit",
     ], db)
     ctx.eq("vector hidden in txn", values[0], "1")
     ctx.eq("task in txn", values[1], "1")
-    ctx.eq("old vector immediately invisible to ANN", values[2], "0")
+    ctx.eq("old vector immediately invisible to ANN", values[2], "1")
 
 
 @scenario("VEC-04", "vector", "regenerated vector visible to ANN without refresh",
