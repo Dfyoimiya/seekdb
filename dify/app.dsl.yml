@@ -1,0 +1,444 @@
+# ============================================================================
+# 记忆侦探事务所 · Memo Detective Agency
+# Dify Chatflow (advanced-chat) DSL
+#
+# 目标版本：Dify 1.18.0（DSL 0.7.0，kind=app）
+# 导入方式：Dify → 工作室 → 导入 DSL → 选择本文件
+# 导入后必须重新绑定：
+#   1) 两个模型节点/检索节点的模型与知识库（见 README.md §5.2）
+#   2) 知识检索节点 'retrieval' 的 dataset_ids → 你的「记忆侦探事务所·笔记库」
+#
+# 结构：start → retrieval → if-else ┬─(true)─→  llm ─→ answer_found
+#                                   └─(false)─→ answer_miss
+# ============================================================================
+app:
+  description: >-
+    把个人笔记变成可破案的档案库：用混合检索（向量 + 全文 + 元数据）在你的笔记里找线索，
+    命中则出「结案报告」并附证据卡，未命中则明确「查无此案」，绝不编造。
+  icon: 🕵️
+  icon_type: emoji
+  icon_background: '#1C3F5E'
+  mode: advanced-chat
+  name: 记忆侦探事务所
+  use_icon_as_answer_icon: false
+
+dependencies: []
+
+kind: app
+version: 0.7.0
+
+workflow:
+  conversation_variables: []
+  environment_variables: []
+
+  features:
+    file_upload:
+      allowed_file_extensions:
+        - .JPG
+        - .JPEG
+        - .PNG
+        - .GIF
+        - .WEBP
+        - .SVG
+      allowed_file_types:
+        - image
+      allowed_file_upload_methods:
+        - local_file
+        - remote_url
+      enabled: false
+      fileUploadConfig:
+        attachment_image_file_size_limit: 2
+        audio_file_size_limit: 50
+        batch_count_limit: 5
+        file_size_limit: 15
+        file_upload_limit: 20
+        image_file_batch_limit: 10
+        image_file_size_limit: 10
+        single_chunk_attachment_limit: 10
+        video_file_size_limit: 100
+        workflow_file_upload_limit: 10
+      image:
+        enabled: false
+        number_limits: 3
+        transfer_methods:
+          - local_file
+          - remote_url
+      number_limits: 3
+
+    opening_statement: |
+      欢迎来到 **记忆侦探事务所**。
+
+      这里不办杀人案，只办一种案子：**你明明记得自己记过，却找不到记在哪儿**。
+
+      把你的问题当作报案——越模糊越有戏，比如：
+
+      - 「我好像在哪记过一个关于 Docker 网络的知识点？」
+      - 「我上次调那个报错的解决办法写在哪了？」
+      - 「我之前抄过一段关于时间管理的话，原文是啥？」
+
+      我会在你的笔记档案里搜出线索，出具一份**结案报告 + 证据卡**（含笔记标题、日期、原文片段、匹配方式）。
+
+      ⚠️ 如果档案里确实没有，我会直接告诉你 **「查无此案」**——本所概不编造。
+
+    retriever_resource:
+      enabled: true
+
+    sensitive_word_avoidance:
+      enabled: false
+
+    speech_to_text:
+      enabled: false
+
+    suggested_questions:
+      - 我好像在哪记过一个关于 Docker 网络的知识点？
+      - 上次那个 Python 报错我是怎么解决的？
+      - 我抄过的关于时间管理的那段话原文是什么？
+
+    suggested_questions_after_answer:
+      enabled: true
+
+    text_to_speech:
+      enabled: false
+      language: ''
+      voice: ''
+
+  graph:
+    edges:
+      - data:
+          isInIteration: false
+          isInLoop: false
+          sourceType: start
+          targetType: knowledge-retrieval
+        id: edge-start-retrieval
+        source: start
+        sourceHandle: source
+        target: retrieval
+        targetHandle: target
+        type: custom
+        zIndex: 0
+
+      - data:
+          isInIteration: false
+          isInLoop: false
+          sourceType: knowledge-retrieval
+          targetType: if-else
+        id: edge-retrieval-branch
+        source: retrieval
+        sourceHandle: source
+        target: branch
+        targetHandle: target
+        type: custom
+        zIndex: 0
+
+      - data:
+          isInIteration: false
+          isInLoop: false
+          sourceType: if-else
+          targetType: llm
+        id: edge-branch-true-llm
+        source: branch
+        sourceHandle: 'true'
+        target: llm
+        targetHandle: target
+        type: custom
+        zIndex: 0
+
+      - data:
+          isInIteration: false
+          isInLoop: false
+          sourceType: if-else
+          targetType: answer
+        id: edge-branch-false-miss
+        source: branch
+        sourceHandle: 'false'
+        target: answer_miss
+        targetHandle: target
+        type: custom
+        zIndex: 0
+
+      - data:
+          isInIteration: false
+          isInLoop: false
+          sourceType: llm
+          targetType: answer
+        id: edge-llm-answer
+        source: llm
+        sourceHandle: source
+        target: answer_found
+        targetHandle: target
+        type: custom
+        zIndex: 0
+
+    nodes:
+      # ----------------------------------------------------------------------
+      # 1) 报案入口
+      # ----------------------------------------------------------------------
+      - data:
+          desc: 用户提交要查证的模糊问题
+          selected: false
+          title: 报案
+          type: start
+          variables:
+            - label: query
+              max_length: 512
+              options: []
+              required: true
+              type: text-input
+              variable: query
+        height: 116
+        id: start
+        position:
+          x: 80
+          y: 282
+        positionAbsolute:
+          x: 80
+          y: 282
+        selected: false
+        sourcePosition: right
+        targetPosition: left
+        type: custom
+        width: 244
+
+      # ----------------------------------------------------------------------
+      # 2) 档案检索（seekdb 混合检索：向量 + 全文 + 元数据）
+      # ----------------------------------------------------------------------
+      - data:
+          desc: 在「记忆侦探事务所·笔记库」中做混合检索（seekdb 向量库）
+          title: 检索笔记档案
+          type: knowledge-retrieval
+          query_variable_selector:
+            - start
+            - query
+          query_attachment_selector: []
+          dataset_ids:
+            # ⚠️ 占位符：导入后请在 Dify 界面重新选择你的知识库
+            - 00000000-0000-0000-0000-000000000001
+          retrieval_mode: multiple
+          multiple_retrieval_config:
+            top_k: 5
+            score_threshold: 0.35
+            reranking_enable: false
+            reranking_mode: weighted_score
+            weights:
+              vector_setting:
+                vector_weight: 0.65
+                embedding_provider_name: ''
+                embedding_model_name: ''
+              keyword_setting:
+                keyword_weight: 0.35
+          metadata_filtering_mode: disabled
+          metadata_filtering_conditions:
+            logical_operator: and
+            conditions: []
+          selected: false
+        height: 118
+        id: retrieval
+        position:
+          x: 384
+          y: 282
+        positionAbsolute:
+          x: 384
+          y: 282
+        selected: false
+        sourcePosition: right
+        targetPosition: left
+        type: custom
+        width: 244
+
+      # ----------------------------------------------------------------------
+      # 3) 是否有线索 —— 检索命中判定（本案的「不编造」开关）
+      # ----------------------------------------------------------------------
+      - data:
+          desc: 检索结果为空 → 查无此案；非空 → 进入推理
+          title: 是否找到线索
+          type: if-else
+          cases:
+            - case_id: 'true'
+              id: 'true'
+              logical_operator: and
+              conditions:
+                - id: 8c8a76f8-d3c2-4203-ab52-87b0abf486b9
+                  comparison_operator: not empty
+                  value: ''
+                  varType: string
+                  variable_selector:
+                    - retrieval
+                    - result
+          selected: false
+        height: 178
+        id: branch
+        position:
+          x: 688
+          y: 282
+        positionAbsolute:
+          x: 688
+          y: 282
+        selected: false
+        sourcePosition: right
+        targetPosition: left
+        type: custom
+        width: 244
+
+      # ----------------------------------------------------------------------
+      # 4) 侦探推理（命中分支）
+      # ----------------------------------------------------------------------
+      - data:
+          desc: 基于检索到的档案片段，生成结案报告 + 证据卡
+          title: 侦探推理
+          type: llm
+          model:
+            provider: langgenius/deepseek/deepseek
+            name: deepseek-chat
+            mode: chat
+            completion_params:
+              temperature: 0.3
+              max_tokens: 1200
+          prompt_template:
+            - role: system
+              text: |
+                你是「记忆侦探事务所」的首席侦探，专门在委托人的个人笔记档案里找线索。
+
+                # 你的全部信息来源
+                只有下方【档案摘录】是事实来源。档案摘录之外的任何细节，你都不知道，也不得推测。
+
+                # 硬性规则（违反即失职）
+                1. **只能使用档案摘录里出现的信息**作答。摘录没写的，就写「档案未记载」。
+                2. 绝对不要补充摘录以外的技术细节、数字、命令、日期。宁可少说，不许编。
+                3. 每条结论后面用 `[档案N]` 标注它来自第几份摘录。
+                4. 语言与委托人提问一致（默认中文）。
+
+                # 输出格式（严格遵守）
+
+                ## 🔍 结案报告
+
+                **案情摘要**：一句话复述委托人想找什么。
+
+                **结论**：2–4 句直接回答。每个关键结论带 `[档案N]`。
+
+                **下一步**：给委托人 1–2 条可以立刻做的动作（如「打开档案 2 的原文」）。
+
+                ## 🗂 证据卡
+
+                对每份实际用到的摘录，输出一张卡：
+
+                - **档案 N**｜标题：<摘录里的标题>
+                - **日期**：<摘录里的日期>
+                - **原文片段**：「<从摘录中逐字摘 1–2 句，不得改写>」
+                - **匹配理由**：<说明委托人问题中的哪些词/语义命中了这条>
+
+                ## 📌 侦探备注
+
+                如果档案之间互相矛盾，指出矛盾点；如果档案只部分回答了问题，说清缺哪一块。
+
+            - role: user
+              text: |
+                【委托人的报案问题】
+                {{#start.query#}}
+
+                【档案摘录（唯一事实来源，可能为空）】
+                {{#retrieval.result#}}
+          vision:
+            enabled: false
+            configs:
+              variable_selector: []
+          memory:
+            enabled: false
+            window:
+              enabled: false
+              size: 50
+          context:
+            enabled: true
+            variable_selector:
+              - retrieval
+              - result
+          structured_output:
+            enabled: false
+          retry_config:
+            enabled: false
+            max_retries: 1
+            retry_interval: 1000
+            exponential_backoff:
+              enabled: false
+              multiplier: 2
+              max_interval: 10000
+          selected: false
+        height: 98
+        id: llm
+        position:
+          x: 992
+          y: 200
+        positionAbsolute:
+          x: 992
+          y: 200
+        selected: false
+        sourcePosition: right
+        targetPosition: left
+        type: custom
+        width: 244
+
+      # ----------------------------------------------------------------------
+      # 5) 命中回答
+      # ----------------------------------------------------------------------
+      - data:
+          answer: |
+            {{#llm.text#}}
+          title: 出具结案报告
+          type: answer
+          variables: []
+          selected: false
+        height: 103
+        id: answer_found
+        position:
+          x: 1296
+          y: 200
+        positionAbsolute:
+          x: 1296
+          y: 200
+        selected: false
+        sourcePosition: right
+        targetPosition: left
+        type: custom
+        width: 244
+
+      # ----------------------------------------------------------------------
+      # 6) 未命中回答（固定文案，不经过模型 —— 因此永远不会编造）
+      # ----------------------------------------------------------------------
+      - data:
+          answer: |
+            ## 🚫 查无此案
+
+            我把档案库翻遍了，**没有**找到与下面这条报案相关的内容：
+
+            > {{#start.query#}}
+
+            本所的规矩是：**找不到就说找不到，绝不编一份档案给你。**
+
+            你可以试试：
+
+            1. **换个说法再报一次** —— 换成你笔记里更可能用的词，比如把「网络配置」换成「端口」「网关」「DNS」。
+            2. **缩小范围** —— 只问一个具体名词，别一次问整段经历。
+            3. **真的没记过？** 那就把它写进笔记，下次再来报案。
+          title: 查无此案
+          type: answer
+          variables: []
+          selected: false
+        height: 103
+        id: answer_miss
+        position:
+          x: 992
+          y: 420
+        positionAbsolute:
+          x: 992
+          y: 420
+        selected: false
+        sourcePosition: right
+        targetPosition: left
+        type: custom
+        width: 244
+
+    viewport:
+      x: 0
+      y: 0
+      zoom: 0.8
+
+  rag_pipeline_variables: []
