@@ -175,7 +175,7 @@ int ObIndexSSTableBuildTask::process()
     ret = OB_SUCCESS == ret ? tmp_ret : ret;
   }
   add_event_info(ret, "index sstable build task finish");
-  LOG_INFO("build index sstable finish", K(ret), "ddl_event_info", ObDDLEventInfo(GCTX.self_addr()), K(*this), K(sql_string));
+  LOG_INFO("build index sstable finish", K(ret), "ddl_event_info", ObDDLEventInfo(GCTX.self_addr()));
   return ret;
 }
 
@@ -515,7 +515,7 @@ int ObIndexBuildTask::prepare()
 
   if (state_finished) {
     (void)switch_status(ObDDLTaskStatus::WAIT_TRANS_END, true, ret);
-    LOG_INFO("prepare finished", K(ret), K(*this));
+    LOG_INFO("prepare finished", K(ret));
   }
   return ret;
 }
@@ -581,7 +581,7 @@ int ObIndexBuildTask::wait_trans_end()
 
   if (snapshot_version_ > 0 || OB_FAIL(ret)) {
     (void)switch_status(ObDDLTaskStatus::REDEFINITION, true, ret);
-    LOG_INFO("wait_trans_end finished", K(ret), K(*this));
+    LOG_INFO("wait_trans_end finished", K(ret));
   }
   return ret;
 }
@@ -947,7 +947,7 @@ int ObIndexBuildTask::wait_data_complement()
 #endif
   if (state_finished || OB_FAIL(ret)) {
     (void)switch_status(ObDDLTaskStatus::VALIDATE_CHECKSUM, true, ret);
-    LOG_INFO("wait data complement finished", K(ret), K(*this));
+    LOG_INFO("wait data complement finished", K(ret));
   }
   return ret;
 }
@@ -1170,7 +1170,7 @@ int ObIndexBuildTask::verify_checksum()
 
   if (state_finished || OB_FAIL(ret)) {
     (void)switch_status(ObDDLTaskStatus::TAKE_EFFECT, true, ret);
-    LOG_INFO("verify checksum finished", K(ret), K(*this));
+    LOG_INFO("verify checksum finished", K(ret));
   }
   return ret;
 }
@@ -1290,7 +1290,7 @@ int ObIndexBuildTask::enable_index()
   }
   if (state_finished) {
     (void)switch_status(next_status, true, ret);
-    LOG_INFO("enable index finished", K(ret), K(*this));
+    LOG_INFO("enable index finished", K(ret));
   }
   return ret;
 }
@@ -1502,7 +1502,7 @@ int ObIndexBuildTask::cleanup_impl()
     const ObDDLTaskID parent_task_id(parent_task_id_);
     ObSysDDLSchedulerUtil::on_ddl_task_finish(parent_task_id, get_task_key(), ret_code_, trace_id_);
   }
-  LOG_INFO("clean task finished", K(ret), K(*this));
+  LOG_INFO("clean task finished", K(ret));
   return ret;
 }
 

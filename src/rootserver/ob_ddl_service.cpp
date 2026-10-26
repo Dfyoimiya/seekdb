@@ -4935,7 +4935,7 @@ int ObDDLService::create_aux_index(
       }
     }
   }
-  LOG_INFO("finish create aux index", K(ret), K(arg), K(result), "ddl_event_info", ObDDLEventInfo(GCTX.self_addr()));
+  LOG_INFO("finish create aux index", K(ret), "ddl_event_info", ObDDLEventInfo(GCTX.self_addr()));
   return ret;
 }
 

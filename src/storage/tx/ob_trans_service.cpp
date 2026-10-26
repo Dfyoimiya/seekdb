@@ -423,7 +423,7 @@ int ObTransService::register_mds_into_tx(ObTxDesc &tx_desc,
     }
   }
 
-  TRANS_LOG(INFO, "register multi data source result", KR(ret), K(tx_desc), K(type), K(seq_no));
+  TRANS_LOG(INFO, "register multi data source result", KR(ret), K(type), K(seq_no));
   return ret;
 }
 

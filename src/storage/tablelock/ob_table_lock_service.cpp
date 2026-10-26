@@ -769,7 +769,7 @@ int ObTableLockService::process_lock_task_(ObTableLockCtx &ctx)
 {
   int ret = OB_SUCCESS;
   int tmp_ret = OB_SUCCESS;
-  LOG_INFO("[table lock] lock_table", K(ctx));
+  LOG_DEBUG("[table lock] lock_table");
 
   if (!ctx.is_in_trans_ && OB_FAIL(start_tx_(ctx))) {
     LOG_ERROR("failed to start trans", K(ret));
@@ -802,7 +802,7 @@ int ObTableLockService::process_lock_task_(ObTableLockCtx &ctx)
     }
   }
 
-  LOG_INFO("[table lock] lock_table", K(ret), K(ctx));
+  LOG_DEBUG("[table lock] lock_table", K(ret));
 
   return ret;
 }
@@ -1331,7 +1331,7 @@ int ObTableLockService::pack_and_execute_task_(LocalExecutor &executor,
   } else {
     retry_ctx.task_executed_ = true;
     ALLOW_NEXT_LOG();
-    LOG_INFO("execute table lock task", KR(ret), K(retry_ctx), "request", request);
+    LOG_INFO("execute table lock task", KR(ret));
   }
   return ret;
 }

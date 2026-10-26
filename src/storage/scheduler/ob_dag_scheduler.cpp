@@ -388,7 +388,7 @@ int ObITask::do_work(bool is_sys_task)
     if (dag_->is_independent()) {
       COMMON_LOG(INFO, "task finish process", K(ret), K(start_time), K(end_time), "runtime", end_time-start_time, KP(this), K_(type), K_(status), KP_(dag));
     } else {
-      COMMON_LOG(INFO, "task finish process", K(ret), K(start_time), K(end_time), "runtime", end_time-start_time, K(*this));
+      COMMON_LOG(INFO, "task finish process", K(ret), K(start_time), K(end_time), "runtime", end_time-start_time, K_(type), K_(status));
     }
   }
   return ret;
@@ -2194,7 +2194,7 @@ int ObDagPrioScheduler::schedule_one_()
     add_schedule_info_(worker->get_task()->get_dag()->get_type(), worker->get_task()->get_dag()->get_data_size());
     running_workers_.add_last(worker);
     if (task != NULL) {
-      COMMON_LOG(INFO, "schedule one task", KPC(task),
+      COMMON_LOG(INFO, "schedule one task",
         "priority", OB_DAG_PRIOS[priority_].dag_prio_str_,
         "total_running_task_cnt", scheduler_->get_total_running_task_cnt(),
         "running_task_cnts_", running_task_cnts_, "limits_", limits_,

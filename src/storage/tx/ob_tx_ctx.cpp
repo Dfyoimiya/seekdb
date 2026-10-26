@@ -1777,7 +1777,7 @@ int ObTxCtx::insert_mds_to_tx_table_(ObTxLogCb &log_cb)
       }
     }
   }
-  TRANS_LOG(INFO, "insert mds to tx_table", KR(ret), K(trans_id_), K(exec_info_.multi_data_source_.count()), K(log_cb));
+  TRANS_LOG(INFO, "insert mds to tx_table", KR(ret), K(trans_id_), K(exec_info_.multi_data_source_.count()));
   return ret;
 }
 

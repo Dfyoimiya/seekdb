@@ -109,7 +109,7 @@ int ObDDLTaskQueue::push_task(ObDDLTask *task)
         } else {
         }
       }
-      LOG_INFO("add task", K(*task), KP(task), K(common::lbt()));
+      LOG_DEBUG("add task", KP(task));
     }
   }
   if (OB_FAIL(ret) && task_add_to_list) {
@@ -152,7 +152,7 @@ int ObDDLTaskQueue::remove_task(ObDDLTask *task)
   } else if (OB_FAIL(DDL_SIM(task->get_task_id(), REMOVE_TASK_FROM_QUEUE_FAILED))) {
   } else if (OB_FAIL(task_map_.erase_refactored(task->get_task_key()))) {
   } else {
-    LOG_INFO("succ to remove task", K(*task), KP(task));
+    LOG_DEBUG("succ to remove task", KP(task));
   }
   if (OB_SUCCESS != (tmp_ret = task_id_map_.erase_refactored(task->get_ddl_task_id()))) {
     ret = OB_SUCCESS == ret ? tmp_ret : ret;
@@ -997,7 +997,7 @@ int ObDDLScheduler::create_ddl_task(const ObCreateDDLTaskParam &param,
   const obcall::ObDropIndexArg *drop_index_arg = nullptr;
   const obcall::ObRebuildIndexArg *rebuild_index_arg = nullptr;
   const obcall::ObForkTableArg *fork_table_arg = nullptr;
-  LOG_INFO("create ddl task", K(param));
+  LOG_DEBUG("create ddl task", K(param));
   if (OB_UNLIKELY(!is_inited_)) {
     ret = OB_NOT_INIT;
   } else if (OB_UNLIKELY(!param.is_valid())) {
@@ -1275,7 +1275,7 @@ int ObDDLScheduler::create_ddl_task(const ObCreateDDLTaskParam &param,
       default:
         ret = OB_NOT_SUPPORTED;
     }
-    LOG_INFO("create ddl task", K(ret), K(param), K(task_record));
+    LOG_INFO("create ddl task", K(ret));
   }
   return ret;
 }
@@ -2971,7 +2971,7 @@ int ObDDLScheduler::add_task_to_longops_mgr(ObDDLTask *ddl_task)
     } else if (OB_FAIL(longops_stat->init(ddl_task))) {
     } else if (OB_FAIL(longops_mgr.register_longops(longops_stat))) {
       if (OB_ENTRY_EXIST == ret) {
-        LOG_INFO("longops for this ddl task already registered", K(*ddl_task));
+        LOG_DEBUG("longops for this ddl task already registered", K(*ddl_task));
         ret = OB_SUCCESS;
       } else {
       }

@@ -73,6 +73,7 @@ private:
     ObString properties_;
     ObObjMeta meta_;
     ObString fulltext_;
+    bool use_default_props_; // input had no user properties (only defaults cached)
     enum OUTPUT_MODE
     {
       DEFAULT,

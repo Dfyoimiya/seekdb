@@ -161,6 +161,13 @@ public:
       common::ObIAllocator *allocator,
       const common::ObString &parser_name,
       const common::ObString &parser_properties);
+  // Initialize from an already-parsed property set: identical to the JSON overload above
+  // but without re-parsing the canonical properties JSON (used for the cached defaults).
+  int init(
+      common::ObIAllocator *allocator,
+      const common::ObString &parser_name,
+      const ObFTParserProperty &parser_property);
+  const ObFTParserProperty &get_parser_property() const { return parser_property_; }
   /**
    * Split document into multiple words
    *

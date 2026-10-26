@@ -180,6 +180,11 @@ int ObDDLTaskUtil::construct_domain_index_arg(ObSchemaGetterGuard &schema_guard,
   create_index_arg.index_option_.reset();
   create_index_arg.is_offline_rebuild_ = true;
   create_index_arg.parallelism_ = task.get_parallelism();
+  // A rebuild started by a redefinition task has no statement to ask: the task
+  // it copies the index from does not know whether the user asked for a degree
+  // of parallelism, so the derived degree is kept as it is instead of taking
+  // the computed default that a statement nobody gave a parallelism to gets.
+  create_index_arg.is_parallelism_explicit_ = true;
   if (OB_FAIL(ret)) {
   } else if (index_schema->is_vec_index_snapshot_data_type()) {
     ObString domain_index_name;
@@ -305,6 +310,46 @@ int ObDDLTaskUtil::generate_order_by_str(
     }
   }
   return ret;
+}
+
+// The order-preserving encoder's supported string collations. Keep in sync with the
+// string branches of ObOrderPerservingEncoder::encode_from_string_varlen(): the
+// opt_param('enable_newsort', 'true') hint bypasses the plan-time policy checks, so
+// a wrong answer here turns into OB_NOT_SUPPORTED at sort time.
+static bool fts_build_can_encode_collation(const ObCollationType cs)
+{
+  return cs == CS_TYPE_COLLATION_FREE || cs == CS_TYPE_BINARY
+      || cs == CS_TYPE_UTF8MB4_BIN || cs == CS_TYPE_GBK_BIN
+      || cs == CS_TYPE_GB18030_BIN || cs == CS_TYPE_GB18030_2022_BIN
+      || cs == CS_TYPE_UTF8MB4_GENERAL_CI || cs == CS_TYPE_GBK_CHINESE_CI
+      || cs == CS_TYPE_UTF16_GENERAL_CI || cs == CS_TYPE_UTF16_BIN
+      || cs == CS_TYPE_UTF16LE_GENERAL_CI || cs == CS_TYPE_UTF16LE_BIN
+      || cs == CS_TYPE_GB18030_CHINESE_CI || ObCharset::is_gb18030_2022(cs);
+}
+
+// Fulltext auxiliary-table builds sort a VARCHAR word column. The order-preserving
+// encoder only supports a fixed set of collations at run time, while the
+// opt_param('enable_newsort', 'true') hint bypasses the plan-time policy checks, so
+// encoded sort keys must only be requested when every rowkey column of the
+// destination table can actually be encoded; otherwise keep the plain comparator.
+static bool fts_build_can_encode_sortkeys(const share::schema::ObTableSchema &dest_table_schema)
+{
+  bool can_encode = true;
+  const ObRowkeyInfo &rowkey_info = dest_table_schema.get_rowkey_info();
+  for (int64_t i = 0; can_encode && i < rowkey_info.get_size(); ++i) {
+    uint64_t column_id = OB_INVALID_ID;
+    const ObColumnSchemaV2 *column = nullptr;
+    if (OB_SUCCESS != rowkey_info.get_column_id(i, column_id)) {
+      can_encode = false;
+    } else if (OB_ISNULL(column = dest_table_schema.get_column_schema(column_id))) {
+      can_encode = false;
+    } else if (ob_is_string_type(column->get_data_type())) {
+      can_encode = fts_build_can_encode_collation(column->get_collation_type());
+    } else {
+      // numeric / date / binary rowkey parts are all encodable by the encoder
+    }
+  }
+  return can_encode;
 }
 
 int ObDDLTaskUtil::generate_build_replica_sql(const int64_t data_table_id,
@@ -532,10 +577,17 @@ int ObDDLTaskUtil::generate_build_replica_sql(const int64_t data_table_id,
         if (dest_table_schema->is_vec_vid_rowkey_type()) {
           src_table_schema_version_hint_sql_string.reset();
         }
+        // Fulltext auxiliary tables sort every word of every document by its collation: encode the
+        // sort keys once per row (memcmp comparisons) instead of decoding and folding characters in
+        // every comparison. The sort falls back to plain comparisons when a key can not be encoded.
+        const char *enable_newsort = "false";
+        if (dest_table_schema->is_fts_index_aux() || dest_table_schema->is_fts_doc_word_aux()) {
+          enable_newsort = fts_build_can_encode_sortkeys(*dest_table_schema) ? "true" : "false";
+        }
         if (OB_FAIL(ret)) {
         } else {
-          if (OB_FAIL(sql_string.assign_fmt("INSERT /*+ enable_parallel_dml parallel(%ld) opt_param('ddl_execution_id', %ld) opt_param('ddl_task_id', %ld) opt_param('enable_newsort', 'false') %.*s use_px */INTO `%.*s`.`%.*s` %.*s(%.*s) SELECT /*+ index(`%.*s` primary) %.*s */ %.*s from `%.*s`.`%.*s` %.*s as of snapshot %ld %.*s",
-              real_parallelism, execution_id, task_id,
+          if (OB_FAIL(sql_string.assign_fmt("INSERT /*+ enable_parallel_dml parallel(%ld) opt_param('ddl_execution_id', %ld) opt_param('ddl_task_id', %ld) opt_param('enable_newsort', '%s') %.*s use_px */INTO `%.*s`.`%.*s` %.*s(%.*s) SELECT /*+ index(`%.*s` primary) %.*s */ %.*s from `%.*s`.`%.*s` %.*s as of snapshot %ld %.*s",
+              real_parallelism, execution_id, task_id, enable_newsort,
               static_cast<int>(strlen(io_read_hint)), io_read_hint,
               static_cast<int>(new_dest_database_name.length()), new_dest_database_name.ptr(), static_cast<int>(new_dest_table_name.length()), new_dest_table_name.ptr(),
               static_cast<int>(partition_names.length()), partition_names.ptr(),

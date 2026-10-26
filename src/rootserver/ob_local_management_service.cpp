@@ -1109,7 +1109,7 @@ int ObLocalManagementService::create_aux_index(
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_FAIL(ddl_service_.create_aux_index(arg, result))) {
   }
-  LOG_INFO("finish generate aux index schema", K(ret), K(arg), K(result), "ddl_event_info", ObDDLEventInfo(GCTX.self_addr()));
+  LOG_INFO("finish generate aux index schema", K(ret), "ddl_event_info", ObDDLEventInfo(GCTX.self_addr()));
   return ret;
 }
 

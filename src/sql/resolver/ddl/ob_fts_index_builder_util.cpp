@@ -25,6 +25,7 @@
 #include "data_plane/fts/ob_fts_parser_helper.h"
 #include "share/schema/ob_multi_version_schema_service.h"
 #include "share/schema/ob_schema_utils.h"
+#include "share/rc/ob_server_runtime.h"
 
 namespace oceanbase
 {
@@ -588,7 +589,7 @@ int ObFtsIndexBuilderUtil::adjust_fts_args(
     }
   }
 
-  FLOG_INFO("adjust fts arg finished", K(ret), K(index_arg));
+  LOG_DEBUG("adjust fts arg finished", K(ret));
   return ret;
 }
 
@@ -653,7 +654,7 @@ int ObFtsIndexBuilderUtil::set_fts_rowkey_doc_table_columns(
                                                         true/*is_specified_storing_col*/))) {
       } else if (OB_FAIL(index_schema.sort_column_array_by_column_id())) {
       } else {
-        LOG_INFO("succeed to set fts_rowkey_doc table columns", K(index_schema));
+        LOG_DEBUG("succeed to set fts_rowkey_doc table columns", K(index_schema));
       }
     }
   }
@@ -724,7 +725,7 @@ int ObFtsIndexBuilderUtil::set_fts_doc_rowkey_table_columns(
       if (OB_FAIL(ret)) {
       } else if (OB_FAIL(index_schema.sort_column_array_by_column_id())) {
       } else {
-        LOG_INFO("succeed to set fts_doc_rowkey table columns", K(index_schema));
+        LOG_DEBUG("succeed to set fts_doc_rowkey table columns", K(index_schema));
       }
     }
   }
@@ -800,7 +801,7 @@ int ObFtsIndexBuilderUtil::set_fts_index_table_columns(
     }
     if (FAILEDx(index_schema.sort_column_array_by_column_id())) {
     } else {
-      LOG_INFO("succeed to set fts index table columns", K(index_schema));
+      LOG_DEBUG("succeed to set fts index table columns");
     }
   }
   return ret;
@@ -1022,7 +1023,7 @@ int ObFtsIndexBuilderUtil::generate_doc_id_column(
           if (OB_ISNULL(doc_id_col)) {
             ret = OB_ERR_UNEXPECTED;
           } else {
-            LOG_INFO("succeed to generate doc id column", KCSTRING(col_name_buf), K(col_id), K(data_schema));
+            LOG_DEBUG("succeed to generate doc id column", KCSTRING(col_name_buf), K(col_id));
           }
         }
       }
@@ -1031,9 +1032,16 @@ int ObFtsIndexBuilderUtil::generate_doc_id_column(
   return ret;
 }
 
+// Upper bound for the degree of parallelism given to a fulltext index build that
+// was left at the default. The tenant CPU quota is used directly (one worker per
+// available CPU); four workers per auxiliary build already saturates the benefit
+// measured on the benchmark (more only adds memory and writer contention).
+static const int64_t FTS_BUILD_MAX_DEFAULT_PARALLELISM = 4;
+
 int ObFtsIndexBuilderUtil::decide_parallelism(
     const share::schema::ObIndexType index_type,
     const int64_t original_parallelism,
+    const bool is_parallelism_explicit,
     int64_t &decided_parallelism)
 {
   int ret = OB_SUCCESS;
@@ -1047,7 +1055,25 @@ int ObFtsIndexBuilderUtil::decide_parallelism(
       case share::schema::ObIndexType::INDEX_TYPE_DOC_ID_ROWKEY_LOCAL:
       case share::schema::ObIndexType::INDEX_TYPE_FTS_INDEX_LOCAL:
       case share::schema::ObIndexType::INDEX_TYPE_FTS_DOC_WORD_LOCAL:
-        decided_parallelism = MAX(original_parallelism / 3, 1L);
+        // A fulltext build is a scan, a tokenize, a global sort and a write, and
+        // it parallelises well, yet each of the three auxiliary builds above is
+        // given a third of the statement parallelism, and the statement
+        // parallelism is 1 unless somebody asked otherwise. On an otherwise idle
+        // machine that pins every auxiliary build to a single PX worker, which is
+        // the bottleneck for the whole statement. A statement whose parallelism
+        // was asked for keeps the existing derivation, an explicitly serial one
+        // included; only the default case gets a computed degree.
+        if (original_parallelism <= 1 && !is_parallelism_explicit) {
+          // server_cpu_count() is the tenant's CPU quota derived from the machine
+          // size (for example 3 on a 10-core host, 2 on 8 cores, 1 on <=4 cores),
+          // so one worker per available CPU is a real degree of parallelism even
+          // when the statement itself carries none. Never go below serial.
+          const double available_cpu = share::server_cpu_count();
+          decided_parallelism = MIN(FTS_BUILD_MAX_DEFAULT_PARALLELISM,
+                                    MAX(static_cast<int64_t>(available_cpu), 1L));
+        } else {
+          decided_parallelism = MAX(original_parallelism / 3, 1L);
+        }
         break;
       case share::schema::ObIndexType::INDEX_TYPE_NORMAL_MULTIVALUE_LOCAL:
       case share::schema::ObIndexType::INDEX_TYPE_UNIQUE_MULTIVALUE_LOCAL:
@@ -1060,6 +1086,8 @@ int ObFtsIndexBuilderUtil::decide_parallelism(
         decided_parallelism = 1;
         break;
     }
+    LOG_INFO("decide index build parallelism", K(index_type), K(original_parallelism),
+             K(is_parallelism_explicit), K(decided_parallelism));
   }
   return ret;
 }
@@ -1170,7 +1198,7 @@ int ObFtsIndexBuilderUtil::generate_word_segment_column(
             if (OB_ISNULL(word_segment_col)) {
               ret = OB_ERR_UNEXPECTED;
             } else {
-              LOG_INFO("succeed to generate word segment column", KCSTRING(col_name_buf), K(col_id), K(data_schema));
+              LOG_DEBUG("succeed to generate word segment column", KCSTRING(col_name_buf), K(col_id));
             }
           }
         }
@@ -1274,7 +1302,7 @@ int ObFtsIndexBuilderUtil::generate_word_count_column(
             if (OB_ISNULL(word_count_col)) {
               ret = OB_ERR_UNEXPECTED;
             } else {
-              LOG_INFO("succeed to generate word count column", K(col_id), K(data_schema));
+              LOG_DEBUG("succeed to generate word count column", K(col_id));
             }
           }
         }
@@ -1374,7 +1402,7 @@ int ObFtsIndexBuilderUtil::generate_doc_length_column(
             if (OB_ISNULL(doc_length_col)) {
               ret = OB_ERR_UNEXPECTED;
             } else {
-              LOG_INFO("succeed to generate document length column", K(col_id), K(data_schema));
+              LOG_DEBUG("succeed to generate document length column", K(col_id));
             }
           }
         }

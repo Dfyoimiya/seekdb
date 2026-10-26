@@ -479,7 +479,7 @@ int ObTablet::init_for_merge(
     }
 
     is_inited_ = true;
-    LOG_INFO("succeeded to init tablet for mini/minor/major merge", K(ret), K(param), K(old_tablet), KPC(this));
+    LOG_INFO("succeeded to init tablet for mini/minor/major merge", K(ret));
   }
 
   if (OB_UNLIKELY(!is_inited_)) {
@@ -1211,8 +1211,7 @@ int ObTablet::init_with_mds_sstable(
       set_next_tablet_guard(old_tablet.next_tablet_guard_);
     }
     is_inited_ = true;
-    LOG_INFO("succeeded to init tablet with mds sstable",
-        K(ret), K(flush_scn), K(param), K(old_tablet), KPC(this));
+    LOG_INFO("succeeded to init tablet with mds sstable", K(ret), K(flush_scn));
   }
   ObTabletObjLoadHelper::free(tmp_arena_allocator, old_storage_schema);
   return ret;

@@ -12077,11 +12077,14 @@ int ObLogPlan::prepare_text_retrieval_scan(const ObIArray<ObRawExpr *> &scan_mat
   } else if (OB_FAIL(prepare_text_retrieval_info(table_scan->get_real_ref_table_id(),
                                                  table_scan->get_index_table_id(),
                                                  match_against,
-                                                 table_scan->get_text_retrieval_info()))) {
+                                                 table_scan->get_text_retrieval_info(),
+                                                 true /*allow_skip_relevance*/))) {
   } else {
     ObTextRetrievalInfo &tr_info = table_scan->get_text_retrieval_info();
     tr_info.match_expr_ = match_against;
-    tr_info.pushdown_match_filter_ = match_pred;
+    // Without score calculation the retrieval scan itself returns exactly the matched documents,
+    // so the score filter is always true and needs no evaluation.
+    tr_info.pushdown_match_filter_ = tr_info.need_calc_relevance_ ? match_pred : nullptr;
     // The mapping table is absent when the data-table rowkey is used as the document ID.
     table_scan->set_doc_id_index_table_id(tr_info.doc_id_idx_tid_);
     if (table_scan->is_vec_adaptive_scan() || table_scan->is_vec_idx_scan_post_filter()) {
@@ -12213,7 +12216,8 @@ int ObLogPlan::prepare_text_retrieval_merge(const ObIArray<ObRawExpr *> &merge_m
 int ObLogPlan::prepare_text_retrieval_info(const uint64_t ref_table_id,
                                            const uint64_t index_table_id,
                                            ObMatchFunRawExpr *match_against,
-                                           ObTextRetrievalInfo &tr_info)
+                                           ObTextRetrievalInfo &tr_info,
+                                           const bool allow_skip_relevance)
 {
   int ret = OB_SUCCESS;
   ObSchemaGetterGuard *schema_guard = NULL;
@@ -12293,19 +12297,19 @@ int ObLogPlan::prepare_text_retrieval_info(const uint64_t ref_table_id,
       }
     }
   }
+  if (OB_FAIL(ret) || !allow_skip_relevance) {
+  } else if (NATURAL_LANGUAGE_MODE != match_against->get_mode_flag()
+             || match_against->is_es_match()) {
+    // boolean / phrase modes decide matching documents with the per-token state
+  } else if (OB_FAIL(ObTransformUtils::check_need_calc_match_score(get_optimizer_context().get_exec_ctx(),
+                                                                   get_stmt(),
+                                                                   match_against,
+                                                                   need_calc_relevance,
+                                                                   constraints))) {
+  } else if (!need_calc_relevance &&
+             OB_FAIL(append_array_no_dup(get_optimizer_context().get_query_ctx()->all_expr_constraints_, constraints))) {
+  }
   if (OB_SUCC(ret)) {
-    /*
-    if (OB_FAIL(ObTransformUtils::check_need_calc_match_score(get_optimizer_context().get_exec_ctx(),
-                                                              get_stmt(),
-                                                              match_against,
-                                                              need_calc_relevance,
-                                                              constraints))) {
-      LOG_WARN("failed to check need calc relevance", K(ret));
-    } else if (!need_calc_relevance &&
-               OB_FAIL(append_array_no_dup(get_optimizer_context().get_query_ctx()->all_expr_constraints_, constraints))) {
-      LOG_WARN("failed to append array no dup", K(ret));
-    }
-    */
     tr_info.match_expr_ = match_against;
     tr_info.inv_idx_tid_ = inv_idx_tid;
     tr_info.fwd_idx_tid_ = fwd_idx_tid;
@@ -12767,7 +12771,6 @@ int ObLogPlan::try_push_topn_into_text_retrieval_scan(ObLogicalOperator *&top,
   int ret = OB_SUCCESS;
   need_further_sort = true;
   ObLogTableScan *table_scan = NULL;
-  bool has_multi_sort_keys = false;
   ObRawExpr *pushed_limit_expr = NULL;
   ObRawExpr *pushed_offset_expr = NULL;
   if (OB_ISNULL(top) || OB_ISNULL(get_stmt())) {
@@ -12780,11 +12783,13 @@ int ObLogPlan::try_push_topn_into_text_retrieval_scan(ObLogicalOperator *&top,
   } else if (table_scan->get_filter_exprs().count() != 0 ||
              table_scan->get_pushdown_filter_exprs().count() != 0) {
     // do nothing, topn pushdown requires that only match filter exists on the base table.
-  } else if (sort_keys.count() >= 1 && OB_NOT_NULL(sort_keys.at(0).expr_) &&
+  } else if (sort_keys.count() > 1) {
+    // Score-only Top-K can discard boundary ties needed by secondary sort keys.
+    // Keep all candidates for the outer sort to apply the complete ordering.
+  } else if (sort_keys.count() == 1 && OB_NOT_NULL(sort_keys.at(0).expr_) &&
              sort_keys.at(0).expr_ == table_scan->get_text_retrieval_info().match_expr_) {
     // only accept match expr as prefix sort key.
-    has_multi_sort_keys = sort_keys.count() == 1 ? false : true;
-    need_further_sort = has_multi_sort_keys || table_scan->use_das() || need_exchange;
+    need_further_sort = table_scan->use_das() || need_exchange;
     pushed_limit_expr = need_further_sort ? topn_expr : limit_expr;
     pushed_offset_expr = need_further_sort ? NULL : offset_expr;
     ObSEArray<OrderItem, 1> tmp_sort_keys;
@@ -12792,7 +12797,7 @@ int ObLogPlan::try_push_topn_into_text_retrieval_scan(ObLogicalOperator *&top,
     table_scan->get_text_retrieval_info().topk_offset_expr_ = pushed_offset_expr;
     table_scan->get_text_retrieval_info().sort_key_.expr_ = sort_keys.at(0).expr_;
     table_scan->get_text_retrieval_info().sort_key_.order_type_ = sort_keys.at(0).order_type_;
-    table_scan->get_text_retrieval_info().with_ties_ = (has_multi_sort_keys || is_fetch_with_ties);
+    table_scan->get_text_retrieval_info().with_ties_ = is_fetch_with_ties;
     if (OB_FAIL(tmp_sort_keys.push_back(sort_keys.at(0)))) {
     } else if (OB_FAIL(table_scan->set_op_ordering(tmp_sort_keys))) {
     }

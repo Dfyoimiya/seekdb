@@ -485,9 +485,7 @@ int ObSSTableIndexBuilder::init(
       is_inited_ = true;
     }
   }
-  LOG_INFO("init sstable index builder", K(ret), K(data_desc),
-           K(index_store_desc_), K(container_store_desc_), K(leaf_store_desc_),
-           KP(this));
+  LOG_INFO("init sstable index builder", K(ret), KP(this));
   return ret;
 }
 

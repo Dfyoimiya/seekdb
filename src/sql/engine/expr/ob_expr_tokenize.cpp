@@ -75,6 +75,54 @@ int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &e
   return ret;
 }
 
+namespace
+{
+// Reuse the scratch word map of TOKENIZE() across calls on the same thread. The map
+// only groups the tokens of the current call, and its bucket count is a pure function
+// of the input length, so reusing it removes one bucket-array allocation, one node
+// allocation per distinct token, and the matching frees from every call while keeping
+// the same bucket layout (and therefore the same output order).
+class ObTokenizeWordMapHolder final
+{
+public:
+  ObTokenizeWordMapHolder() : bkt_cnt_(0) {}
+  ~ObTokenizeWordMapHolder() { map_.destroy(); }
+  int prepare(const int64_t bkt_cnt)
+  {
+    int ret = OB_SUCCESS;
+    if (bkt_cnt_ == bkt_cnt) {
+      map_.reuse();
+    } else {
+      // the bucket count depends on the input length and changes between statements;
+      // recreate the map for a different shape instead of initializing it twice
+      if (bkt_cnt_ > 0) {
+        map_.destroy();
+        bkt_cnt_ = 0;
+      }
+      if (OB_FAIL(map_.create(bkt_cnt, common::ObMemAttr("FTWordMap")))) {
+      } else {
+        bkt_cnt_ = bkt_cnt;
+      }
+    }
+    return ret;
+  }
+  storage::ObFTWordMap &map() { return map_; }
+private:
+  storage::ObFTWordMap map_;
+  int64_t bkt_cnt_;
+};
+// Cache the parsed default parser properties of TOKENIZE() per thread: the canonical
+// defaults JSON is otherwise parsed (and a JSON tree + arena allocated) on every call.
+struct ObTokenizePreparedProps final
+{
+  ObTokenizePreparedProps() : valid_(false), name_len_(0) {}
+  bool valid_;
+  char name_[storage::OB_FT_PARSER_NAME_LENGTH];
+  int32_t name_len_;
+  storage::ObFTParserProperty property_;
+};
+} // namespace
+
 int ObExprTokenize::tokenize_fulltext(const TokenizeParam &param,
                                       TokenizeParam::OUTPUT_MODE mode,
                                       ObIAllocator &allocator,
@@ -84,14 +132,32 @@ int ObExprTokenize::tokenize_fulltext(const TokenizeParam &param,
   storage::ObFTParseHelper tokenize_helper;
   const int64_t ft_word_bkt_cnt = MIN(MAX(param.fulltext_.length() / 2, 2), 997);
   int64_t doc_len = 0;
-  storage::ObFTWordMap token_map;
+  static thread_local ObTokenizeWordMapHolder word_map_holder;
+  storage::ObFTWordMap &token_map = word_map_holder.map();
 
-  ObArenaAllocator tmp_parse_alloc(ObMemAttr("Tmp buffer"));
-
+  static thread_local ObTokenizePreparedProps prepared_props;
   if (TokenizeParam::OUTPUT_MODE::DEFAULT != mode && TokenizeParam::OUTPUT_MODE::ALL != mode) {
     ret = OB_INVALID_ARGUMENT;
-  } else if (OB_FAIL(tokenize_helper.init(&allocator, param.parser_name_, param.properties_))) {
-  } else if (OB_FAIL(token_map.create(ft_word_bkt_cnt, common::ObMemAttr("FTWordMap")))) {
+  } else {
+    const bool can_use_cached = param.use_default_props_ && prepared_props.valid_
+        && prepared_props.name_len_ == param.parser_name_.length()
+        && 0 == MEMCMP(prepared_props.name_, param.parser_name_.ptr(),
+                       param.parser_name_.length());
+    if (can_use_cached) {
+      ret = tokenize_helper.init(&allocator, param.parser_name_, prepared_props.property_);
+    } else {
+      ret = tokenize_helper.init(&allocator, param.parser_name_, param.properties_);
+      if (OB_SUCC(ret) && param.use_default_props_
+          && param.parser_name_.length() <= static_cast<int64_t>(sizeof(prepared_props.name_))) {
+        MEMCPY(prepared_props.name_, param.parser_name_.ptr(), param.parser_name_.length());
+        prepared_props.name_len_ = param.parser_name_.length();
+        prepared_props.property_ = tokenize_helper.get_parser_property();
+        prepared_props.valid_ = true;
+      }
+    }
+  }
+  if (OB_FAIL(ret)) {
+  } else if (OB_FAIL(word_map_holder.prepare(ft_word_bkt_cnt))) {
   } else if (
       (0 != param.fulltext_.length())
       && OB_FAIL(tokenize_helper.segment(
@@ -128,6 +194,7 @@ ObExprTokenize::TokenizeParam ::TokenizeParam()
     parser_name_(ObString(OB_DEFAULT_FULLTEXT_PARSER_NAME)),
     meta_(),
     fulltext_(),
+    use_default_props_(false),
     output_mode_(OUTPUT_MODE::DEFAULT)
 {
 }
@@ -372,18 +439,63 @@ int ObExprTokenize::parse_parser_properties(const ObExpr &expr,
   return ret;
 }
 
+namespace
+{
+// The formatted properties of a parser without user-given properties only depend on the parser
+// name, keep the last ones of each thread instead of rebuilding the json for every call.
+class ObTokenizeDefaultPropsCache final
+{
+public:
+  ObTokenizeDefaultPropsCache() : name_len_(0), props_len_(0), valid_(false) {}
+  bool get(const ObString &parser_name, ObIAllocator &allocator, ObString &props) const
+  {
+    bool found = false;
+    if (valid_ && parser_name.length() == name_len_
+        && 0 == MEMCMP(parser_name.ptr(), name_, name_len_)) {
+      found = OB_SUCCESS == ob_write_string(allocator, ObString(props_len_, props_), props);
+    }
+    return found;
+  }
+  void put(const ObString &parser_name, const ObString &props)
+  {
+    if (parser_name.length() <= MAX_NAME_LEN && props.length() <= MAX_PROPS_LEN) {
+      MEMCPY(name_, parser_name.ptr(), parser_name.length());
+      MEMCPY(props_, props.ptr(), props.length());
+      name_len_ = parser_name.length();
+      props_len_ = props.length();
+      valid_ = true;
+    }
+  }
+private:
+  static const int64_t MAX_NAME_LEN = storage::OB_FT_PARSER_NAME_LENGTH;
+  static const int64_t MAX_PROPS_LEN = 1024;
+  char name_[MAX_NAME_LEN];
+  char props_[MAX_PROPS_LEN];
+  int32_t name_len_;
+  int32_t props_len_;
+  bool valid_;
+};
+} // namespace
+
 int ObExprTokenize::TokenizeParam::reform_parser_properties(const ObString &properties)
 {
   int ret = OB_SUCCESS;
   storage::ObFTParserJsonProps parser_properties;
+  static thread_local ObTokenizeDefaultPropsCache default_props_cache;
+  const bool use_default = properties.empty();
+  use_default_props_ = use_default;
 
-  if (OB_FAIL(parser_properties.init())) {
+  if (use_default && default_props_cache.get(parser_name_, allocator_, properties_)) {
+    // the same as the rebuild below
+  } else if (OB_FAIL(parser_properties.init())) {
   } else if (OB_FAIL(parser_properties.parse_from_valid_str(properties))) {
     LOG_USER_ERROR(OB_INVALID_ARGUMENT, "parser properties invalid.");
   } else if (OB_FAIL(parser_properties.rebuild_props_for_ddl(parser_name_,
                                                              ObCollationType::CS_TYPE_UTF8MB4_BIN,
                                                              true))) {
   } else if (OB_FAIL(parser_properties.to_format_json(allocator_, properties_))) {
+  } else if (use_default) {
+    default_props_cache.put(parser_name_, properties_);
   }
 
   return ret;

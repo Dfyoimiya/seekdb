@@ -1614,7 +1614,7 @@ int ObIndexBuilder::generate_schema(
           schema.set_index_params(arg.index_schema_.get_index_params());
         }
         schema.set_name_generated_type(arg.index_schema_.get_name_generated_type());
-        LOG_INFO("finish generate index schema", K(schema), K(arg), K(need_generate_index_schema_column), K(global_index_without_column_info));
+        LOG_INFO("finish generate index schema", K(need_generate_index_schema_column), K(global_index_without_column_info));
       }
     }
     if (OB_FAIL(ret)) {

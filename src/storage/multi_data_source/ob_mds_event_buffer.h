@@ -273,12 +273,11 @@ struct ObMdsEventBuffer {
                 const char *file,
                 const uint32_t line,
                 const char *func) {
-      if (OB_NOT_NULL(file) && OB_UNLIKELY(line != 0) && OB_NOT_NULL(func) && OB_NOT_NULL(event.event_)) {
+      if (OB_NOT_NULL(file) && OB_UNLIKELY(line != 0) && OB_NOT_NULL(func) && OB_NOT_NULL(event.event_)
+          && OB_UNLIKELY(OB_LOGGER.need_to_print(::oceanbase::common::OB_LOG_ROOT::M_MDS, OB_LOG_LEVEL_DEBUG))) {
         share::ObTaskController::get().allow_next_syslog();
-        if (OB_UNLIKELY(OB_LOGGER.need_to_print(::oceanbase::common::OB_LOG_ROOT::M_MDS, OB_LOG_LEVEL_INFO))) {
-          ::oceanbase::common::OB_PRINT("[MDS.EVENT]", OB_LOG_LEVEL_INFO, file, line, func, OB_SUCCESS,
-                                        event.event_, LOG_KVS(K(key), K(event), KPC(mds_table)));
-        }
+        ::oceanbase::common::OB_PRINT("[MDS.EVENT]", OB_LOG_LEVEL_DEBUG, file, line, func, OB_SUCCESS,
+                                      event.event_, LOG_KVS(K(key)));
       }
       if (is_inited_) {
         (void) mds_event_cache_.append(key, event, file, line, func);

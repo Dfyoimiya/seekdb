@@ -2408,6 +2408,19 @@ int ObSql::generate_physical_plan(ParseResult &parse_result,
   return ret;
 }
 
+// Internal SQL (including the statements a DDL task issues to build its auxiliary
+// tables) is not explainable and its plan text is never queried, so the expensive
+// plan-text formatting and storing can be skipped for it. DDL statements are also
+// executed through the root server and have no EXPLAIN surface. User DML/SELECT keeps
+// the original plan-info behaviour.
+static bool skip_plan_info_for_stmt(const ObSQLSessionInfo *session, const ObDMLStmt *stmt)
+{
+  return nullptr != session
+      && (session->is_inner()
+          || (nullptr != stmt && ObStmt::is_ddl_stmt(stmt->get_stmt_type(),
+                                                     stmt->has_global_variable())));
+}
+
 int ObSql::generate_plan(ParseResult &parse_result,
                         ObPlanCacheCtx *pc_ctx,
                         ObSqlCtx &sql_ctx,
@@ -2530,7 +2543,8 @@ int ObSql::generate_plan(ParseResult &parse_result,
                                      logical_plan, phy_plan))) {
     } else if (OB_FAIL(prepare_outline_for_phy_plan(logical_plan,
                                                     phy_plan))) {
-    } else if (logical_plan->get_optimizer_context().is_online_ddl()) {
+    } else if (!skip_plan_info_for_stmt(session_info, stmt)
+               && logical_plan->get_optimizer_context().is_online_ddl()) {
       int tmp_ret = OB_SUCCESS;
       ObExplainDisplayOpt option;
       option.with_tree_line_ = false;
@@ -2551,8 +2565,19 @@ int ObSql::generate_plan(ParseResult &parse_result,
     }
     END_OPT_TRACE(session_info);
     if (OB_SUCC(ret)) {
+      // The internal SQL statements issued by a DDL task are never EXPLAINed and never
+      // enter the plan cache, but formatting and storing their plan is charged to the
+      // DDL statement: a fulltext index build runs thousands of output expressions per
+      // ALTER, and this formatting alone was measured as a large part of the build's
+      // CPU. Skip it for inner DDL sessions only; user statements are unchanged.
+      // Never needed for internal SQL: it is not explainable and its plan text is not
+      // queried; formatting it is a measurable part of a fulltext index build's CPU.
+      // DDL statements themselves are treated the same way: they are executed by the
+      // root server and their plan text is not part of the user's EXPLAIN surface
+      // (EXPLAIN of a DDL is not a supported statement). User DML/SELECT is unchanged.
+      const bool skip_store_plan = skip_plan_info_for_stmt(session_info, stmt);
       ObSqlPlan sql_plan(result.get_mem_pool());
-      if (stmt->is_explain_stmt()) {
+      if (stmt->is_explain_stmt() || skip_store_plan) {
         // do nothing
       } else if (OB_FAIL(sql_plan.store_sql_plan(logical_plan, phy_plan))) {
       } else {
