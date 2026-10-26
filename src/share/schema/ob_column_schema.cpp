@@ -518,6 +518,84 @@ int ObColumnSchemaV2::add_type_info(const ObString &type_info)
   return add_string_to_array(type_info, extended_type_info_);
 }
 
+int ObColumnSchemaV2::get_ai_column_info(ObAiColumnInfo &info) const
+{
+  int ret = OB_SUCCESS;
+  info.reset();
+  const char *tag = ObAiColumnInfo::COMMENT_TAG();
+  const int64_t tag_len = static_cast<int64_t>(strlen(tag));
+  if (OB_UNLIKELY(!is_ai_column())) {
+    ret = OB_INVALID_ARGUMENT;
+    SHARE_SCHEMA_LOG(WARN, "column is not ai column", K(ret), K_(column_id));
+  } else if (OB_ISNULL(comment_.ptr()) || comment_.length() < tag_len) {
+    ret = OB_INVALID_ARGUMENT;
+    SHARE_SCHEMA_LOG(WARN, "ai column comment is empty", K(ret), K_(column_id));
+  } else {
+    int64_t tag_off = -1;
+    for (int64_t i = 0; OB_SUCC(ret) && i + tag_len <= comment_.length(); ++i) {
+      if (0 == MEMCMP(comment_.ptr() + i, tag, tag_len)) {
+        tag_off = i;
+        break;
+      }
+    }
+    if (OB_UNLIKELY(tag_off < 0)) {
+      ret = OB_INVALID_ARGUMENT;
+      SHARE_SCHEMA_LOG(WARN, "ai column comment tag not found", K(ret), K_(column_id));
+    } else {
+      const int64_t data_off = tag_off + tag_len;
+      if (OB_FAIL(info.deserialize_from_string(comment_.ptr() + data_off,
+                                               comment_.length() - data_off))) {
+        SHARE_SCHEMA_LOG(WARN, "deserialize ai column info failed", K(ret), K_(column_id));
+      }
+    }
+  }
+  return ret;
+}
+
+int ObColumnSchemaV2::set_ai_column_info(const ObAiColumnInfo &info)
+{
+  int ret = OB_SUCCESS;
+  ObArenaAllocator allocator(ObModIds::OB_SCHEMA_OB_SCHEMA_ARENA);
+  ObString data;
+  const char *tag = ObAiColumnInfo::COMMENT_TAG();
+  const int64_t tag_len = static_cast<int64_t>(strlen(tag));
+  if (OB_FAIL(info.serialize_to_string(allocator, data))) {
+    SHARE_SCHEMA_LOG(WARN, "serialize ai column info failed", K(ret));
+  } else {
+    int64_t base_len = comment_.length();
+    if (OB_NOT_NULL(comment_.ptr())) {
+      for (int64_t i = 0; i + tag_len <= comment_.length(); ++i) {
+        if (0 == MEMCMP(comment_.ptr() + i, tag, tag_len)) {
+          base_len = i;
+          break;
+        }
+      }
+    } else {
+      base_len = 0;
+    }
+    const int64_t total_len = base_len + tag_len + data.length();
+    char *buf = static_cast<char *>(allocator.alloc(total_len));
+    if (OB_ISNULL(buf)) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+      SHARE_SCHEMA_LOG(WARN, "alloc ai column comment buffer failed", K(ret));
+    } else {
+      if (base_len > 0) {
+        MEMCPY(buf, comment_.ptr(), base_len);
+      }
+      MEMCPY(buf + base_len, tag, tag_len);
+      MEMCPY(buf + base_len + tag_len, data.ptr(), data.length());
+      ObString new_comment(static_cast<ObString::obstr_size_t>(total_len), buf);
+      if (OB_FAIL(set_comment(new_comment))) {
+        SHARE_SCHEMA_LOG(WARN, "set ai column comment failed", K(ret));
+      } else {
+        set_ai_column();
+      }
+    }
+  }
+  return ret;
+}
+
+
 int ObColumnSchemaV2::convert_column_id(const hash::ObHashMap<uint64_t, uint64_t> &column_id_map)
 {
   int ret = OB_SUCCESS;

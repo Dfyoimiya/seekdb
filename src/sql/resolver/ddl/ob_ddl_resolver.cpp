@@ -1924,6 +1924,11 @@ int ObDDLResolver::resolve_column_definition(ObColumnSchemaV2 &column,
                                                          allow_has_default))) {
       }
     }
+    if (OB_SUCC(ret) && AI_COLUMN_DEFINITION_NUM_CHILD == node->num_child_) {
+      if (OB_FAIL(resolve_ai_column_definition(column, node, table_schema))) {
+        SQL_RESV_LOG(WARN, "fail to resolve ai column definition", K(ret));
+      }
+    }
     // Specify the position of the column for add column syntax
     if (OB_SUCC(ret)) {
       ParseNode *pos_node = NULL;
@@ -1964,6 +1969,147 @@ int ObDDLResolver::resolve_column_definition(ObColumnSchemaV2 &column,
           }
         }
       }
+    }
+  }
+  return ret;
+}
+
+int ObDDLResolver::resolve_ai_column_definition(ObColumnSchemaV2 &column, ParseNode *node,
+                                                  const ObTableSchema &table_schema)
+{
+  int ret = OB_SUCCESS;
+  ObAiColumnInfo info;
+  ParseNode *expr_node = NULL;
+  ParseNode *params_node = NULL;
+  if (OB_ISNULL(node) || AI_COLUMN_DEFINITION_NUM_CHILD != node->num_child_) {
+    ret = OB_ERR_UNEXPECTED;
+    SQL_RESV_LOG(WARN, "invalid ai column parse node", K(ret));
+  } else if (OB_ISNULL(expr_node = node->children_[4])) {
+    ret = OB_ERR_UNEXPECTED;
+    SQL_RESV_LOG(WARN, "ai column expression node is null", K(ret));
+  } else if (OB_UNLIKELY(expr_node->str_len_ <= 0 || NULL == expr_node->str_value_)) {
+    ret = OB_ERR_UNEXPECTED;
+    SQL_RESV_LOG(WARN, "ai column expression string is empty", K(ret));
+  } else {
+    info.expr_.assign_ptr(expr_node->str_value_, static_cast<int32_t>(expr_node->str_len_));
+    info.sync_async_ = true;
+    params_node = node->children_[5];
+    for (int64_t i = 0; OB_SUCC(ret) && NULL != params_node && i < params_node->num_child_; ++i) {
+      ParseNode *param = params_node->children_[i];
+      ParseNode *name_node = NULL;
+      ParseNode *value_node = NULL;
+      if (OB_ISNULL(param) || 2 != param->num_child_
+          || OB_ISNULL(name_node = param->children_[0])
+          || OB_ISNULL(value_node = param->children_[1])
+          || OB_ISNULL(name_node->str_value_)) {
+        ret = OB_ERR_UNEXPECTED;
+        SQL_RESV_LOG(WARN, "invalid ai column option node", K(ret));
+      } else {
+        ObString name(name_node->str_len_, name_node->str_value_);
+        if (0 == name.case_compare("max_retries")) {
+          if (T_NUMBER == value_node->type_ || T_INT == value_node->type_) {
+            info.max_retries_ = value_node->value_;
+            if (info.max_retries_ < 0) {
+              ret = OB_INVALID_ARGUMENT;
+              LOG_USER_ERROR(OB_INVALID_ARGUMENT, "max_retries");
+            }
+          } else {
+            ret = OB_INVALID_ARGUMENT;
+            LOG_USER_ERROR(OB_INVALID_ARGUMENT, "max_retries");
+          }
+        } else if (0 == name.case_compare("sync_mode")) {
+          ObString mode(value_node->str_len_, value_node->str_value_);
+          if (0 == mode.case_compare("async")) {
+            info.sync_async_ = true;
+          } else {
+            ret = OB_NOT_SUPPORTED;
+            LOG_USER_ERROR(OB_NOT_SUPPORTED, "sync_mode other than async is");
+          }
+        } else {
+          ret = OB_INVALID_ARGUMENT;
+          LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai column option");
+          SQL_RESV_LOG(WARN, "unknown ai column option", K(ret), K(name));
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    // resolve the AI function expression: it must be a supported AI function, it must not
+    // reference another AI column, and AI_EMBED dimensions must match the column dimension.
+    ObRawExprFactory expr_factory(*allocator_);
+    ObSEArray<ObQualifiedName, 4> qualified_names;
+    ObRawExpr *ai_expr = NULL;
+    ObString expr_str = info.expr_;
+    if (OB_FAIL(ObRawExprUtils::build_generated_column_expr(
+            expr_str, expr_factory, *session_info_, ai_expr, qualified_names,
+            const_cast<ObTableSchema *>(&table_schema), NULL, schema_checker_,
+            ObResolverUtils::DISABLE_CHECK))) {
+      SQL_RESV_LOG(WARN, "fail to build ai column expression", K(ret), K(expr_str));
+    } else if (OB_ISNULL(ai_expr)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      const ObItemType func_type = ai_expr->get_expr_type();
+      if (T_FUN_SYS_AI_COMPLETE != func_type && T_FUN_SYS_AI_EMBED != func_type
+          && T_FUN_SYS_AI_PROMPT != func_type && T_FUN_SYS_AI_RERANK != func_type) {
+        ret = OB_NOT_SUPPORTED;
+        SQL_RESV_LOG(WARN, "ai column expression is not an ai function", K(ret), K(func_type));
+      }
+    }
+    // AI_EMBED with an explicit dimension argument must match the column dimension
+    if (OB_SUCC(ret) && T_FUN_SYS_AI_EMBED == ai_expr->get_expr_type()
+        && ai_expr->get_param_count() >= 3 && column.is_collection()
+        && column.get_extended_type_info().count() > 0) {
+      ObRawExpr *dim_expr = ai_expr->get_param_expr(2);
+      if (OB_NOT_NULL(dim_expr) && dim_expr->is_const_expr()) {
+        int64_t got_dim = 0;
+        const ObString &type_info = column.get_extended_type_info().at(0);
+        const char *left_paren = static_cast<const char *>(
+            memchr(type_info.ptr(), '(', type_info.length()));
+        if (OB_UNLIKELY(NULL == left_paren)) {
+          ret = OB_ERR_UNEXPECTED;
+        } else if (OB_FAIL(static_cast<const ObConstRawExpr *>(dim_expr)->get_value().get_int(
+                       got_dim))) {
+        } else {
+          const int64_t expected_dim = std::atoi(left_paren + 1);
+          if (OB_UNLIKELY(expected_dim != got_dim)) {
+            ret = OB_ERR_INVALID_VECTOR_DIM;
+            LOG_USER_ERROR(OB_ERR_INVALID_VECTOR_DIM, expected_dim, got_dim);
+          }
+        }
+      }
+    }
+    // an AI column may not depend on another AI column
+    for (int64_t i = 0; OB_SUCC(ret) && i < qualified_names.count(); ++i) {
+      const ObQualifiedName &q_name = qualified_names.at(i);
+      const ObColumnSchemaV2 *ref_col = NULL;
+      if (q_name.is_sys_func()) {
+        continue;
+      }
+      ref_col = table_schema.get_column_schema(q_name.col_name_);
+      if (OB_NOT_NULL(ref_col) && ref_col->is_ai_column()) {
+        ret = OB_NOT_SUPPORTED;
+        SQL_RESV_LOG(WARN, "ai column can not depend on another ai column", K(ret),
+                     K(ref_col->get_column_name_str()));
+        break;
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    if (column.is_json()) {
+      info.type_hint_.assign_ptr(ObAiColumnInfo::JSON_TYPE_HINT(),
+                                 static_cast<int32_t>(strlen(ObAiColumnInfo::JSON_TYPE_HINT())));
+    } else if (column.get_meta_type().is_integer_type()) {
+      info.type_hint_.assign_ptr(ObAiColumnInfo::INTEGER_TYPE_HINT(),
+                                 static_cast<int32_t>(strlen(ObAiColumnInfo::INTEGER_TYPE_HINT())));
+    } else if (column.is_collection()) {
+      info.type_hint_.assign_ptr(ObAiColumnInfo::VECTOR_TYPE_HINT(),
+                                 static_cast<int32_t>(strlen(ObAiColumnInfo::VECTOR_TYPE_HINT())));
+    } else {
+      info.type_hint_.assign_ptr(ObAiColumnInfo::VARCHAR_TYPE_HINT(),
+                                 static_cast<int32_t>(strlen(ObAiColumnInfo::VARCHAR_TYPE_HINT())));
+    }
+    if (OB_FAIL(column.set_ai_column_info(info))) {
+      SQL_RESV_LOG(WARN, "set ai column info failed", K(ret));
     }
   }
   return ret;

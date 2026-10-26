@@ -694,6 +694,7 @@ int ObTableSqlService::drop_table(const ObTableSchema &table_schema,
                        sql_client, table_id,
                        table_schema.get_column_count(),
                        true))) {
+    } else if (OB_FAIL(delete_ai_columns(sql_client, table_id))) {
     }
   }
 
@@ -2151,6 +2152,8 @@ int ObTableSqlService::batch_create_table(ObIArray<ObTableSchema> &tables,
     } else if (FALSE_IT(time_guard.click("insert_all_table"))) {
     } else if (OB_FAIL(batch_add_columns_for_create_table(sql_client, tables))) {
     } else if (FALSE_IT(time_guard.click("insert_all_column"))) {
+    } else if (OB_FAIL(batch_add_ai_columns_for_create_table(sql_client, tables))) {
+    } else if (FALSE_IT(time_guard.click("insert_ai_column"))) {
     } else if (OB_FAIL(batch_add_constraints_for_create_table(sql_client, tables))) {
     } else if (FALSE_IT(time_guard.click("insert_all_cst"))) {
     } else if (OB_FAIL(batch_add_table_part_info(sql_client, tables))) {
@@ -4669,6 +4672,112 @@ int ObTableSqlService::update_view_columns(ObISQLClient &sql_client,
   if (OB_FAIL(ret)) {
   } else if (OB_FAIL(sql_client.write(column_history_sql.ptr(), affected_rows))) {
   } else if (affected_rows != table.get_column_count()) {
+  }
+  return ret;
+}
+
+
+int ObTableSqlService::gen_ai_column_dml(const ObTableSchema &table_schema,
+                                        const ObColumnSchemaV2 &ai_column,
+                                        ObDMLSqlSplicer &dml)
+{
+  int ret = OB_SUCCESS;
+  ObAiColumnInfo info;
+  ObSqlString normalized;
+  if (OB_UNLIKELY(!ai_column.is_ai_column())) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(ai_column.get_ai_column_info(info))) {
+    LOG_WARN("failed to get ai column info", K(ret), K(ai_column.get_column_id()));
+  } else if (OB_FAIL(normalized.append(info.expr_))) {
+  } else if (!info.type_hint_.empty() && OB_FAIL(normalized.append(" "))) {
+  } else if (!info.type_hint_.empty() && OB_FAIL(normalized.append(info.type_hint_))) {
+  } else {
+    const ObString normalized_str(normalized.length(), normalized.ptr());
+    int64_t sync_mode = info.sync_async_ ? 1 : 0;
+    if (OB_FAIL(dml.add_pk_column("table_id",
+            ObSchemaUtils::get_extract_schema_id(table_schema.get_table_id())))) {
+    } else if (OB_FAIL(dml.add_pk_column("column_id", ai_column.get_column_id()))) {
+    } else if (OB_FAIL(dml.add_column("column_name",
+                   ObHexEscapeSqlStr(ai_column.get_column_name_str())))) {
+    } else if (OB_FAIL(dml.add_column("max_retries", info.max_retries_))) {
+    } else if (OB_FAIL(dml.add_column("sync_mode", sync_mode))) {
+    } else if (OB_FAIL(dml.add_column("state_column_id", info.state_column_id_))) {
+    } else if (OB_FAIL(dml.add_column("request_column_id", info.request_column_id_))) {
+    } else if (OB_FAIL(dml.add_column("result_spec_column_id", info.result_spec_column_id_))) {
+    } else if (OB_FAIL(dml.add_column("normalized_expr", ObHexEscapeSqlStr(normalized_str)))) {
+    } else if (OB_FAIL(dml.add_column("ai_expr", ObHexEscapeSqlStr(info.expr_)))) {
+    } else if (OB_FAIL(dml.add_column("type_hint", ObHexEscapeSqlStr(info.type_hint_)))) {
+    } else if (OB_FAIL(dml.add_gmt_create())) {
+    } else if (OB_FAIL(dml.add_gmt_modified())) {
+    }
+  }
+  return ret;
+}
+
+int ObTableSqlService::insert_single_ai_column(ObISQLClient &sql_client,
+                                               const ObTableSchema &table_schema,
+                                               const ObColumnSchemaV2 &ai_column)
+{
+  int ret = OB_SUCCESS;
+  ObDMLSqlSplicer dml;
+  ObSqlString sql;
+  int64_t affected_rows = 0;
+  if (OB_FAIL(gen_ai_column_dml(table_schema, ai_column, dml))) {
+    LOG_WARN("failed to gen ai column dml", K(ret));
+  } else if (OB_FAIL(dml.splice_insert_sql(OB_ALL_AI_COLUMN_TNAME, sql))) {
+    LOG_WARN("failed to splice ai column insert sql", K(ret));
+  } else {
+    if (OB_FAIL(sql_client.write(sql.ptr(), affected_rows))) {
+      LOG_WARN("failed to write ai column row", K(ret), K(sql));
+    } else if (!is_single_row(affected_rows)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("unexpected affected rows for ai column row", K(ret), K(affected_rows));
+    } else {
+    }
+  }
+  return ret;
+}
+
+int ObTableSqlService::batch_add_ai_columns_for_create_table(ObISQLClient &sql_client,
+                                                             ObIArray<ObTableSchema> &tables)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < tables.count(); ++i) {
+    const ObTableSchema &table = tables.at(i);
+    for (int64_t j = 0; OB_SUCC(ret) && j < table.get_column_count(); ++j) {
+      const ObColumnSchemaV2 *column = table.get_column_schema_by_idx(j);
+      if (OB_ISNULL(column)) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("column schema is null", K(ret), K(j));
+      } else if (column->is_ai_column()) {
+        if (OB_FAIL(insert_single_ai_column(sql_client, table, *column))) {
+          LOG_WARN("failed to insert ai column row", K(ret), K(table.get_table_id()),
+                   K(column->get_column_id()));
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+int ObTableSqlService::delete_ai_columns(ObISQLClient &sql_client, const uint64_t table_id)
+{
+  int ret = OB_SUCCESS;
+  ObDMLSqlSplicer dml;
+  ObSqlString sql;
+  int64_t affected_rows = 0;
+  if (OB_FAIL(dml.add_pk_column("table_id",
+          ObSchemaUtils::get_extract_schema_id(table_id)))) {
+  } else if (OB_FAIL(dml.splice_delete_sql(OB_ALL_AI_COLUMN_TNAME, sql))) {
+  } else if (OB_FAIL(sql_client.write(sql.ptr(), affected_rows))) {
+    LOG_WARN("failed to delete ai column rows", K(ret), K(sql));
+  } else if (FALSE_IT(dml.reuse())) {
+  } else if (FALSE_IT(sql.reuse())) {
+  } else if (OB_FAIL(dml.add_pk_column("table_id",
+          ObSchemaUtils::get_extract_schema_id(table_id)))) {
+  } else if (OB_FAIL(dml.splice_delete_sql(OB_ALL_AI_COLUMN_TASK_TNAME, sql))) {
+  } else if (OB_FAIL(sql_client.write(sql.ptr(), affected_rows))) {
+    LOG_WARN("failed to delete ai column task rows", K(ret), K(sql));
   }
   return ret;
 }

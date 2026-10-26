@@ -23,6 +23,7 @@
 #include "share/ob_sys_time_zone_util.h"
 
 #include "ob_ddl_service.h"
+#include "share/schema/ob_ai_column_schema.h"
 #include "rootserver/ob_runtime_ddl_service.h"
 #include "query/session/ob_inner_sql_connection_access.h"
 #include "share/ob_ddl_common.h"
@@ -7824,7 +7825,77 @@ int ObDDLService::add_new_column_to_table_schema(
       ret = OB_ERR_UNEXPECTED;
     } else {
       alter_column_schema.set_prev_column_id(mem_col->get_prev_column_id());
-      if (update_inner_table) {
+      if (OB_SUCC(ret) && alter_column_schema.is_ai_column()) {
+        ObAiColumnInfo ai_info;
+        uint64_t aux_ids[3] = {common::OB_INVALID_ID, common::OB_INVALID_ID,
+                               common::OB_INVALID_ID};
+        int64_t local_max_column_id = new_table_schema.get_max_used_column_id();
+        if (OB_FAIL(alter_column_schema.get_ai_column_info(ai_info))) {
+          LOG_WARN("failed to get ai column info", K(ret));
+        }
+        for (int64_t k = 0; OB_SUCC(ret) && k < 3; ++k) {
+          ObColumnSchemaV2 aux_col;
+          char aux_name[common::OB_MAX_COLUMN_NAME_LENGTH];
+          const char *suffix = (0 == k) ? "state" : ((1 == k) ? "request" : "spec");
+          int64_t name_len = snprintf(aux_name, sizeof(aux_name), "__ai_%s_%lu", suffix,
+                                      alter_column_schema.get_column_id());
+          if (OB_UNLIKELY(name_len <= 0
+                          || name_len >= static_cast<int64_t>(sizeof(aux_name)))) {
+            ret = OB_ERR_UNEXPECTED;
+          } else if (OB_FAIL(aux_col.set_column_name(aux_name))) {
+            LOG_WARN("failed to set ai aux column name", K(ret));
+          } else {
+            aux_col.set_table_id(new_table_schema.get_table_id());
+            aux_col.set_column_id(static_cast<uint64_t>(++local_max_column_id));
+            aux_col.set_nullable(true);
+            aux_col.set_is_hidden(true);
+            aux_col.set_schema_version(new_table_schema.get_schema_version());
+            if (1 == k) {
+              aux_col.set_data_type(ObIntType);
+            } else {
+              aux_col.set_data_type(ObVarcharType);
+              aux_col.set_data_length(0 == k ? 32 : 512);
+              aux_col.set_charset_type(ObCharset::get_default_charset());
+              aux_col.set_collation_type(
+                  ObCharset::get_default_collation(ObCharset::get_default_charset()));
+            }
+            if (OB_SUCC(ret) && OB_FAIL(new_table_schema.add_column(aux_col))) {
+              LOG_WARN("failed to add ai aux column", K(ret));
+            } else if (OB_SUCC(ret)) {
+              aux_ids[k] = aux_col.get_column_id();
+              new_table_schema.set_max_used_column_id(local_max_column_id);
+            }
+          }
+        }
+        if (OB_SUCC(ret)) {
+          ai_info.state_column_id_ = aux_ids[0];
+          ai_info.request_column_id_ = aux_ids[1];
+          ai_info.result_spec_column_id_ = aux_ids[2];
+          if (OB_FAIL(alter_column_schema.set_ai_column_info(ai_info))) {
+            LOG_WARN("failed to finalize ai column info", K(ret));
+          } else if (update_inner_table) {
+            ObSchemaService *schema_service = schema_service_->get_schema_service();
+            if (OB_ISNULL(schema_service)) {
+              ret = OB_ERR_SYS;
+            }
+            for (int64_t k = 0; OB_SUCC(ret) && k < 3; ++k) {
+              ObColumnSchemaV2 *aux_col = new_table_schema.get_column_schema(aux_ids[k]);
+              if (OB_ISNULL(aux_col)) {
+                ret = OB_ERR_UNEXPECTED;
+              } else if (OB_FAIL(ddl_operator->insert_single_column(
+                             *trans, new_table_schema, *aux_col))) {
+                LOG_WARN("failed to persist ai aux column", K(ret));
+              }
+            }
+            if (OB_SUCC(ret)
+                && OB_FAIL(schema_service->get_table_sql_service().insert_single_ai_column(
+                    *trans, new_table_schema, alter_column_schema))) {
+              LOG_WARN("failed to persist ai column metadata", K(ret));
+            }
+          }
+        }
+      }
+      if (OB_SUCC(ret) && update_inner_table) {
         if (OB_FAIL(ddl_operator->insert_single_column(*trans,
                 new_table_schema, alter_column_schema))) {
         }
