@@ -106,6 +106,25 @@ public:
                           uint64_t &inode,
                           int64_t &file_size,
                           int64_t &modified_time_ns);
+  // File SQL (competition) extension: same inference with read options (header/delimiter/quote/
+  // escape/all_varchar/null_str/sample_size). Requested format may be AUTO for detection.
+  static int infer_schema(const std::string &path,
+                          ObFileFormat requested_format,
+                          const ObFileScanOptions &options,
+                          std::vector<ObFileColumnSchema> &columns,
+                          int64_t &row_count,
+                          std::string &canonical_path,
+                          ObFileFormat &actual_format,
+                          uint64_t &device,
+                          uint64_t &inode,
+                          int64_t &file_size,
+                          int64_t &modified_time_ns);
+
+  // GLOB support: canonicalize "dir/filename_pattern" (dir must exist) and list matched regular
+  // files as absolute paths in deterministic (lexicographic) order.
+  static int canonicalize_glob_pattern(const std::string &pattern, std::string &canonical_pattern);
+  static int glob_files(const std::string &canonical_pattern, std::vector<std::string> &files);
+
   static const char *format_name(ObFileFormat format);
   static const char *column_type_name(ObFileColumnType type);
 };
@@ -136,6 +155,17 @@ public:
            int64_t expected_file_size,
            int64_t expected_modified_time_ns,
            const std::vector<int64_t> &projected_column_idxs);
+  // File SQL (competition) extension: options-aware open (same fingerprint snapshot contract).
+  int open(const std::string &path,
+           ObFileFormat format,
+           const std::vector<ObFileColumnSchema> &columns,
+           const ObFileScanOptions &options,
+           uint64_t expected_device,
+           uint64_t expected_inode,
+           int64_t expected_file_size,
+           int64_t expected_modified_time_ns,
+           const std::vector<int64_t> &projected_column_idxs);
+
   int get_next_row(std::vector<ObFileCell> &cells);
   int rescan();
   void close();
@@ -156,6 +186,7 @@ private:
   std::unique_ptr<std::istream> stream_;
   int64_t current_row_number_;
   bool csv_header_read_;
+  ObFileScanOptions options_;
   uint64_t expected_device_;
   uint64_t expected_inode_;
   int64_t expected_file_size_;

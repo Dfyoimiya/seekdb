@@ -31,7 +31,32 @@ enum class ObFileTableKind : int32_t
   SCAN = 0,
   LIST,
   SCHEMA,
+  GLOB,      // competition `glob(pattern)`: single VARCHAR column "file"
   INVALID
+};
+
+// File SQL read options (named parameters of read_csv/read_json/read_ndjson/read_parquet).
+// Only literal/constant values are supported; sample_size is -1 (full file inference).
+struct ObFileScanOptions
+{
+  ObFileScanOptions()
+    : header_(true),
+      delimiter_(','),
+      quote_('"'),
+      escape_('"'),
+      all_varchar_(false),
+      null_str_(),
+      sample_size_(-1)
+  {}
+  bool header_;
+  char delimiter_;
+  char quote_;
+  char escape_;
+  bool all_varchar_;
+  common::ObString null_str_;   // text representing SQL NULL; empty string by default
+  int64_t sample_size_;         // only -1 accepted (competition requirement)
+  TO_STRING_KV(K_(header), K_(delimiter), K_(quote), K_(escape), K_(all_varchar),
+               K_(null_str), K_(sample_size));
 };
 
 enum class ObFileFormat : int32_t
@@ -76,7 +101,7 @@ struct ObFileTableDef
 {
   ObFileTableDef()
     : kind_(ObFileTableKind::INVALID), canonical_path_(), secure_file_priv_(), format_(ObFileFormat::INVALID),
-      columns_(), source_columns_(), estimated_rows_(0), device_(0), inode_(0),
+      columns_(), source_columns_(), options_(), estimated_rows_(0), device_(0), inode_(0),
       file_size_(0), modified_time_ns_(0)
   {}
 
@@ -86,6 +111,7 @@ struct ObFileTableDef
   ObFileFormat format_;
   common::ObSEArray<ObFileTableColumnDef, 16> columns_;
   common::ObSEArray<ObFileTableColumnDef, 16> source_columns_;
+  ObFileScanOptions options_;
   int64_t estimated_rows_;
   uint64_t device_;
   uint64_t inode_;
