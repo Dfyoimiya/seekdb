@@ -1,0 +1,18 @@
+# 运行时产物，不要提交
+.venv/
+.venv-pc/
+.pchome/
+.uvcache/
+__pycache__/
+*.pyc
+*.pyo
+
+# PowerContext 本地数据
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+
+# 站点截图（由 scripts/capture_screenshots.py 生成，可选提交；想随仓库发布就删掉这条）
+# site/assets/screenshot-*.png

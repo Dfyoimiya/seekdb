@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RelayNote · 接力笔记 — 让课题上下文可交接</title>
+<meta name="description" content="RelayNote 用 PowerContext 的 Scope 与 Memory，把科研/竞赛课题里的结论、死路、证据、待办变成一张可接力的开工卡片。2026 OceanBase 大赛 600078 参赛作品。" />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<nav class="nav">
+  <div class="nav-inner">
+    <span class="nav-brand">◧ RelayNote</span>
+    <div class="nav-links">
+      <a href="#problem">问题</a>
+      <a href="#features">核心功能</a>
+      <a href="#demo">演示</a>
+      <a href="#tech">技术</a>
+      <a href="#run">体验</a>
+      <a href="#effect">数据</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="hero-inner">
+    <p class="eyebrow">2026 OceanBase 数据库大赛 · 600078「Build with Qoder」</p>
+    <h1>RelayNote · 接力笔记</h1>
+    <p class="tagline">
+      把课题里读过的结论、踩过的坑、没做完的实验，变成<strong>下一个人（或下一个 Agent）30 秒就能接手</strong>的上下文。
+    </p>
+    <p class="hero-sub">
+      用 <b>Qoder</b> 开发 · 核心上下文由 <b>PowerContext</b> 提供 · 项目网站通过 <b>Qoder Sites</b> 发布
+    </p>
+    <div class="cta-row">
+      <a class="btn primary" href="#run">看怎么跑起来</a>
+      <a class="btn ghost" href="#demo">看实际效果</a>
+      <!-- 仓库地址：发布前替换下面 href -->
+      <a class="btn ghost" href="https://github.com/oceanbase/powercontext/tree/2026-competition-ecosystem/qoder" target="_blank" rel="noopener">代码仓库</a>
+    </div>
+    <p class="hero-note">站点为静态展示；交互 demo 在本地一条命令启动（见「体验入口」）。</p>
+  </div>
+</header>
+
+<main>
+
+<section id="problem" class="section">
+  <div class="section-head">
+    <h2>我们自己的真实痛点</h2>
+    <p class="lead">这不是为一个虚构用户设计的功能，是参赛队自己每天都在付的成本。</p>
+  </div>
+  <div class="grid grid-4">
+    <article class="card">
+      <div class="icon">🔁</div>
+      <h3>同一件事被重做一遍</h3>
+      <p>上周读过的论文，结论只在某个聊天窗口里。换个人接手，就要重读 20 KB 调研文档才能判断"这条路线还值不值得试"。</p>
+    </article>
+    <article class="card">
+      <div class="icon">⛔</div>
+      <h3>死路没有墓碑</h3>
+      <p>评估过、放弃过的方案没人记，于是下一个人重新评估一遍——最贵的那种重复劳动，浪费时间还打击士气。</p>
+    </article>
+    <article class="card">
+      <div class="icon">🧭</div>
+      <h3>待办散落在各处</h3>
+      <p>待办在文档、群消息、脑子里各一份，谁也不知道"现在最该做哪一件"，交接时只能口头说一遍，说完就失真。</p>
+    </article>
+    <article class="card">
+      <div class="icon">🕳️</div>
+      <h3>结论没有出处</h3>
+      <p>"我记得有人说过不行"——没有来源、没有时间、没法核对，等于没有结论，最后还得重新验证。</p>
+    </article>
+  </div>
+</section>
+
+<section id="features" class="section alt">
+  <div class="section-head">
+    <h2>核心功能</h2>
+    <p class="lead">四个动作，构成一个闭环：记 → 查重 → 召回 → 交接。</p>
+  </div>
+  <div class="grid grid-2">
+    <article class="feature">
+      <span class="step">1</span>
+      <h3>记一条：四类可复用上下文</h3>
+      <p><b>结论 decision</b> / <b>死路 deadend</b> / <b>证据 evidence</b> / <b>待办 todo</b>。标题一句话，正文写判断与边界，来源写清楚。落在 PowerContext 的 Memory 里，不是本地文本文件。</p>
+    </article>
+    <article class="feature">
+      <span class="step">2</span>
+      <h3>写前查重：把重复劳动拦在写入之前</h3>
+      <p>写入前先在课题内检索相似记忆，再算字符二元组相似度。命中就拦住并回显"已存在的那条"，而不是等两周后才发现记了两遍。</p>
+    </article>
+    <article class="feature">
+      <span class="step">3</span>
+      <h3>开工卡片：一次召回，四类分组</h3>
+      <p>用 PowerContext 的 <code>/v1/context/prepare</code> 在字节预算内召回历史上下文，再用 <code>/v1/memory/*</code> 组出"从这里开始 + 死路 + 结论 + 证据 + 待办"，每条带相关度与引用。</p>
+    </article>
+    <article class="feature">
+      <span class="step">4</span>
+      <h3>课题隔离：一个课题一个 Scope</h3>
+      <p>论文精读、竞赛题、课程复习互不串味。同一个课题键永远落在同一个 Scope 上（<code>idempotency_key</code>），重复初始化不会产生两份数据。</p>
+    </article>
+  </div>
+</section>
+
+<section id="demo" class="section">
+  <div class="section-head">
+    <h2>实际效果</h2>
+    <p class="lead">下面是本项目在本机真实跑出来的东西，不是示意图。</p>
+  </div>
+
+  <div class="demo-block">
+    <h3>真实输出：一张开工卡片（节选）</h3>
+    <pre class="terminal"><code># 开工卡片 · 2026 OceanBase 大赛 · Qoder 题（600078）
+
+- 课题键：`contest:ob-2026-qoder`
+- PowerContext Scope：`scp_1vjefgcwcxak26g63293rh29dx`
+- 召回问题：接手这个课题先做什么
+- PreparedContext：status=`ready`，853 字节，召回耗时 64 ms
+
+## 从这里开始
+1. **把 Qoder 开发记录补齐到需求拆解/编码/调试三段**
+   题面要求说明 Qoder 在需求拆解、编码、调试各环节做了什么，并附 Qoder 账号 UID。
+
+## ⛔ 死路（2 条）
+- · **不要再尝试在 Windows 上编译 seekdb 二进制**
+  - seekdb 仓库无预编译产物，构建依赖 bazel + 大量 C++ 依赖……
+- · **不要对着 openapi/powercontext.yaml 写字段**
+  - 分支上的 openapi 比 1.2.0 发行版新，evidence_selection 会被 422 拒绝……
+
+## ✅ 结论（2 条） / 📎 证据（2 条） / ➡️ 待办（2 条）
+- ★ **把 Qoder 开发记录补齐到需求拆解/编码/调试三段**
+  - 相关度 0.0164（fts）</code></pre>
+    <p class="caption">完整卡片见仓库 <code>qoder/evidence/runs/02-card-contest.md</code>。</p>
+  </div>
+
+  <div class="demo-block">
+    <h3>真实输出：重复记录被挡下（退出码 3）</h3>
+    <pre class="terminal"><code>$ python app/cli.py add --topic contest:ob-2026-qoder --kind decision \
+      --title "指定技术只能二选一，本机条件决定选 PowerContext"
+⚠ 疑似重复，未写入（相似度 1.0）
+  已存在：指定技术只能二选一，本机条件决定选 PowerContext
+        评审机是 Windows、无 Docker、无 WSL；seekdb 嵌入式 pylibseekdb 只支持 linux/darwin……
+  建议：这条看起来已经有人记过。换成补充差异，或加 --allow-duplicate 强制写入。</code></pre>
+  </div>
+
+  <div class="shots">
+    <figure class="shot">
+      <img src="assets/screenshot-card.png" alt="RelayNote 本地 Web 界面：开工卡片" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'" />
+      <div class="shot-placeholder">
+        <b>截图位 1：开工卡片界面</b>
+        <span>本地运行 <code>python app/cli.py web --port 8020</code> 后截取（文件：site/assets/screenshot-card.png）</span>
+      </div>
+      <figcaption>左列课题 / 中间开工卡片（含"从这里开始"）/ 右列记一条。</figcaption>
+    </figure>
+    <figure class="shot">
+      <img src="assets/screenshot-duplicate.png" alt="RelayNote 本地 Web 界面：重复写入提示" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'" />
+      <div class="shot-placeholder">
+        <b>截图位 2：重复写入被拦下</b>
+        <span>在右侧表单重复提交一条已存在的结论，页面显示相似度与已存在原文（文件：site/assets/screenshot-duplicate.png）</span>
+      </div>
+      <figcaption>写入前查重命中时，界面直接给出"已存在的那条"。</figcaption>
+    </figure>
+  </div>
+  <p class="caption">
+    截图与录屏在 Qoder 内运行后补入 <code>site/assets/</code>；本仓库同时保留 <code>scripts/capture_screenshots.py</code>，可一键生成这两张图。
+  </p>
+</section>
+
+<section id="tech" class="section alt">
+  <div class="section-head">
+    <h2>技术实现：PowerContext 在链路里承担什么</h2>
+    <p class="lead">不是"装了组件、连了一下"，五处能力都在功能路径上。</p>
+  </div>
+
+  <div class="arch">
+    <div class="arch-col">
+      <h4>入口</h4>
+      <div class="arch-box">CLI<br /><small>doctor / add / search / card / demo</small></div>
+      <div class="arch-box">本地 Web<br /><small>http.server，零依赖</small></div>
+    </div>
+    <div class="arch-arrow">→</div>
+    <div class="arch-col">
+      <h4>RelayNote 业务层</h4>
+      <div class="arch-box">课题 / 查重 / 卡片<br /><small>service.py · pc.py</small></div>
+    </div>
+    <div class="arch-arrow">→</div>
+    <div class="arch-col wide">
+      <h4>PowerContext Server（HTTP）</h4>
+      <div class="arch-box">/v1/scopes<br /><small>课题隔离</small></div>
+      <div class="arch-box">/v1/memory/remember<br /><small>四类记录写入</small></div>
+      <div class="arch-box">/v1/memory/search<br /><small>写前查重</small></div>
+      <div class="arch-box">/v1/memory/entries/list<br /><small>台账</small></div>
+      <div class="arch-box">/v1/context/prepare<br /><small>有界召回</small></div>
+    </div>
+    <div class="arch-arrow">→</div>
+    <div class="arch-col">
+      <h4>存储</h4>
+      <div class="arch-box">SQLite<br /><small>默认、无需 Docker</small></div>
+    </div>
+  </div>
+
+  <table class="table">
+    <thead>
+      <tr><th>能力</th><th>在功能里的作用</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/v1/scopes</code></td><td>一个课题一个 Scope，用 <code>idempotency_key</code> 保证重复初始化不产生两份数据；课题之间记忆不串。</td></tr>
+      <tr><td><code>/v1/memory/remember</code></td><td>四类记录的唯一存储：正文进 <code>text</code>，来源进 <code>reason</code>。</td></tr>
+      <tr><td><code>/v1/memory/search</code></td><td>① 写前查重；② 给卡片里的每条记录打相关度并排序。</td></tr>
+      <tr><td><code>/v1/memory/entries/list</code></td><td>卡片按 kind 分组的台账，保证没被检索命中的记录也不丢。</td></tr>
+      <tr><td><code>/v1/context/prepare</code></td><td>在 <code>max_bytes</code> 预算内召回历史上下文，返回带 citation 的 <code>prepared-context.v1</code>，本工具按"不可信历史数据"处理。</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <h3>为什么不用 seekdb（诚实说明）</h3>
+    <p>
+      题面要求 seekdb / PowerContext <b>至少一种</b>，本项目选了 PowerContext。原因：开发与评审机是 Windows，
+      <b>没有 Docker、没有 WSL</b>；seekdb 的嵌入式绑定 <code>pylibseekdb</code> 只发布 linux/darwin wheel；
+      从源码构建需要 bazel + 完整 C++ 工具链，不属于"评审能按说明跑通"的范围。
+      所以这里不假装用过 seekdb——没有证据的能力不写进作品里。
+    </p>
+  </div>
+</section>
+
+<section id="run" class="section">
+  <div class="section-head">
+    <h2>体验入口</h2>
+    <p class="lead">三条命令跑起来。不需要 Docker、不需要模型 API Key、不需要数据库密码。</p>
+  </div>
+  <div class="run-grid">
+    <div class="run-step">
+      <span class="num">1</span>
+      <h3>装 PowerContext</h3>
+      <pre class="terminal small"><code>python -m venv .venv
+uv pip install --python .\.venv\Scripts\python.exe "powercontext[cli,server]==1.2.0"</code></pre>
+    </div>
+    <div class="run-step">
+      <span class="num">2</span>
+      <h3>起 Server</h3>
+      <pre class="terminal small"><code>$env:POWERCONTEXT_HOME="$PWD\.pchome"
+.\.venv\Scripts\powercontext.exe server run</code></pre>
+    </div>
+    <div class="run-step">
+      <span class="num">3</span>
+      <h3>导入数据并打开界面</h3>
+      <pre class="terminal small"><code>.\.venv\Scripts\python.exe data\import_seed.py
+.\.venv\Scripts\python.exe app\cli.py web --port 8020</code></pre>
+    </div>
+  </div>
+  <p class="caption">
+    完整步骤（含 Linux/macOS 命令、验证样例、已知限制）见仓库 <code>qoder/README.md</code>；
+    命令行版卡片：<code>python app/cli.py card --topic contest:ob-2026-qoder</code>。
+  </p>
+</section>
+
+<section id="effect" class="section alt">
+  <div class="section-head">
+    <h2>使用效果</h2>
+    <p class="lead">先给可核对的本机实测数据；真实同学的使用数据在收集，收到后补在这里并注明来源。</p>
+  </div>
+  <div class="grid grid-3">
+    <div class="metric">
+      <div class="metric-value">~0.1 s</div>
+      <div class="metric-label">接手一个陌生课题，拿到开工卡片<br /><small>实测：召回 64 ms + 检索 30 ms</small></div>
+    </div>
+    <div class="metric">
+      <div class="metric-value">19 / 19</div>
+      <div class="metric-label">二次导入被写前查重全部跳过<br /><small>幂等导入，不会把库灌成两倍</small></div>
+    </div>
+    <div class="metric">
+      <div class="metric-value">5 处</div>
+      <div class="metric-label">PowerContext 能力落在功能路径上<br /><small>不是"连一下就算用过"</small></div>
+    </div>
+  </div>
+
+  <table class="table">
+    <thead>
+      <tr><th>场景</th><th>不用本工具</th><th>用本工具（实测）</th><th>数据来源</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>接手一个课题</td><td>重读调研文档约 20 KB，几十分钟</td><td>生成卡片约 0.1 s，直接给结论/死路/待办</td><td><code>evidence/runs/02-card-contest.log</code></td></tr>
+      <tr><td>同一结论被重复记录</td><td>两周后才发现，两条互相矛盾</td><td>写入时即拦截，相似度 1.0 命中</td><td><code>evidence/runs/04-duplicate-blocked.log</code></td></tr>
+      <tr><td>重复初始化数据</td><td>库里出现两份</td><td>19 条全部跳过</td><td><code>evidence/runs/03-import-second-run.log</code></td></tr>
+    </tbody>
+  </table>
+  <p class="caption">
+    诚实说明：上表是<b>本机自动化实测</b>，不是真人用户统计。真实使用数据（使用人数、累计次数、问卷）
+    会在拿到后补入，并附导出文件与截图。
+  </p>
+</section>
+
+<section id="qoder" class="section">
+  <div class="section-head">
+    <h2>Qoder 在项目里做了什么</h2>
+  </div>
+  <div class="grid grid-3">
+    <article class="card">
+      <h3>需求拆解</h3>
+      <p>在 Qoder 里把题面拆成"痛点 → 技术选型 → 最小可演示闭环"，并据此确认了"只用 PowerContext、不做 seekdb"的边界。</p>
+    </article>
+    <article class="card">
+      <h3>编码</h3>
+      <p>PowerContext 客户端、查重算法、开工卡片组装、零依赖本地 Web 界面、初始化数据，均在 Qoder 会话中生成并迭代。</p>
+    </article>
+    <article class="card">
+      <h3>调试</h3>
+      <p>用探针脚本发现 <code>/v1/context/prepare</code> 在 1.2.0 上拒绝 <code>evidence_selection</code>（HTTP 422），据此约束请求字段；并修复了查重对"标题是长记录子集"漏判的问题。</p>
+    </article>
+  </div>
+  <p class="caption">
+    Qoder 账号 UID：<b>待回填</b>（Settings → Profile → Edit 查看）；开发记录截图/录屏在 <code>qoder/evidence/qoder-dev/</code>。
+  </p>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="footer-inner">
+    <div>
+      <p class="footer-brand">◧ RelayNote · 接力笔记</p>
+      <p class="footer-note">2026 OceanBase 数据库大赛 · 600078 参赛作品 · 站点由 Qoder Sites 发布</p>
+    </div>
+    <div class="footer-links">
+      <a href="https://github.com/oceanbase/powercontext/tree/2026-competition-ecosystem/qoder" target="_blank" rel="noopener">代码仓库</a>
+      <a href="https://docs.qoder.cn/qoder/sites" target="_blank" rel="noopener">Qoder Sites 文档</a>
+      <a href="https://powercontext.oceanbase.io/zh/" target="_blank" rel="noopener">PowerContext 文档</a>
+    </div>
+  </div>
+</footer>
+
+</body>
+</html>

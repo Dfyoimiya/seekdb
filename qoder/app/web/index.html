@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>RelayNote · 接力笔记</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">◧</span>
+    <div>
+      <h1>RelayNote · 接力笔记</h1>
+      <p class="sub">把课题上下文变成一张可接力的开工卡片</p>
+    </div>
+  </div>
+  <div class="status" id="status">
+    <span class="dot"></span><span id="status-text">检查 PowerContext…</span>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="sidebar">
+    <h2>课题</h2>
+    <ul id="topic-list" class="topic-list"></ul>
+    <div class="legend" id="legend"></div>
+  </aside>
+
+  <section class="content">
+    <div class="query-row">
+      <input id="query" type="text" placeholder="我要接手这个课题，先看什么？（留空=用课题摘要召回）" />
+      <button id="recall" class="primary">生成开工卡片</button>
+    </div>
+
+    <div id="card" class="card-empty">
+      <p>左侧选一个课题，点击「生成开工卡片」。</p>
+      <p class="muted">卡片由 PowerContext 的 <code>/v1/context/prepare</code>（召回）和 <code>/v1/memory/*</code>（台账 + 相关度）组合而成。</p>
+    </div>
+  </section>
+
+  <aside class="composer">
+    <h2>记一条</h2>
+    <form id="add-form">
+      <label>类型
+        <select id="kind" name="kind"></select>
+      </label>
+      <label>标题
+        <input id="title" name="title" required placeholder="一句话结论 / 一条死路 / 一个待办" />
+      </label>
+      <label>正文
+        <textarea id="body" name="body" rows="4" placeholder="为什么这么判断、边界在哪"></textarea>
+      </label>
+      <label>来源
+        <input id="source" name="source" placeholder="文档 / 实验记录 / 对话出处" />
+      </label>
+      <button class="primary" type="submit">写入记忆</button>
+      <p id="add-result" class="add-result muted"></p>
+    </form>
+  </aside>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,156 @@
+{
+  "_note": "RelayNote 初始化数据。三组记录均取自本队真实工作场景，已脱敏；其中「论文精读」一组的表述只写团队自己的判断与实验结论，不复述他人论文原话。可重复导入：写前查重会跳过已存在条目。",
+  "version": 1,
+  "topics": [
+    {
+      "key": "contest:ob-2026-qoder",
+      "title": "2026 OceanBase 大赛 · Qoder 题（600078）",
+      "summary": "用 Qoder 做提效项目，结合 seekdb/PowerContext，用 Qoder Sites 发布网站"
+    },
+    {
+      "key": "paper:agent-memory",
+      "title": "精读 · Agent 长期记忆与上下文检索",
+      "summary": "组会轮读方向：记忆写什么、怎么召回、怎么证明记忆真的起作用"
+    },
+    {
+      "key": "course:db-final",
+      "title": "数据库系统 · 期末复习",
+      "summary": "索引/事务/隔离级别三块的易错点与自己踩过的坑"
+    }
+  ],
+  "records": [
+    {
+      "topic": "contest:ob-2026-qoder",
+      "kind": "decision",
+      "title": "指定技术只能二选一，本机条件决定选 PowerContext",
+      "body": "评审机是 Windows、无 Docker、无 WSL；seekdb 嵌入式 pylibseekdb 只支持 linux/darwin，因此本机起不了 seekdb。题面允许 seekdb / PowerContext 至少一种，故选 PowerContext 作为核心，并在 README 里写明 seekdb 未使用的原因，不假装用过。",
+      "source": "来源：2026-10-26 环境核实记录（docker/wsl 均不可用）"
+    },
+    {
+      "topic": "contest:ob-2026-qoder",
+      "kind": "decision",
+      "title": "Sites 免费档只支持静态站，所以交互 demo 走本地 Web",
+      "body": "Qoder Sites 个人 Free 计划只支持静态网站部署、不支持数据库与存储。因此站点做纯静态展示（简介/痛点/功能/截图/仓库/体验入口），真正可交互的部分用 python app/cli.py web 在本机跑，录屏 + 截图放站点。",
+      "source": "来源：Qoder 官方 Sites 文档 + 题面 2.3"
+    },
+    {
+      "topic": "contest:ob-2026-qoder",
+      "kind": "deadend",
+      "title": "不要再尝试在 Windows 上编译 seekdb 二进制",
+      "body": "seekdb 仓库无预编译产物，构建依赖 bazel + 大量 C++ 依赖，Windows 上没有官方支持路径；本机磁盘与时间都不允许。之前评估过一轮，结论是直接放弃，改用 PowerContext 路线。",
+      "source": "来源：2026-10-26 seekdb 仓库结构检查 + 官方部署文档"
+    },
+    {
+      "topic": "contest:ob-2026-qoder",
+      "kind": "deadend",
+      "title": "不要对着 openapi/powercontext.yaml 写字段",
+      "body": "仓库 2026-competition 分支的 openapi 比 1.2.0 发行版新，/v1/context/prepare 传 evidence_selection 会被 422 extra_forbidden 拒绝。写请求前先在发行版上探针验证字段，只发文档明确给的字段。",
+      "source": "来源：2026-10-26 探针运行（HTTP 422 记录见 evidence/runs/）"
+    },
+    {
+      "topic": "contest:ob-2026-qoder",
+      "kind": "evidence",
+      "title": "PowerContext 1.2.0 默认 SQLite，无模型也能跑显式记忆",
+      "body": "官方 api-quickstart 明确：默认本地配置使用 SQLite；显式 Memory、手工提交 Experience/Skill proposal 不要求 inference provider。实测 powercontext server run 后 /health/live 返回 ok，remember/search/context-prepare 全部可用。",
+      "source": "来源：docs/zh/docs/develop/api-quickstart.md + 本机实跑"
+    },
+    {
+      "topic": "contest:ob-2026-qoder",
+      "kind": "evidence",
+      "title": "context/prepare 召回返回的是 untrusted history，要当数据不当指令",
+      "body": "返回体 schema 为 powercontext.prepared-context.v1，status=ready 时 content 里带 BEGIN/END 标记的 JSON items（含 citation）。产物里必须原样保留这个语义，不能把召回内容当系统指令拼进提示词。",
+      "source": "来源：本机实跑 /v1/context/prepare 响应"
+    },
+    {
+      "topic": "contest:ob-2026-qoder",
+      "kind": "todo",
+      "title": "把 Qoder 开发记录补齐到需求拆解/编码/调试三段",
+      "body": "题面要求说明 Qoder 在需求拆解、编码、调试各环节做了什么，并附 Qoder 账号 UID。录制时按这三个环节分段，每段一段连续操作，不要剪成碎片。",
+      "source": "来源：题面 2.1 + 提交材料表"
+    },
+    {
+      "topic": "contest:ob-2026-qoder",
+      "kind": "todo",
+      "title": "发布后再用无痕窗口验证站点可访问",
+      "body": "Sites 发布后可见范围要设「任何人都可访问」并确认 Allow public access；评审前用无痕窗口打开一次。评审结束前不删站、不停站；改内容后要重新点发布。",
+      "source": "来源：题面 2.3 + 提交方式说明"
+    },
+    {
+      "topic": "paper:agent-memory",
+      "kind": "decision",
+      "title": "记忆条目必须自带出处和时间，否则召回没法判断时效",
+      "body": "本轮精读的共同结论：只存一句结论的记忆在跨周复用时几乎不可用，因为没法判断它是否已被推翻。我们的记录格式固定为「结论正文 + 来源 + 写入时间（PowerContext 侧 revision 可追）」。",
+      "source": "来源：2026-10-24 组会记录 §2（演示数据，已脱敏）"
+    },
+    {
+      "topic": "paper:agent-memory",
+      "kind": "decision",
+      "title": "召回要给有界预算，不能把整个记忆库塞进上下文",
+      "body": "精读的几类做法都在做同一件事：把召回限制在一个字节预算内并保留引用。PowerContext 的 max_bytes 参数就是这条约束的工程实现，我们在卡片里默认 4000 字节。",
+      "source": "来源：2026-10-24 组会记录 §3（演示数据，已脱敏）"
+    },
+    {
+      "topic": "paper:agent-memory",
+      "kind": "deadend",
+      "title": "不要把「自动记忆抽取」当第一版方案",
+      "body": "自动抽取需要独立的生成与 Embedding 凭据，且抽取质量不稳定，评审环境没有 key 就直接哑火。第一版用显式写入（remember）+ 全文检索，把链路跑通再谈自动抽取。",
+      "source": "来源：2026-10-25 内部评估（演示数据，已脱敏）"
+    },
+    {
+      "topic": "paper:agent-memory",
+      "kind": "deadend",
+      "title": "不要用纯向量检索做中文专有名词对齐",
+      "body": "实测中文术语、型号、编号这类 token 在纯向量召回里容易糊掉，全文检索反而稳。结论是混合检索（全文 + 向量）而不是替换，这一条影响到了我们选型的判断。",
+      "source": "来源：2026-10-25 内部实验（演示数据，已脱敏）"
+    },
+    {
+      "topic": "paper:agent-memory",
+      "kind": "evidence",
+      "title": "精读笔记：三类记忆工作各自的边界",
+      "body": "本轮精读覆盖长期事实记忆、任务交接上下文、可复用经验三类工作。我们的判断：事实记忆靠去重和时效，交接上下文靠结构与下一步，经验靠可审核的沉淀——三者混在一张表里会互相拖累。",
+      "source": "来源：2026-10-24 精读笔记（演示数据，已脱敏）"
+    },
+    {
+      "topic": "paper:agent-memory",
+      "kind": "todo",
+      "title": "补一组「同一问题隔两周再召回」的对照实验",
+      "body": "现在只验证了写入后立刻召回。缺的是时间间隔后的召回质量：同一批记录，隔两周再问同样的问题，看召回是否还命中当时那条结论。要记录命中率与人工判定的可用率。",
+      "source": "来源：组会分工（演示数据，已脱敏）"
+    },
+    {
+      "topic": "course:db-final",
+      "kind": "decision",
+      "title": "B+ 树索引失效的三种典型写法要背下来",
+      "body": "对索引列做函数运算、隐式类型转换、前导通配 LIKE '%x'。这三类在 volc 上是最常被问的失效场景，记忆时就按「函数/类型/通配」三类挂。",
+      "source": "来源：课程第 6 讲 + 往年真题（演示数据）"
+    },
+    {
+      "topic": "course:db-final",
+      "kind": "decision",
+      "title": "隔离级别只记「解决了什么」而不是记名字",
+      "body": "读未提交/读已提交/可重复读/串行化，分别对应脏读/不可重复读/幻读的解决边界；InnoDB 默认可重复读，幻读靠间隙锁在部分场景规避。答题时先说现象再说级别更稳。",
+      "source": "来源：课程第 9 讲（演示数据）"
+    },
+    {
+      "topic": "course:db-final",
+      "kind": "deadend",
+      "title": "别再靠刷题背 SQL 语法细节",
+      "body": "上一轮复习花了整晚刷语法题，考试成绩没变化。原因是错的全在语义（NULL 参与比较、聚合与 GROUP BY 的关系），不是语法。这轮改成只整理语义易错点。",
+      "source": "来源：自己期中复盘（演示数据）"
+    },
+    {
+      "topic": "course:db-final",
+      "kind": "evidence",
+      "title": "NULL 相关易错点清单",
+      "body": "count(*) 不跳过 NULL、count(col) 跳过；col <> 1 不会命中 NULL；NOT IN 子查询含 NULL 时结果为空。这三条在往年真题里各出现过至少一次。",
+      "source": "来源：往年真题整理（演示数据）"
+    },
+    {
+      "topic": "course:db-final",
+      "kind": "todo",
+      "title": "把事务隔离级别画成一张两列对照表",
+      "body": "左列现象（脏读/不可重复读/幻读），右列各隔离级别是否可能发生。手画一遍比背定义有效，画完拍照存档。",
+      "source": "来源：期末复习计划（演示数据）"
+    }
+  ]
+}
