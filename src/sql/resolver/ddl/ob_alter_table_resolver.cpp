@@ -35,6 +35,147 @@ using namespace common;
 using namespace obcall;
 namespace sql
 {
+namespace {
+
+// Hidden AI state column values (design §4.2): 1=PENDING, 2=READY, 3=FAILED.
+const int64_t AI_COLUMN_RETRY_STATE_PENDING = 1;
+const int64_t AI_COLUMN_RETRY_STATE_READY = 2;
+const int64_t AI_COLUMN_RETRY_STATE_FAILED = 3;
+
+inline bool is_sql_identifier_char(const char c)
+{
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+         || (c >= '0' && c <= '9') || '_' == c || '$' == c;
+}
+
+// Append the hidden state enum value of a retry pseudo-column literal ('READY' etc).
+int append_ai_state_literal(ObSqlString &sql, const ObString &literal)
+{
+  int ret = OB_SUCCESS;
+  if (0 == literal.case_compare("READY")) {
+    ret = sql.append_fmt("%ld", AI_COLUMN_RETRY_STATE_READY);
+  } else if (0 == literal.case_compare("FAILED")) {
+    ret = sql.append_fmt("%ld", AI_COLUMN_RETRY_STATE_FAILED);
+  } else if (0 == literal.case_compare("PENDING")) {
+    ret = sql.append_fmt("%ld", AI_COLUMN_RETRY_STATE_PENDING);
+  } else {
+    ret = OB_ERR_UNEXPECTED;
+  }
+  return ret;
+}
+
+// Locate the WHERE keyword of the ALTER TABLE ... RETRY statement via a word-boundary
+// scan of the original query text (the retry action is the only action, so the WHERE
+// clause extends to the end of the statement).
+int find_retry_where_keyword_offset(const ObString &sql, int64_t &offset)
+{
+  int ret = OB_SUCCESS;
+  offset = -1;
+  const ObString where_keyword = ObString::make_string("where");
+  const char *ptr = sql.ptr();
+  const int64_t len = sql.length();
+  for (int64_t i = 0; OB_SUCC(ret) && i + 5 <= len; ++i) {
+    ObString sub;
+    sub.assign_ptr(ptr + i, 5);
+    if (0 == sub.case_compare(where_keyword)
+        && (0 == i || !is_sql_identifier_char(ptr[i - 1]))
+        && (i + 5 >= len || !is_sql_identifier_char(ptr[i + 5]))) {
+      offset = i + 5;
+      break;
+    }
+  }
+  return ret;
+}
+
+// Rewrite the predicate text for local execution:
+//  - unquoted retry pseudo column `status` -> hidden state column of the target AI column
+//  - READY/FAILED/PENDING literals compared against it -> hidden state enum values
+//  - backticked `status` and unrelated string literals are left untouched
+//  - when failed_only, append "AND <state_col> = FAILED" (or use it as the only predicate)
+int rewrite_ai_column_retry_predicate(const ObString &predicate_in,
+                                      const ObString &state_column_name,
+                                      const bool failed_only,
+                                      ObIAllocator &allocator,
+                                      ObString &predicate_out)
+{
+  int ret = OB_SUCCESS;
+  ObSqlString sql;
+  const char *ptr = predicate_in.ptr();
+  int64_t len = predicate_in.length();
+  while (len > 0 && (' ' == ptr[len - 1] || '\t' == ptr[len - 1] || '\n' == ptr[len - 1]
+                     || '\r' == ptr[len - 1] || ';' == ptr[len - 1])) {
+    --len;
+  }
+  bool status_pending = false;
+  int64_t i = 0;
+  while (OB_SUCC(ret) && i < len) {
+    const char cur = ptr[i];
+    if ('`' == cur) {
+      int64_t j = i + 1;
+      while (j < len && '`' != ptr[j]) { ++j; }
+      const int64_t end = (j < len) ? j + 1 : len;
+      ret = sql.append(ptr + i, end - i);
+      i = end;
+      status_pending = false;
+    } else if ('\'' == cur || '"' == cur) {
+      const char quote = cur;
+      int64_t j = i + 1;
+      while (j < len) {
+        if (quote == ptr[j] && '\\' != ptr[j - 1]) { break; }
+        ++j;
+      }
+      const int64_t end = (j < len) ? j + 1 : len;
+      ObString literal;
+      literal.assign_ptr(ptr + i + 1, static_cast<int32_t>((j < len ? j : len) - i - 1));
+      if (status_pending && (0 == literal.case_compare("READY")
+                             || 0 == literal.case_compare("FAILED")
+                             || 0 == literal.case_compare("PENDING"))) {
+        ret = append_ai_state_literal(sql, literal);
+      } else {
+        ret = sql.append(ptr + i, end - i);
+      }
+      status_pending = false;
+      i = end;
+    } else if (is_sql_identifier_char(cur)) {
+      int64_t j = i;
+      while (j < len && is_sql_identifier_char(ptr[j])) { ++j; }
+      ObString ident;
+      ident.assign_ptr(ptr + i, static_cast<int32_t>(j - i));
+      if (0 == ident.case_compare("status")) {
+        ret = sql.append_fmt("`%.*s`", state_column_name.length(), state_column_name.ptr());
+        status_pending = true;
+      } else {
+        ret = sql.append(ptr + i, j - i);
+        if (!(status_pending && (0 == ident.case_compare("in")
+                                 || 0 == ident.case_compare("not")))) {
+          status_pending = false;
+        }
+      }
+      i = j;
+    } else {
+      if (' ' != cur && '\t' != cur && '=' != cur && '!' != cur && '<' != cur && '>' != cur) {
+        status_pending = false;
+      }
+      ret = sql.append(ptr + i, 1);
+      ++i;
+    }
+  }
+  if (OB_SUCC(ret) && failed_only) {
+    if (sql.empty()) {
+      ret = sql.append_fmt("`%.*s` = %ld", state_column_name.length(),
+                           state_column_name.ptr(), AI_COLUMN_RETRY_STATE_FAILED);
+    } else {
+      ret = sql.append_fmt(" AND `%.*s` = %ld", state_column_name.length(),
+                           state_column_name.ptr(), AI_COLUMN_RETRY_STATE_FAILED);
+    }
+  }
+  if (OB_SUCC(ret)) {
+    ret = ob_write_string(allocator, sql.string(), predicate_out);
+  }
+  return ret;
+}
+
+}  // namespace
 ObAlterTableResolver::ObAlterTableResolver(ObResolverParams &params)
     : ObDDLResolver(params),
       table_schema_(NULL),
@@ -148,8 +289,106 @@ int ObAlterTableResolver::resolve(const ParseNode &parse_tree)
       alter_table_stmt->get_alter_table_arg().alter_table_schema_.set_charset_type(table_schema_->get_charset_type());
       alter_table_stmt->get_alter_table_arg().alter_table_schema_.set_collation_type(table_schema_->get_collation_type());
     }
+    // ======== AI COLUMN RETRY (task-11) ========
+    // ALTER TABLE ... RETRY [FAILED] AI COLUMN c [WHERE p] is validated here and then
+    // executed locally by ObAlterTableExecutor (never through the RS DDL RPC path).
+    bool is_ai_column_retry = false;
+    if (OB_SUCC(ret) && NULL != parse_tree.children_[ACTION_LIST]) {
+      ParseNode *action_list = parse_tree.children_[ACTION_LIST];
+      ParseNode *retry_action = NULL;
+      int64_t action_count = 0;
+      if (NULL != action_list->children_) {
+        for (int64_t i = 0; i < action_list->num_child_; ++i) {
+          ParseNode *action = action_list->children_[i];
+          if (!OB_ISNULL(action)) {
+            ++action_count;
+            if (T_AI_COLUMN_RETRY == action->type_) {
+              retry_action = action;
+            }
+          }
+        }
+      }
+      if (NULL != retry_action) {
+        is_ai_column_retry = true;
+        if (action_count != 1) {
+          ret = OB_NOT_SUPPORTED;
+          LOG_USER_ERROR(OB_NOT_SUPPORTED,
+                         "combining AI COLUMN RETRY with another ALTER action");
+        } else if (OB_ISNULL(retry_action->children_) || 3 != retry_action->num_child_) {
+          ret = OB_ERR_UNEXPECTED;
+          SQL_RESV_LOG(WARN, "invalid ai column retry parse tree", K(ret));
+        } else {
+          ParseNode *failed_node = retry_action->children_[0];
+          ParseNode *column_node = retry_action->children_[1];
+          ParseNode *where_node = retry_action->children_[2];
+          const bool failed_only = (NULL != failed_node && 1 == failed_node->value_);
+          ObColumnSchemaV2 retry_column;
+          const ObColumnSchemaV2 *result_column = NULL;
+          const ObAiColumnSchema *ai_column = NULL;
+          if (OB_ISNULL(column_node)) {
+            ret = OB_ERR_UNEXPECTED;
+            SQL_RESV_LOG(WARN, "ai column retry column node is null", K(ret));
+          } else if (OB_FAIL(resolve_column_definition_ref(retry_column, column_node, false))) {
+            SQL_RESV_LOG(WARN, "failed to resolve ai column retry column", K(ret));
+          } else if (OB_ISNULL(result_column = table_schema_->get_column_schema(
+                                   retry_column.get_column_name_str()))) {
+            ret = OB_ERR_BAD_FIELD_ERROR;
+            SQL_RESV_LOG(WARN, "retry column not found", K(ret),
+                         K(retry_column.get_column_name_str()));
+          } else if (OB_ISNULL(ai_column = table_schema_->get_ai_column_by_column_id(
+                                   result_column->get_column_id()))) {
+            ret = OB_NOT_SUPPORTED;
+            LOG_USER_ERROR(OB_NOT_SUPPORTED, "retrying a column that is not an AI column");
+          } else {
+            const ObColumnSchemaV2 *state_column =
+                table_schema_->get_column_schema(ai_column->get_state_column_id());
+            ObString predicate;
+            if (OB_ISNULL(state_column)) {
+              ret = OB_ERR_UNEXPECTED;
+              SQL_RESV_LOG(WARN, "ai column state hidden column not found", K(ret));
+            } else if (NULL != where_node) {
+              ObString query_sql = session_info_->get_current_query_string();
+              int64_t where_offset = -1;
+              if (query_sql.empty()) {
+                ret = OB_NOT_SUPPORTED;
+                LOG_USER_ERROR(OB_NOT_SUPPORTED,
+                               "ALTER TABLE RETRY AI COLUMN without query text");
+              } else if (OB_FAIL(find_retry_where_keyword_offset(query_sql, where_offset))) {
+                SQL_RESV_LOG(WARN, "failed to locate retry where clause", K(ret));
+              } else if (where_offset < 0 || where_offset > query_sql.length()) {
+                ret = OB_ERR_UNEXPECTED;
+                SQL_RESV_LOG(WARN, "invalid retry where offset", K(ret), K(where_offset),
+                             K(query_sql.length()));
+              } else {
+                ObString raw_predicate;
+                raw_predicate.assign_ptr(query_sql.ptr() + where_offset,
+                                         static_cast<int32_t>(query_sql.length() - where_offset));
+                if (OB_FAIL(rewrite_ai_column_retry_predicate(
+                        raw_predicate, state_column->get_column_name_str(), failed_only,
+                        *allocator_, predicate))) {
+                  SQL_RESV_LOG(WARN, "failed to rewrite ai column retry predicate", K(ret));
+                }
+              }
+            } else if (failed_only) {
+              ObSqlString failed_sql;
+              if (OB_FAIL(failed_sql.append_fmt("`%.*s` = %ld",
+                                                state_column->get_column_name_str().length(),
+                                                state_column->get_column_name_str().ptr(),
+                                                AI_COLUMN_RETRY_STATE_FAILED))) {
+              } else if (OB_FAIL(ob_write_string(*allocator_, failed_sql.string(), predicate))) {
+              }
+            }
+            if (OB_SUCC(ret)) {
+              alter_table_stmt->set_ai_column_retry(table_schema_->get_table_id(),
+                                                    result_column->get_column_id(),
+                                                    failed_only, predicate);
+            }
+          }
+        }
+      }
+    }
     //resolve action list
-    if (OB_SUCCESS == ret && NULL != parse_tree.children_[ACTION_LIST]){
+    if (OB_SUCC(ret) && !is_ai_column_retry && NULL != parse_tree.children_[ACTION_LIST]){
       if (OB_FAIL(resolve_action_list(*(parse_tree.children_[ACTION_LIST])))) {
       } else if (OB_FAIL(set_table_options())) {
       } else if (OB_FAIL(check_semistruct_encoding_type(*table_schema_, alter_table_stmt->get_alter_table_schema()))) {

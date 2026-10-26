@@ -505,6 +505,7 @@ int ObTableInsertUpOp::insert_row_to_das(const ObInsCtDef &ins_ctdef,
   int ret = OB_SUCCESS;
   ObChunkDatumStore::StoredRow* stored_row = nullptr;
   if (OB_FAIL(ObDMLService::insert_row(ins_ctdef, ins_rtdef, tablet_loc, upd_rtctx_, stored_row))) {
+  } else if (OB_FAIL(ai_column_flush_tasks())) {
   } else {
     LOG_TRACE("insert one row", KPC(tablet_loc),
               "insert row", ROWEXPR2STR(eval_ctx_, ins_ctdef.new_row_));

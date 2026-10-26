@@ -33,6 +33,8 @@
 #include "share/schema/ob_sys_variable_sql_service.h"
 #include "share/schema/ob_table_sql_service.h"
 #include "share/schema/ob_user_sql_service.h"
+#include "share/schema/ai_column_schema.h"
+#include "share/schema/ai_column_sql_service.h"
 #include "sql/optimizer/stat/ob_dbms_stats_maintenance_window.h"
 #include "pl/pl_cache/ob_pl_cache_mgr.h"
 #include "share/schema/ob_dependency_info.h"  // relocated-definition owner
@@ -544,6 +546,253 @@ int ObDDLOperator::create_user(ObUserInfo &user,
   return ret;
 }
 
+int ObDDLOperator::handle_ai_column_alter(const ObTableSchema &origin_table_schema,
+                                          const ObTableSchema &alter_table_schema,
+                                          ObTableSchema &new_table_schema,
+                                          ObColumnSchemaV2 &added_column,
+                                          ObSchemaGetterGuard &schema_guard,
+                                          ObMySQLTransaction &trans)
+{
+  int ret = OB_SUCCESS;
+  const ObAiColumnSchema *alter_def = NULL;
+  const ObAiColumnSchema *old_def = NULL;
+  ObAiColumnSchema new_def;
+  ObString database_name;
+  const ObDatabaseSchema *database_schema = NULL;
+  const ObString &column_name = added_column.get_column_name_str();
+  // The resolver attached the definition to the AlterTableSchema; only the result column
+  // being added right now is handled here.
+  for (int64_t i = 0; OB_SUCC(ret) && i < alter_table_schema.get_ai_column_count(); ++i) {
+    if (0 == alter_table_schema.get_ai_columns().at(i).get_column_name().compare(column_name)) {
+      alter_def = &alter_table_schema.get_ai_columns().at(i);
+      break;
+    }
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && OB_ISNULL(old_def)
+       && i < origin_table_schema.get_ai_column_count(); ++i) {
+    if (0 == origin_table_schema.get_ai_columns().at(i).get_column_name().compare(column_name)) {
+      old_def = &origin_table_schema.get_ai_columns().at(i);
+    }
+  }
+  int64_t replace_idx = -1;
+  for (int64_t i = 0; OB_SUCC(ret) && i < new_table_schema.get_ai_column_count(); ++i) {
+    if (0 == new_table_schema.get_ai_columns().at(i).get_column_name().compare(column_name)) {
+      replace_idx = i;
+      break;
+    }
+  }
+  if (OB_ISNULL(alter_def)) {
+    // ordinary (non AI) column: nothing to do
+  } else if (OB_FAIL(schema_guard.get_database_schema(new_table_schema.get_database_id(),
+                                                      database_schema))) {
+  } else if (OB_ISNULL(database_schema)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else {
+    database_name = database_schema->get_database_name_str();
+    if (OB_FAIL(new_def.assign(*alter_def))) {
+    } else if (OB_FAIL(new_def.set_dependency_column_ids(
+                 alter_def->get_dependency_column_ids()))) {
+    } else {
+      new_def.set_table_id(new_table_schema.get_table_id());
+      new_def.set_column_id(added_column.get_column_id());
+      if (OB_NOT_NULL(old_def)) {
+        // ALTER ... MODIFY an existing AI column: keep hidden siblings, bump the version.
+        new_def.set_definition_version(old_def->get_definition_version() + 1);
+        new_def.set_state_column_id(old_def->get_state_column_id());
+        new_def.set_request_column_id(old_def->get_request_column_id());
+        new_def.set_result_spec_column_id(old_def->get_result_spec_column_id());
+      } else {
+        new_def.set_definition_version(1);
+        new_def.set_state_column_id(OB_INVALID_ID);
+        new_def.set_request_column_id(OB_INVALID_ID);
+        new_def.set_result_spec_column_id(OB_INVALID_ID);
+      }
+    }
+  }
+  // Only AI COLUMN result columns have a definition here; ordinary ALTER TABLE ADD/MODIFY
+  // COLUMN must be a strict no-op for this hook (regression guard: previously it fell
+  // through and called add_ai_column() with an empty definition -> -4002/1210).
+  if (OB_SUCC(ret) && OB_ISNULL(alter_def)) {
+    // ordinary (non AI) column: nothing to do
+  } else if (OB_SUCC(ret)) {
+    if (replace_idx >= 0) {
+      // The new table schema already carries the previous definition (loaded from the
+      // catalog): update the mutable numeric fields in place. Replacing the string fields
+      // of a live schema entry is left to a later phase (needs an arena copy API).
+      ObAiColumnSchema &stored = new_table_schema.get_ai_columns().at(replace_idx);
+      stored.set_definition_version(new_def.get_definition_version());
+      stored.set_max_retries(new_def.get_max_retries());
+      stored.set_sync_mode(new_def.get_sync_mode());
+      if (OB_FAIL(generate_ai_column_hidden_columns(new_table_schema, stored))) {
+      } else if (OB_FAIL(ObAiColumnSqlService::delete_ai_column(
+                   trans, new_table_schema.get_table_id(), stored.get_column_id()))) {
+      }
+    } else if (OB_FAIL(new_table_schema.add_ai_column(new_def))) {
+    } else {
+      ObAiColumnSchema &stored = new_table_schema.get_ai_columns().at(
+          new_table_schema.get_ai_column_count() - 1);
+      if (OB_FAIL(generate_ai_column_hidden_columns(new_table_schema, stored))) {
+      } else {
+        // The result column row is written by the caller after this hook; write the rows of
+        // the 3 hidden sibling columns here.
+        const uint64_t hidden_ids[3] = {stored.get_state_column_id(),
+                                        stored.get_request_column_id(),
+                                        stored.get_result_spec_column_id()};
+        for (int64_t i = 0; OB_SUCC(ret) && i < 3; ++i) {
+          const ObColumnSchemaV2 *hidden_column =
+              new_table_schema.get_column_schema(hidden_ids[i]);
+          if (OB_ISNULL(hidden_column)) {
+            ret = OB_ERR_UNEXPECTED;
+            RS_LOG(WARN, "hidden ai column not found in new table schema", KR(ret),
+                   K(hidden_ids[i]));
+          } else if (OB_FAIL(insert_single_column(trans, new_table_schema,
+                              const_cast<ObColumnSchemaV2 &>(*hidden_column)))) {
+          }
+        }
+      }
+    }
+    // Insert the catalog row from the definition stored in new_table_schema: for the ADD
+    // path the hidden sibling ids are only written back into that stored copy (the local
+    // new_def still carries OB_INVALID_ID), which used to persist -1 hidden ids.
+    const ObAiColumnSchema *def_to_write = NULL;
+    if (OB_SUCC(ret)) {
+      if (replace_idx >= 0) {
+        def_to_write = &new_table_schema.get_ai_columns().at(replace_idx);
+      } else if (new_table_schema.get_ai_column_count() > 0) {
+        def_to_write = &new_table_schema.get_ai_columns().at(
+            new_table_schema.get_ai_column_count() - 1);
+      } else {
+        ret = OB_ERR_UNEXPECTED;
+      }
+    }
+    if (OB_SUCC(ret)
+        && OB_FAIL(ObAiColumnSqlService::insert_ai_column(
+             trans, *def_to_write, database_name, new_table_schema.get_schema_version()))) {
+    }
+  }
+  return ret;
+}
+
+int ObDDLOperator::handle_ai_column_modify(const ObTableSchema &origin_table_schema,
+                                           const ObTableSchema &alter_table_schema,
+                                           ObTableSchema &new_table_schema,
+                                           const ObColumnSchemaV2 &modified_column,
+                                           const ObString &database_name,
+                                           ObMySQLTransaction &trans)
+{
+  int ret = OB_SUCCESS;
+  const ObAiColumnSchema *alter_def = NULL;
+  const ObAiColumnSchema *old_def = NULL;
+  const ObString &column_name = modified_column.get_column_name_str();
+  for (int64_t i = 0; OB_SUCC(ret) && i < alter_table_schema.get_ai_column_count(); ++i) {
+    if (0 == alter_table_schema.get_ai_columns().at(i).get_column_name().compare(column_name)) {
+      alter_def = &alter_table_schema.get_ai_columns().at(i);
+      break;
+    }
+  }
+  if (OB_SUCC(ret) && OB_ISNULL(old_def)) {
+    old_def = origin_table_schema.get_ai_column_by_column_id(modified_column.get_column_id());
+  }
+  if (OB_SUCC(ret) && OB_ISNULL(old_def)) {
+    for (int64_t i = 0; OB_SUCC(ret) && OB_ISNULL(old_def)
+         && i < origin_table_schema.get_ai_column_count(); ++i) {
+      if (0 == origin_table_schema.get_ai_columns().at(i).get_column_name().compare(column_name)) {
+        old_def = &origin_table_schema.get_ai_columns().at(i);
+      }
+    }
+  }
+  // The origin table schema loaded in RS may not carry ai_columns_ (loader gap), so the
+  // hidden sibling ids / definition version are also read from the catalog as a fallback.
+  bool catalog_row_found = false;
+  uint64_t catalog_state_id = OB_INVALID_ID;
+  uint64_t catalog_request_id = OB_INVALID_ID;
+  uint64_t catalog_spec_id = OB_INVALID_ID;
+  int64_t catalog_def_version = 0;
+  if (OB_SUCC(ret) && OB_NOT_NULL(alter_def)) {
+    if (OB_FAIL(ObAiColumnSqlService::get_ai_column_hidden_meta(
+                  get_sql_proxy(), new_table_schema.get_table_id(),
+                  modified_column.get_column_id(), catalog_row_found,
+                  catalog_state_id, catalog_request_id, catalog_spec_id,
+                  catalog_def_version))) {
+    }
+  }
+  if (OB_SUCC(ret) && OB_NOT_NULL(alter_def)) {
+    ObAiColumnSchema new_def;
+    if (OB_FAIL(new_def.assign(*alter_def))) {
+    } else if (OB_FAIL(new_def.set_dependency_column_ids(
+                 alter_def->get_dependency_column_ids()))) {
+    } else {
+      new_def.set_table_id(new_table_schema.get_table_id());
+      new_def.set_column_id(modified_column.get_column_id());
+      int64_t base_def_version = 0;
+      if (OB_NOT_NULL(old_def)) {
+        base_def_version = old_def->get_definition_version();
+        new_def.set_state_column_id(old_def->get_state_column_id());
+        new_def.set_request_column_id(old_def->get_request_column_id());
+        new_def.set_result_spec_column_id(old_def->get_result_spec_column_id());
+      } else {
+        new_def.set_state_column_id(OB_INVALID_ID);
+        new_def.set_request_column_id(OB_INVALID_ID);
+        new_def.set_result_spec_column_id(OB_INVALID_ID);
+      }
+      if (catalog_row_found) {
+        // catalog is authoritative for what is actually persisted
+        base_def_version = max(base_def_version, catalog_def_version);
+        new_def.set_state_column_id(catalog_state_id);
+        new_def.set_request_column_id(catalog_request_id);
+        new_def.set_result_spec_column_id(catalog_spec_id);
+      }
+      if (new_def.get_definition_version() <= base_def_version) {
+        new_def.set_definition_version(base_def_version + 1);
+      }
+    }
+    // Rebuild the AI definition array of new_table_schema with the replaced definition.
+    // Elements copied out first are shallow but their string memory lives in the table
+    // schema arena, which reset_ai_columns() does not release.
+    if (OB_SUCC(ret)) {
+      ObSEArray<ObAiColumnSchema, 4> saved;
+      for (int64_t i = 0; OB_SUCC(ret) && i < new_table_schema.get_ai_column_count(); ++i) {
+        if (OB_FAIL(saved.push_back(new_table_schema.get_ai_columns().at(i)))) {
+        }
+      }
+      if (OB_SUCC(ret)) {
+        new_table_schema.reset_ai_columns();
+        bool replaced = false;
+        for (int64_t i = 0; OB_SUCC(ret) && i < saved.count(); ++i) {
+          if (0 == saved.at(i).get_column_name().compare(column_name)) {
+            if (OB_FAIL(new_table_schema.add_ai_column(new_def))) {
+            } else {
+              replaced = true;
+            }
+          } else if (OB_FAIL(new_table_schema.add_ai_column(saved.at(i)))) {
+          }
+        }
+        if (OB_SUCC(ret) && !replaced
+            && OB_FAIL(new_table_schema.add_ai_column(new_def))) {
+        }
+      }
+    }
+    if (OB_SUCC(ret) && (OB_NOT_NULL(old_def) || catalog_row_found)) {
+      if (OB_FAIL(ObAiColumnSqlService::delete_ai_column(
+                    trans, new_table_schema.get_table_id(),
+                    modified_column.get_column_id()))) {
+      }
+    }
+    if (OB_SUCC(ret)) {
+      const ObAiColumnSchema *stored = new_table_schema.get_ai_column_by_column_id(
+          modified_column.get_column_id());
+      if (OB_ISNULL(stored)) {
+        ret = OB_ERR_UNEXPECTED;
+        RS_LOG(WARN, "ai column definition not found after modify", KR(ret),
+               K(column_name));
+      } else if (OB_FAIL(ObAiColumnSqlService::insert_ai_column(
+                   trans, *stored, database_name, new_table_schema.get_schema_version()))) {
+      }
+    }
+  }
+  return ret;
+}
+
 int ObDDLOperator::create_table(ObTableSchema &table_schema,
                                 ObMySQLTransaction &trans,
                                 const ObString *ddl_stmt_str/*=NULL*/,
@@ -562,6 +811,9 @@ int ObDDLOperator::create_table(ObTableSchema &table_schema,
   } else if (OB_FAIL(schema_service_.gen_new_schema_version(new_schema_version))) {
   } else {
     table_schema.set_schema_version(new_schema_version);
+    // NOTE: AI COLUMN hidden siblings + __all_ai_column catalog rows are generated/written
+    // inside ObTableSqlService::batch_create_table() (which this call delegates to), before
+    // the table schema validity check and in the same DDL transaction.
     if (OB_FAIL(schema_service->get_table_sql_service().create_table(
         table_schema,
         trans,

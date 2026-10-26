@@ -23,6 +23,7 @@
 #include "share/object/ob_obj_cast.h"
 #include "share/schema/ob_schema_service.h"
 #include "share/schema/ob_schema_utils.h"
+#include "share/schema/ai_column_schema.h"
 #include "share/system_variable/ob_system_variable_alias.h"
 #include "share/ob_time_zone_info_manager.h"
 #include "share/ob_server_struct.h"
@@ -378,6 +379,11 @@ public:
   RETRIEVE_SCHEMA_FUNC_DECLARE(trigger);
   template<typename T>
   static int retrieve_trigger_list(T &result, common::ObIArray<uint64_t> &trigger_list);
+  // Retrieves one oceanbase.__all_ai_column row; catalog_schema_version is the row's
+  // stored schema_version (0 means the writer did not set it yet).
+  template<typename T>
+  static int retrieve_ai_column_schema(T &result, ObAiColumnSchema &ai_column,
+                                       int64_t &catalog_schema_version);
   template<typename T>
   static int retrieve_routine_param_schema(T &result, common::ObIArray<ObRoutineInfo> &routine_infos);
   RETRIEVE_SCHEMA_FUNC_DECLARE(udf);

@@ -115,6 +115,10 @@ public:
   int get_column_ref_base_cid(const ObLogicalOperator &op, const ObColumnRefRawExpr *col, uint64_t &base_cid);
 
 private:
+  // ---- AI COLUMN DML (task-9) ----
+  // AI-column DML flushes task rows through the session-bound inner connection,
+  // therefore the plan must be marked has_nested_sql (same flag FK/trigger use).
+  int mark_ai_column_table_nested_sql(const IndexDMLInfo &index_dml_info);
   int generate_dml_column_ids(const ObLogicalOperator &op,
                               const common::ObIArray<ObColumnRefRawExpr*> &columns_exprs,
                               common::ObIArray<uint64_t> &column_ids);

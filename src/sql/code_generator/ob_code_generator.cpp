@@ -20,6 +20,7 @@
 #include "sql/code_generator/ob_code_generator.h"
 #include "sql/code_generator/ob_static_engine_cg.h"
 #include "sql/engine/ob_physical_plan.h"
+#include "sql/resolver/dml/ob_dml_stmt.h"
 
 namespace oceanbase
 {
@@ -37,6 +38,11 @@ int ObCodeGenerator::generate(const ObLogPlan &log_plan,
     phy_plan.set_batch_size(batch_size);
   }
   if (OB_FAIL(ret)) {
+  } else if (OB_ISNULL(log_plan.get_stmt())) {
+    // no resolved stmt, nothing to capture
+  } else if (OB_FAIL(phy_plan.collect_ai_column_refs(*log_plan.get_stmt()))) {
+    // AI COLUMN strict read: statically capture referenced columns once per plan build
+    // so plan-cache hits / PS executions can check AI column readiness before execution.
   } else if (OB_FAIL(generate_exprs(log_plan, phy_plan))) {
   } else if (OB_FAIL(generate_operators(log_plan, phy_plan))) {
   }

@@ -190,6 +190,24 @@ public:
   int insert_single_column(common::ObMySQLTransaction &trans,
                            const share::schema::ObTableSchema &new_table_schema,
                            share::schema::ObColumnSchemaV2 &new_column) override;
+  // AI COLUMN: ALTER TABLE ADD/MODIFY COLUMN of an AI column. Generates the hidden siblings,
+  // writes their __all_column rows and upserts the catalog row (definition version bumped on
+  // MODIFY). Must be called after the result column was added to new_table_schema.
+  int handle_ai_column_alter(const share::schema::ObTableSchema &origin_table_schema,
+                             const share::schema::ObTableSchema &alter_table_schema,
+                             share::schema::ObTableSchema &new_table_schema,
+                             share::schema::ObColumnSchemaV2 &added_column,
+                             share::schema::ObSchemaGetterGuard &schema_guard,
+                             common::ObMySQLTransaction &trans);
+  // AI COLUMN: ALTER TABLE ... MODIFY COLUMN of an existing AI column. Replaces the
+  // definition inside new_table_schema (definition_version+1, hidden siblings preserved)
+  // and upserts the __all_ai_column row in the same DDL transaction.
+  int handle_ai_column_modify(const share::schema::ObTableSchema &origin_table_schema,
+                              const share::schema::ObTableSchema &alter_table_schema,
+                              share::schema::ObTableSchema &new_table_schema,
+                              const share::schema::ObColumnSchemaV2 &modified_column,
+                              const common::ObString &database_name,
+                              common::ObMySQLTransaction &trans);
   int delete_single_column(common::ObMySQLTransaction &trans,
                            const int64_t new_schema_version,
                            share::schema::ObTableSchema &new_table_schema,

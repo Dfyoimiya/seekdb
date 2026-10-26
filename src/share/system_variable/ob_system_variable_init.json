@@ -10975,5 +10975,18 @@
     "info_cn": "",
     "background_cn": "",
     "ref_url": ""
+  },
+  "ai_column_strict_read": {
+    "id": 10754,
+    "name": "ai_column_strict_read",
+    "default_value": "0",
+    "base_value": "0",
+    "data_type": "bool",
+    "info": "If enabled, any statement referencing an AI column fails when some row of that AI column is not READY.",
+    "flags": "SESSION",
+    "publish_version": "1.0.0.0",
+    "info_cn": "开启后，引用 AI 列的语句在该 AI 列存在未 READY 的行时直接报错",
+    "background_cn": "",
+    "ref_url": ""
   }
 }

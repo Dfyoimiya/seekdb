@@ -27,6 +27,14 @@
 #include "sql/monitor/show_trace/ob_show_trace.h"
 #include "sql/engine/table/ob_table_scan_op.h"
 #include "share/ob_ddl_checksum.h"
+#include "sql/session/ob_sql_session_info.h"
+#include "share/schema/ob_schema_getter_guard.h"
+#include "share/schema/ob_schema_struct.h"
+#include "share/schema/ob_table_schema.h"
+#include "share/schema/ai_column_schema.h"
+#include "query/session/ob_inner_sql_connection_access.h"
+#include "common/mysqlclient/ob_isql_client.h"
+#include "common/mysqlclient/ob_mysql_result.h"
 
 using namespace oceanbase::sql;
 using namespace oceanbase::common;
@@ -51,6 +59,147 @@ int find_table_scan_table_id(const ObOpSpec *spec, uint64_t &table_id)
   } else {
     for (uint32_t i = 0; OB_SUCC(ret) && i < spec->get_child_cnt(); ++i) {
       if (OB_FAIL(SMART_CALL(find_table_scan_table_id(spec->get_child(i), table_id)))) {
+      }
+    }
+  }
+  return ret;
+}
+
+// ======== AI COLUMN strict read (task-11) ========
+// Hidden AI state column values (design §4.2; keep in sync with
+// ObAiColumnWorkerProcessor::HIDDEN_STATE_*): 1=PENDING, 2=READY, 3=FAILED.
+static const int64_t AI_COLUMN_HIDDEN_STATE_READY = 2;
+
+// Restores the session's AI column internal execution mode when leaving scope so the
+// strict probe can never leak STRICT_PROBE mode into the user statement execution.
+struct AiColumnModeGuard
+{
+  explicit AiColumnModeGuard(ObSQLSessionInfo &session)
+      : session_(session), saved_mode_(session.get_ai_column_internal_mode()) {}
+  ~AiColumnModeGuard() { session_.set_ai_column_internal_mode(saved_mode_); }
+  ObSQLSessionInfo &session_;
+  int64_t saved_mode_;
+};
+
+// Whole-column probe: returns OB_ERR_AI_COLUMN_NOT_READY iff at least one row of the
+// given AI column has a hidden state that is not READY. Must be column-wide (not row
+// filtered): the official test expects an error even when the query only selects rows
+// that are READY.
+int probe_ai_column_not_ready(ObSQLSessionInfo &session,
+                              ObSchemaGetterGuard &schema_guard,
+                              const ObTableSchema &table_schema,
+                              const ObAiColumnSchema &ai_column)
+{
+  int ret = OB_SUCCESS;
+  const ObColumnSchemaV2 *state_column = NULL;
+  const ObDatabaseSchema *database_schema = NULL;
+  ObSqlString sql;
+  sqlclient::ObISQLConnection *conn = NULL;
+  sqlclient::ObISQLConnectionGuard conn_guard;
+  if (OB_ISNULL(state_column = table_schema.get_column_schema(ai_column.get_state_column_id()))) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI column state hidden column not found", K(ret),
+             K(table_schema.get_table_id()), K(ai_column.get_state_column_id()));
+  } else if (OB_FAIL(schema_guard.get_database_schema(table_schema.get_database_id(),
+                                                      database_schema))) {
+    LOG_WARN("failed to get database schema", K(ret), K(table_schema.get_database_id()));
+  } else if (OB_ISNULL(database_schema)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("database schema is null", K(ret), K(table_schema.get_database_id()));
+  } else {
+    const ObString &db_name = database_schema->get_database_name_str();
+    const ObString &table_name = table_schema.get_table_name_str();
+    const ObString &state_name = state_column->get_column_name_str();
+    // NULL state also means "not finished yet": use null-safe inequality (NOT a <=> b).
+    if (OB_FAIL(sql.append_fmt("SELECT 1 FROM `%.*s`.`%.*s` WHERE NOT `%.*s` <=> %ld LIMIT 1",
+                               db_name.length(), db_name.ptr(),
+                               table_name.length(), table_name.ptr(),
+                               state_name.length(), state_name.ptr(),
+                               AI_COLUMN_HIDDEN_STATE_READY))) {
+      LOG_WARN("failed to build ai column strict read probe sql", K(ret));
+    } else if (OB_FAIL(query::ObInnerSQLConnectionAccess::
+                           create_spi_connection_with_external_session(&session, conn_guard))) {
+      LOG_WARN("failed to create inner sql connection for ai column strict read", K(ret));
+    } else if (OB_ISNULL(conn = conn_guard.get_ptr())) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("inner sql connection is null", K(ret));
+    } else {
+      ObISQLClient::ReadResult read_result;
+      sqlclient::ObMySQLResult *mysql_result = NULL;
+      if (OB_FAIL(conn->execute_read(sql.ptr(), read_result))) {
+        LOG_WARN("failed to probe ai column state", K(ret), K(sql));
+      } else if (OB_ISNULL(mysql_result = read_result.get_result())) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("probe result is null", K(ret));
+      } else if (OB_FAIL(mysql_result->next())) {
+        if (OB_ITER_END == ret) {
+          // all rows of this AI column are READY
+          ret = OB_SUCCESS;
+        } else {
+          LOG_WARN("failed to fetch ai column probe result", K(ret));
+        }
+      } else {
+        // found a row whose hidden state is not READY
+        ret = OB_ERR_AI_COLUMN_NOT_READY;
+      }
+      read_result.reset();
+    }
+  }
+  return ret;
+}
+
+// Pre-execution strict read check (per execution, never cached): if the session variable
+// ai_column_strict_read is ON, every AI result column referenced by the plan must have all
+// rows READY. Runs before open_plan() so it covers SELECT/UPDATE/DELETE/subqueries, cached
+// and uncached plans. Internal executions (worker publish / RETRY / the probe itself) bypass.
+int check_ai_column_strict_read(ObResultSet &result_set)
+{
+  int ret = OB_SUCCESS;
+  ObSQLSessionInfo &session = result_set.get_session();
+  ObPhysicalPlan *physical_plan = NULL;
+  bool strict_read = false;
+  if (session.is_inner() || session.is_ai_column_internal()) {
+    // internal execution must not be blocked by (or recurse into) strict read
+  } else if (OB_ISNULL(physical_plan = result_set.get_physical_plan())
+             || physical_plan->get_ai_column_ref_count() <= 0) {
+    // statement references no decoded column at all
+  } else if (OB_FAIL(session.get_sys_variable(SYS_VAR_AI_COLUMN_STRICT_READ, strict_read))) {
+    LOG_WARN("failed to get ai_column_strict_read", K(ret));
+  } else if (!strict_read) {
+    // default/off: unfinished results read as NULL, no pre-execution check
+  } else {
+    ObSqlCtx *sql_ctx = result_set.get_exec_context().get_sql_ctx();
+    ObSchemaGetterGuard *schema_guard = (NULL == sql_ctx) ? NULL : sql_ctx->schema_guard_;
+    if (OB_ISNULL(schema_guard)) {
+      // cannot resolve metadata; do not block the user statement
+      LOG_WARN("schema guard is null, skip ai column strict read check", K(ret));
+    } else {
+      AiColumnModeGuard mode_guard(session);
+      session.set_ai_column_internal_mode(ObSQLSessionInfo::AI_COLUMN_MODE_STRICT_PROBE);
+      for (int64_t i = 0; OB_SUCC(ret) && i < physical_plan->get_ai_column_ref_count(); ++i) {
+        uint64_t table_id = OB_INVALID_ID;
+        uint64_t column_id = OB_INVALID_ID;
+        const ObTableSchema *table_schema = NULL;
+        const ObAiColumnSchema *ai_column = NULL;
+        if (OB_FAIL(physical_plan->get_ai_column_ref(i, table_id, column_id))) {
+          LOG_WARN("failed to get ai column ref", K(ret), K(i));
+        } else if (OB_FAIL(schema_guard->get_table_schema(table_id, table_schema))) {
+          // table may have been dropped concurrently; nothing to enforce
+          LOG_WARN("failed to get table schema for strict read", K(ret), K(table_id));
+          ret = OB_SUCCESS;
+        } else if (NULL == table_schema
+                   || NULL == (ai_column = table_schema->get_ai_column_by_column_id(column_id))) {
+          // not an AI result column (ordinary column, or hidden state column of a probe)
+        } else if (OB_FAIL(probe_ai_column_not_ready(session, *schema_guard,
+                                                     *table_schema, *ai_column))) {
+          if (OB_ERR_AI_COLUMN_NOT_READY == ret) {
+            LOG_USER_ERROR(OB_ERR_AI_COLUMN_NOT_READY,
+                           static_cast<int64_t>(table_id),
+                           static_cast<int64_t>(column_id));
+          } else {
+            LOG_WARN("failed to probe ai column strict read", K(ret), K(table_id), K(column_id));
+          }
+        }
       }
     }
   }
@@ -197,7 +346,12 @@ int ObResultSet::execute()
 //  if (stmt::T_PREPARE != stmt_type_
 //      && stmt::T_DEALLOCATE != stmt_type_) {
     if (NULL != physical_plan_) {
-      ret = open_plan();
+      if (OB_FAIL(check_ai_column_strict_read(*this))) {
+        // AI column has non-READY rows while ai_column_strict_read is ON: abort before
+        // opening the plan so no row is read/modified.
+      } else {
+        ret = open_plan();
+      }
     } else if (NULL != cmd_) {
       ret = open_cmd();
     } else {

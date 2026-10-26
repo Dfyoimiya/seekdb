@@ -34,6 +34,15 @@ public:
   void clean_up();
   void reset();
   void set_timeout_sec(int64_t timeout_sec) { timeout_sec_ = timeout_sec; }
+  // Bounded connect timeout (milliseconds). Background workers use a short value so
+  // an endpoint that black-holes the connection fails fast instead of blocking the
+  // worker for the curl default (currently 10s in init_easy_handle).
+  void set_connect_timeout_ms(int64_t connect_timeout_ms) { connect_timeout_ms_ = connect_timeout_ms; }
+  int64_t get_connect_timeout_ms() const { return connect_timeout_ms_; }
+  // Internal retry count of the HTTP client. Background workers that own their
+  // own retry policy (AI column worker) set 0 to make upstream call counts exact.
+  void set_max_retry_times(const int64_t max_retry_times) { max_retry_times_ = max_retry_times; }
+  int64_t get_max_retry_times() const { return max_retry_times_; }
   // ai function interface
   virtual int send_post(common::ObIAllocator &allocator, 
                         const ObString &url,
@@ -71,6 +80,7 @@ private:
   int64_t max_retry_times_;
   int64_t abs_timeout_ts_;
   int64_t timeout_sec_;
+  int64_t connect_timeout_ms_;
   DISALLOW_COPY_AND_ASSIGN(ObAIFuncClient);
 };
 

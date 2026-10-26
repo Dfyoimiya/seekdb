@@ -24,6 +24,7 @@
 #include "sql/parser/parse_malloc.h"
 #include "query/vector/ob_vector_index_util.h"
 #include "sql/das/ob_domain_id.h"
+#include "sql/engine/dml/ob_ai_column_dml_helper.h"
 
 namespace oceanbase
 {
@@ -117,6 +118,14 @@ int ObDelUpdResolver::resolve_assignments(const ParseNode &parse_node,
             if (OB_FAIL(check_same_base_table(*table, *ref_expr))) {
             }
           }
+        }
+      }
+      // AI COLUMN (task-9): users may not write AI result columns; internal modes
+      // (RETRY / PUBLISH / DDL backfill) are exempt.
+      if (OB_SUCC(ret)) {
+        if (OB_FAIL(check_ai_column_write_forbidden(*table, ref_expr->get_column_id()))) {
+          LOG_WARN("user is not allowed to write ai column result", K(ret),
+                   K(ref_expr->get_column_id()));
         }
       }
       if (OB_SUCC(ret) && T_INSERT_SCOPE == scope) {
@@ -481,6 +490,184 @@ int ObDelUpdResolver::check_update_vector_col_with_vector_index(const ObTableSch
   return ret;
 }
 
+// ---- AI COLUMN DML linkage (task-9) ----
+int ObDelUpdResolver::check_ai_column_write_forbidden(const TableItem &table_item,
+                                                      const uint64_t column_id)
+{
+  int ret = OB_SUCCESS;
+  const ObTableSchema *table_schema = NULL;
+  const TableItem &base_table_item = table_item.get_base_table_item();
+  if (OB_ISNULL(schema_checker_) || OB_ISNULL(session_info_)) {
+    ret = OB_NOT_INIT;
+  } else if (session_info_->is_ai_column_internal()
+             || (session_info_->is_inner() && !session_info_->is_user_session())) {
+    // internal execution modes may write AI result / hidden columns; bootstrap and
+    // metadata inner SQL must never be affected by this user-facing check.
+  } else if (!table_item.is_basic_table()) {
+    // AI columns only exist on basic user tables
+  } else if (OB_FAIL(schema_checker_->get_table_schema(base_table_item.ref_id_, table_schema))) {
+    // The rejection is a user-facing nicety only: a schema lookup failure during
+    // internal/bootstrapping SQL must never turn into a fatal statement error.
+    LOG_WARN("skip ai column write check, get table schema failed", K(ret),
+             K(base_table_item.ref_id_));
+    ret = OB_SUCCESS;
+  } else if (OB_NOT_NULL(table_schema)
+             && table_schema->get_ai_column_count() > 0
+             && OB_NOT_NULL(table_schema->get_ai_column_by_column_id(column_id))) {
+    ret = OB_NOT_SUPPORTED;
+    LOG_USER_ERROR(OB_NOT_SUPPORTED, "assign ai column result value");
+  }
+  return ret;
+}
+
+int ObDelUpdResolver::add_ai_column_invalidation_assignments(
+    ObTableAssignment &table_assign,
+    const TableItem &table_item,
+    const ObTableSchema &table_schema,
+    const bool result_column_only)
+{
+  int ret = OB_SUCCESS;
+  ObDMLStmt *stmt = get_stmt();
+  const auto &assignments = table_assign.assignments_;
+  if (OB_ISNULL(params_.expr_factory_) || OB_ISNULL(stmt) || OB_ISNULL(session_info_)) {
+    ret = OB_NOT_INIT;
+  } else if (session_info_->is_ai_column_internal()) {
+    // RETRY / PUBLISH / backfill internal SQL assigns the hidden columns itself
+  } else if (!table_schema.is_user_table() || table_schema.get_ai_column_count() <= 0) {
+    // AI columns only live on user tables
+  } else {
+    ObSEArray<uint64_t, 16> assigned_column_ids;
+    ObSEArray<uint64_t, 4> rowkey_column_ids;
+    bool pk_assigned = false;
+    for (int64_t i = 0; OB_SUCC(ret) && i < assignments.count(); ++i) {
+      const ObColumnRefRawExpr *col = assignments.at(i).column_expr_;
+      if (OB_ISNULL(col)) {
+        ret = OB_ERR_UNEXPECTED;
+      } else if (OB_FAIL(assigned_column_ids.push_back(col->get_column_id()))) {
+        LOG_WARN("failed to push assigned column id", K(ret));
+      }
+    }
+    if (OB_FAIL(ret)) {
+    } else if (OB_FAIL(table_schema.get_rowkey_column_ids(rowkey_column_ids))) {
+      LOG_WARN("failed to get rowkey column ids", K(ret));
+    } else {
+      for (int64_t i = 0; !pk_assigned && i < rowkey_column_ids.count(); ++i) {
+        for (int64_t j = 0; !pk_assigned && j < assigned_column_ids.count(); ++j) {
+          if (rowkey_column_ids.at(i) == assigned_column_ids.at(j)) {
+            pk_assigned = true;
+          }
+        }
+      }
+    }
+    const ObTableSchema::AiColumnArray &ai_columns = table_schema.get_ai_columns();
+    for (int64_t i = 0; OB_SUCC(ret) && i < ai_columns.count(); ++i) {
+      const ObAiColumnSchema &ai_column = ai_columns.at(i);
+      bool affected = pk_assigned;
+      const ObSEArray<uint64_t, 4> &deps = ai_column.get_dependency_column_ids();
+      for (int64_t d = 0; !affected && d < deps.count(); ++d) {
+        for (int64_t j = 0; !affected && j < assigned_column_ids.count(); ++j) {
+          if (deps.at(d) == assigned_column_ids.at(j)) {
+            affected = true;
+          }
+        }
+      }
+      if (OB_SUCC(ret) && affected) {
+        // Do not trust the catalog hidden column ids: the integration-build loader
+        // may attach a definition with 0 ids. The helper resolves them from the
+        // deterministic DDL names (__ai_state_<id>/__ai_request_<id>/__ai_spec_<id>).
+        uint64_t hidden_state_column_id = 0;
+        uint64_t hidden_request_column_id = 0;
+        uint64_t hidden_spec_column_id = 0;
+        if (OB_FAIL(resolve_ai_hidden_column_ids(table_schema, ai_column,
+                                                 hidden_state_column_id,
+                                                 hidden_request_column_id,
+                                                 hidden_spec_column_id))) {
+          LOG_WARN("ai column: resolver: resolve hidden ids failed", K(ret), K(i));
+        }
+        struct AiAssignSpec
+        {
+          uint64_t column_id_;
+          int64_t int_value_;
+          bool is_null_;
+        };
+        AiAssignSpec specs[4];
+        specs[0].column_id_ = ai_column.get_column_id();
+        specs[0].int_value_ = 0;
+        specs[0].is_null_ = true;
+        specs[1].column_id_ = hidden_state_column_id;
+        specs[1].int_value_ = 1; // PENDING
+        specs[1].is_null_ = false;
+        // placeholder; the DML executor rewrites it with the per-row request id
+        specs[2].column_id_ = hidden_request_column_id;
+        specs[2].int_value_ = 0;
+        specs[2].is_null_ = false;
+        specs[3].column_id_ = hidden_spec_column_id;
+        specs[3].int_value_ = ai_column.get_definition_version();
+        specs[3].is_null_ = false;
+        const int64_t begin_spec = result_column_only ? 0 : 1;
+        const int64_t end_spec = result_column_only ? 1 : 4;
+        for (int64_t k = begin_spec; OB_SUCC(ret) && k < end_spec; ++k) {
+          const ObColumnSchemaV2 *column_schema = NULL;
+          ObSEArray<ObColumnRefRawExpr *, 1> col_exprs;
+          ColumnItem *col_item = NULL;
+          ObAssignment assignment;
+          ObRawExpr *value_expr = NULL;
+          if (has_exist_in_array(assigned_column_ids, specs[k].column_id_)) {
+            // already assigned in this statement (e.g. internal SQL or repeated update)
+          } else if (OB_FAIL(schema_checker_->get_column_schema(
+                         table_item.get_base_table_item().ref_id_,
+                         specs[k].column_id_, column_schema, true /*get_hidden*/))) {
+            LOG_WARN("ai column: resolver: get hidden column schema failed", K(ret),
+                      K(specs[k].column_id_), "phase_result_only", result_column_only);
+          } else if (OB_ISNULL(column_schema)) {
+            ret = OB_ERR_UNEXPECTED;
+          } else if (OB_FAIL(add_column_to_stmt(table_item, *column_schema, col_exprs))) {
+            LOG_WARN("ai column: resolver: add_column_to_stmt failed", K(ret),
+                      K(specs[k].column_id_), K(column_schema->get_column_name_str()));
+          } else if (col_exprs.empty()) {
+            ret = OB_ERR_UNEXPECTED;
+          } else if (OB_ISNULL(col_item = stmt->get_column_item_by_id(
+                       table_item.table_id_, specs[k].column_id_))) {
+            LOG_WARN("ai column: resolver: column item missing", K(ret),
+                      K(specs[k].column_id_));
+            ret = OB_ERR_UNEXPECTED;
+          } else if (specs[k].is_null_
+                     && OB_FAIL(ObRawExprUtils::build_null_expr(*params_.expr_factory_, value_expr))) {
+            LOG_WARN("ai column: resolver: build null failed", K(ret));
+          } else if (!specs[k].is_null_) {
+            ObConstRawExpr *const_expr = NULL;
+            if (OB_FAIL(ObRawExprUtils::build_const_int_expr(*params_.expr_factory_,
+                                                             ObIntType,
+                                                             specs[k].int_value_,
+                                                             const_expr))) {
+              LOG_WARN("ai column: resolver: build const failed", K(ret));
+            } else {
+              value_expr = const_expr;
+            }
+          }
+          if (OB_FAIL(ret)) {
+          } else if (OB_FAIL(ObRawExprUtils::build_column_conv_expr(*params_.expr_factory_,
+                                                                    *params_.allocator_,
+                                                                    *col_item->get_expr(),
+                                                                    value_expr,
+                                                                    session_info_))) {
+            LOG_WARN("ai column: resolver: build column conv failed", K(ret),
+                      K(specs[k].column_id_));
+          } else {
+            assignment.column_expr_ = col_item->expr_;
+            assignment.expr_ = value_expr;
+            assignment.is_implicit_ = true;
+            if (OB_FAIL(table_assign.assignments_.push_back(assignment))) {
+              LOG_WARN("ai column: resolver: push assignment failed", K(ret));
+            }
+          }
+        }
+      }
+    }
+  }
+  return ret;
+}
+
 int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment> &assigns,
                                                      const ObStmtScope scope)
 {
@@ -513,10 +700,14 @@ int ObDelUpdResolver::resolve_additional_assignments(ObIArray<ObTableAssignment>
       LOG_WARN("fail to get table schema", KPC(table_item), K(table_schema));
     } else if (OB_FAIL(table_schema->has_before_update_row_trigger(*schema_guard, trigger_exist))) {
     } else if (OB_FAIL(generate_wrapper_expr_for_assignemnts(assigns.at(i).assignments_, trigger_exist))) {
+    } else if (OB_FAIL(add_ai_column_invalidation_assignments(assigns.at(i), *table_item,
+                                                              *table_schema, true))) {
     } else if (OB_FAIL(check_update_vector_col_with_vector_index(table_schema,
                                                                  schema_guard,
                                                                  assigns.at(i).assignments_,
                                                                  update_with_vector_index))) {
+    } else if (OB_FAIL(add_ai_column_invalidation_assignments(assigns.at(i), *table_item,
+                                                              *table_schema, false))) {
     } else {
       for (ObTableSchema::const_column_iterator iter = table_schema->column_begin();
           (OB_SUCCESS == ret && iter != table_schema->column_end()); ++iter) {
@@ -2159,6 +2350,7 @@ int ObDelUpdResolver::resolve_insert_columns(const ParseNode *node,
       } else if (FALSE_IT(column_expr = static_cast<ObColumnRefRawExpr*>(ref_expr))) {
         //do nothing
       } else if (OB_FAIL(check_insert_column_duplicate(column_expr->get_column_id(), is_duplicate))) {
+      } else if (OB_FAIL(check_ai_column_write_forbidden(*table_item, column_expr->get_column_id()))) {
       } else if (is_duplicate) {
         ret = OB_ERR_FIELD_SPECIFIED_TWICE;
         ObCStringHelper helper;
@@ -2195,6 +2387,7 @@ int ObDelUpdResolver::resolve_insert_columns(const ParseNode *node,
         uint64_t column_id = column_items.at(i).column_id_;
         bool is_duplicate = false;
         if (OB_FAIL(check_insert_column_duplicate(column_id, is_duplicate))) {
+        } else if (OB_FAIL(check_ai_column_write_forbidden(*table_item, column_id))) {
         } else if (is_duplicate) {
           ret = OB_ERR_FIELD_SPECIFIED_TWICE;
           ObCStringHelper helper;

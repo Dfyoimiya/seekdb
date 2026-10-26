@@ -341,6 +341,11 @@ bool ObSqlParameterization::is_tree_not_param(const ParseNode *tree)
     ret_bool = true;
   } else if (T_VEC_INDEX_PARAMS == tree->type_) {
     ret_bool = true;
+  } else if (T_AI_COLUMN == tree->type_ || T_AI_COLUMN_RETRY == tree->type_) {
+    // AI COLUMN expression/options and the RETRY ... WHERE predicate keep their literal
+    // constants: they are persisted into the AI column catalog / evaluated later by the
+    // worker, so a PREPARE must not rewrite them into '?' parameters.
+    ret_bool = true;
   } else {
     // do nothing
   }

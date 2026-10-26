@@ -24,6 +24,14 @@
 #include "query/command/ob_root_service_serialization.h"
 #include "query/runtime/ob_query_runtime_environment.h"
 #include "query/session/ob_inner_sql_connection_access.h"
+#include "sql/session/ob_inner_sql_connection.h"
+#include "sql/session/ob_sql_session_info.h"
+#include "sql/engine/dml/ob_ai_column_dml_helper.h"
+#include "share/schema/ai_column_schema.h"
+#include "share/schema/ob_schema_getter_guard.h"
+#include "share/schema/ob_multi_version_schema_service.h"
+#include "common/mysqlclient/ob_isql_client.h"
+#include <atomic>
 #include "sql/engine/expr/ob_expr_regexp_context.h"  // ObExprRegexpSessionVariables (unity regroup)
 #include "sql/engine/cmd/ob_index_executor.h"
 #include "sql/engine/cmd/ob_ddl_executor_util.h"
@@ -783,6 +791,8 @@ int ObAlterTableExecutor::execute(ObExecContext &ctx, ObAlterTableStmt &stmt)
       my_session = ctx.get_my_session();
       if (NULL == my_session) {
         ret = OB_ERR_UNEXPECTED;
+      } else if (stmt.is_ai_column_retry()) {
+        ret = execute_ai_column_retry(ctx, stmt);
       } else if (FALSE_IT(alter_table_arg.sql_mode_ = my_session->get_sql_mode())) {
         // do nothing
       } else if (FALSE_IT(alter_table_arg.parallelism_ = stmt.get_parallelism())) {
@@ -878,6 +888,418 @@ int ObAlterTableExecutor::execute(ObExecContext &ctx, ObAlterTableStmt &stmt)
       "table_info", table_info_buffer,
       "schema_version", res.schema_version_);
     SQL_ENG_LOG(INFO, "finish alter table execute.", K(ret), "ddl_event_info", ObDDLEventInfo(GCTX.self_addr()), K(first_stmt));
+  }
+  return ret;
+}
+
+namespace {
+
+// Render the SQL expression that formats one row's primary-key predicate as text,
+// matching the rowkey_predicate contract used by the task table (e.g. "`id` = 2";
+// multi-column keys are joined with " and "). QUOTE() keeps numeric values bare and
+// quotes/escapes string values, so the same expression works for all key types.
+int build_ai_column_rowkey_predicate_expr(const share::schema::ObTableSchema &table_schema,
+                                          common::ObSqlString &expr)
+{
+  int ret = OB_SUCCESS;
+  const common::ObRowkeyInfo &rowkey_info = table_schema.get_rowkey_info();
+  expr.reuse();
+  if (rowkey_info.get_size() <= 0) {
+    ret = OB_NOT_SUPPORTED;
+    LOG_WARN("retry ai column requires a table with primary key", K(ret),
+             K(table_schema.get_table_id()));
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < rowkey_info.get_size(); ++i) {
+    uint64_t pk_column_id = OB_INVALID_ID;
+    const share::schema::ObColumnSchemaV2 *pk_column = NULL;
+    if (OB_FAIL(rowkey_info.get_column_id(i, pk_column_id))) {
+      LOG_WARN("failed to get rowkey column id", K(ret), K(i));
+    } else if (OB_ISNULL(pk_column = table_schema.get_column_schema(pk_column_id))) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("rowkey column schema not found", K(ret), K(pk_column_id));
+    } else {
+      const common::ObString &pk_name = pk_column->get_column_name_str();
+      // Numeric keys must render unquoted (`id` = 1, not `id` = '1') to match the
+      // task-table rowkey_predicate contract; other key types use QUOTE().
+      const bool numeric_key = ObIntType == pk_column->get_data_type()
+                               || ObNumberType == pk_column->get_data_type()
+                               || ObUNumberType == pk_column->get_data_type()
+                               || ObFloatType == pk_column->get_data_type()
+                               || ObUFloatType == pk_column->get_data_type()
+                               || ObDoubleType == pk_column->get_data_type()
+                               || ObUDoubleType == pk_column->get_data_type();
+      if (0 == i) {
+        if (numeric_key) {
+          ret = expr.append_fmt("CONCAT('`%.*s` = ', CAST(`%.*s` AS CHAR)",
+                                pk_name.length(), pk_name.ptr(),
+                                pk_name.length(), pk_name.ptr());
+        } else {
+          ret = expr.append_fmt("CONCAT('`%.*s` = ', QUOTE(`%.*s`))",
+                                pk_name.length(), pk_name.ptr(),
+                                pk_name.length(), pk_name.ptr());
+        }
+      } else {
+        if (numeric_key) {
+          ret = expr.append_fmt(", ' and `%.*s` = ', CAST(`%.*s` AS CHAR)",
+                                pk_name.length(), pk_name.ptr(),
+                                pk_name.length(), pk_name.ptr());
+        } else {
+          ret = expr.append_fmt(", ' and `%.*s` = ', QUOTE(`%.*s`)",
+                                pk_name.length(), pk_name.ptr(),
+                                pk_name.length(), pk_name.ptr());
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    ret = expr.append(")");
+  }
+  return ret;
+}
+
+// Open the transaction that owns the retry row updates. Transaction control on a
+// user-session-bound SPI connection may be unsupported (-4014 OB_INNER_STAT_ERROR); in
+// that case fall back to autocommit (each per-row inner UPDATE commits on its own),
+// which still satisfies the retry contract (invalidate + queue per row).
+int begin_ai_column_retry_tx(sqlclient::ObISQLConnection *conn,
+                             ObSQLSessionInfo *session,
+                             bool &in_tx,
+                             bool &started_tx)
+{
+  int ret = OB_SUCCESS;
+  started_tx = false;
+  in_tx = (NULL != session) && session->is_in_transaction();
+  if (!in_tx && OB_NOT_NULL(conn)) {
+    const int tx_ret = conn->start_transaction();
+    if (OB_SUCCESS == tx_ret) {
+      started_tx = true;
+    } else if (OB_INNER_STAT_ERROR == tx_ret || OB_NOT_SUPPORTED == tx_ret) {
+      LOG_WARN("ai column retry: transaction control unsupported, fallback to autocommit",
+               K(tx_ret));
+    } else {
+      ret = tx_ret;
+      LOG_WARN("failed to start ai column retry transaction", K(ret));
+    }
+  }
+  return ret;
+}
+
+// SELECT list of the raw primary-key columns, used for partitioned tables: on
+// partitioned tables the inner SQL engine does not reliably return a CONCAT()-computed
+// text column, so the rowkey predicate is built in C++ from the raw key values.
+int build_ai_column_rowkey_column_list(const share::schema::ObTableSchema &table_schema,
+                                       common::ObSqlString &column_list)
+{
+  int ret = OB_SUCCESS;
+  const common::ObRowkeyInfo &rowkey_info = table_schema.get_rowkey_info();
+  column_list.reuse();
+  if (rowkey_info.get_size() <= 0) {
+    ret = OB_NOT_SUPPORTED;
+    LOG_WARN("retry ai column requires a table with primary key", K(ret),
+             K(table_schema.get_table_id()));
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < rowkey_info.get_size(); ++i) {
+    uint64_t pk_column_id = OB_INVALID_ID;
+    const share::schema::ObColumnSchemaV2 *pk_column = NULL;
+    if (OB_FAIL(rowkey_info.get_column_id(i, pk_column_id))) {
+      LOG_WARN("failed to get rowkey column id", K(ret), K(i));
+    } else if (OB_ISNULL(pk_column = table_schema.get_column_schema(pk_column_id))) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("rowkey column schema not found", K(ret), K(pk_column_id));
+    } else {
+      const common::ObString &pk_name = pk_column->get_column_name_str();
+      if (OB_FAIL(column_list.append_fmt("%s`%.*s`", 0 == i ? "" : ", ",
+                                         pk_name.length(), pk_name.ptr()))) {
+        LOG_WARN("failed to append rowkey column name", K(ret));
+      }
+    }
+  }
+  return ret;
+}
+
+int append_ai_column_sql_quoted_string(common::ObSqlString &sql,
+                                       const common::ObString &value)
+{
+  int ret = OB_SUCCESS;
+  if (OB_FAIL(sql.append("'"))) {
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < value.length(); ++i) {
+    const char c = value.ptr()[i];
+    if ('\'' == c) {
+      if (OB_FAIL(sql.append("''"))) {
+        LOG_WARN("failed to escape quote", K(ret));
+      }
+    } else if (OB_FAIL(sql.append(&c, 1))) {
+      LOG_WARN("failed to append quoted char", K(ret));
+    }
+  }
+  if (OB_SUCC(ret) && OB_FAIL(sql.append("'"))) {
+  }
+  return ret;
+}
+
+// Build the rowkey predicate of one row from the raw primary-key columns, using the same
+// formatting as the DML layer: numeric literals unquoted, string literals quoted with
+// single quotes doubled, composite keys joined with " and " and column names backticked.
+int build_ai_column_rowkey_predicate_from_result(
+    const share::schema::ObTableSchema &table_schema,
+    sqlclient::ObMySQLResult *result,
+    common::ObSqlString &predicate)
+{
+  int ret = OB_SUCCESS;
+  const common::ObRowkeyInfo &rowkey_info = table_schema.get_rowkey_info();
+  predicate.reuse();
+  if (OB_ISNULL(result)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (rowkey_info.get_size() <= 0) {
+    ret = OB_NOT_SUPPORTED;
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < rowkey_info.get_size(); ++i) {
+    uint64_t pk_column_id = OB_INVALID_ID;
+    const share::schema::ObColumnSchemaV2 *pk_column = NULL;
+    if (OB_FAIL(rowkey_info.get_column_id(i, pk_column_id))) {
+      LOG_WARN("failed to get rowkey column id", K(ret), K(i));
+    } else if (OB_ISNULL(pk_column = table_schema.get_column_schema(pk_column_id))) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("rowkey column schema not found", K(ret), K(pk_column_id));
+    } else {
+      const common::ObString &pk_name = pk_column->get_column_name_str();
+      const common::ObObjType type = pk_column->get_data_type();
+      if (predicate.length() > 0 && OB_FAIL(predicate.append(" and "))) {
+        LOG_WARN("failed to append rowkey connector", K(ret));
+      } else if (OB_FAIL(predicate.append_fmt("`%.*s` = ",
+                                              pk_name.length(), pk_name.ptr()))) {
+        LOG_WARN("failed to append rowkey column name", K(ret));
+      } else if (ob_is_integer_type(type)) {
+        int64_t int_value = 0;
+        if (OB_FAIL(result->get_int(i, int_value))) {
+          LOG_WARN("failed to get integer rowkey value", K(ret), K(i), K(pk_name));
+        } else if (OB_FAIL(predicate.append_fmt("%ld", int_value))) {
+          LOG_WARN("failed to append integer rowkey value", K(ret));
+        }
+      } else if (ob_is_number_tc(type) || ob_is_decimal_int_tc(type)) {
+        common::ObString number_text;
+        if (OB_FAIL(result->get_varchar(i, number_text))) {
+          LOG_WARN("failed to get numeric rowkey value", K(ret), K(i), K(pk_name));
+        } else if (OB_FAIL(predicate.append(number_text))) {
+          LOG_WARN("failed to append numeric rowkey value", K(ret));
+        }
+      } else {
+        common::ObString string_value;
+        if (OB_FAIL(result->get_varchar(i, string_value))) {
+          LOG_WARN("failed to get string rowkey value", K(ret), K(i), K(pk_name));
+        } else if (OB_FAIL(append_ai_column_sql_quoted_string(predicate, string_value))) {
+          LOG_WARN("failed to append quoted rowkey value", K(ret));
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+}  // namespace
+
+// ALTER TABLE ... RETRY [FAILED] AI COLUMN c [WHERE p] local execution (task-11).
+// Each matched row needs its own request id: the worker groups/claims tasks by
+// (table_id, request_id) and a group may only cover one row change. Therefore:
+//   1) select the rowkey predicate text of every matched row:
+//        SELECT CONCAT('`id` = ', QUOTE(id)) AS rowkey_predicate
+//          FROM <db>.<t> [WHERE <predicate>]
+//   2) one inner UPDATE per row inside one transaction, in AI_COLUMN_MODE_RETRY:
+//        UPDATE <db>.<t>
+//           SET <result_col>=NULL, <state_col>=PENDING, <request_col>=<new request id>,
+//               <spec_col>=<definition_version>
+//         WHERE <rowkey_predicate>
+//      The DML layer detects the hidden request-column assignment and queues the task
+//      row in the same transaction (task-9 contract). Zero matched rows is a no-op.
+int ObAlterTableExecutor::execute_ai_column_retry(ObExecContext &ctx, ObAlterTableStmt &stmt)
+{
+  int ret = OB_SUCCESS;
+  ObSQLSessionInfo *session = ctx.get_my_session();
+  ObSchemaGetterGuard local_schema_guard;
+  ObSchemaGetterGuard *schema_guard = NULL;
+  const ObTableSchema *table_schema = NULL;
+  const ObAiColumnSchema *ai_column = NULL;
+  const ObDatabaseSchema *database_schema = NULL;
+  const ObColumnSchemaV2 *result_column = NULL;
+  const ObColumnSchemaV2 *state_column = NULL;
+  const ObColumnSchemaV2 *request_column = NULL;
+  const ObColumnSchemaV2 *spec_column = NULL;
+  sqlclient::ObISQLConnection *conn = NULL;
+  sqlclient::ObISQLConnectionGuard conn_guard;
+  ObSqlString select_sql;
+  ObSqlString update_sql;
+  ObSqlString rowkey_expr;
+  ObSqlString rowkey_columns;
+  ObISQLClient::ReadResult read_result;
+  sqlclient::ObMySQLResult *mysql_result = NULL;
+  ObArenaAllocator rowkey_allocator(ObModIds::OB_SQL_EXECUTOR);
+  ObSEArray<ObString, 8> rowkey_predicates;
+  int64_t affected_rows = 0;
+  int64_t saved_mode = ObSQLSessionInfo::AI_COLUMN_MODE_NORMAL;
+  bool mode_changed = false;
+  bool started_tx = false;
+  bool in_tx = false;
+  const uint64_t table_id = stmt.get_ai_column_retry_table_id();
+  const uint64_t column_id = stmt.get_ai_column_retry_column_id();
+  if (OB_ISNULL(session)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_ISNULL(GCTX.schema_service_)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(GCTX.schema_service_->get_runtime_schema_guard(local_schema_guard))) {
+  } else if (FALSE_IT(schema_guard = &local_schema_guard)) {
+  } else if (OB_FAIL(schema_guard->get_table_schema(table_id, table_schema))) {
+  } else if (OB_ISNULL(table_schema)) {
+    ret = OB_TABLE_NOT_EXIST;
+  } else if (OB_ISNULL(ai_column = table_schema->get_ai_column_by_column_id(column_id))) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_ISNULL(result_column = table_schema->get_column_schema(column_id))) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai result column not found for retry", K(ret), K(column_id));
+  } else if (OB_ISNULL(state_column =
+                           table_schema->get_column_schema(ai_column->get_state_column_id()))) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai state hidden column not found", K(ret), K(ai_column->get_state_column_id()));
+  } else if (OB_ISNULL(request_column =
+                           table_schema->get_column_schema(ai_column->get_request_column_id()))) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai request hidden column not found", K(ret), K(ai_column->get_request_column_id()));
+  } else if (OB_ISNULL(spec_column =
+                           table_schema->get_column_schema(ai_column->get_result_spec_column_id()))) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(schema_guard->get_database_schema(table_schema->get_database_id(),
+                                                       database_schema))) {
+  } else if (OB_ISNULL(database_schema)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(build_ai_column_rowkey_column_list(*table_schema, rowkey_columns))) {
+  } else {
+    const bool partitioned = table_schema->is_partitioned_table();
+    const ObString &db_name = database_schema->get_database_name_str();
+    const ObString &table_name = table_schema->get_table_name_str();
+    const ObString &result_name = result_column->get_column_name_str();
+    const ObString &state_name = state_column->get_column_name_str();
+    const ObString &request_name = request_column->get_column_name_str();
+    const ObString &spec_name = spec_column->get_column_name_str();
+    const ObString &where_sql = stmt.get_ai_column_retry_where_sql();
+    if (!partitioned
+        && OB_FAIL(build_ai_column_rowkey_predicate_expr(*table_schema, rowkey_expr))) {
+      LOG_WARN("failed to build ai column rowkey expression", K(ret));
+    } else if (partitioned
+               && OB_FAIL(select_sql.append_fmt("SELECT /*+NO_USE_PX*/ %.*s FROM `%.*s`.`%.*s`",
+                                                rowkey_columns.length(), rowkey_columns.ptr(),
+                                                db_name.length(), db_name.ptr(),
+                                                table_name.length(), table_name.ptr()))) {
+      LOG_WARN("failed to build partitioned ai column retry rowkey select sql", K(ret));
+    } else if (!partitioned
+               && OB_FAIL(select_sql.append_fmt("SELECT %.*s AS rowkey_predicate FROM `%.*s`.`%.*s`",
+                                                rowkey_expr.length(), rowkey_expr.ptr(),
+                                                db_name.length(), db_name.ptr(),
+                                                table_name.length(), table_name.ptr()))) {
+      LOG_WARN("failed to build ai column retry rowkey select sql", K(ret));
+    } else if (!where_sql.empty()
+               && OB_FAIL(select_sql.append_fmt(" WHERE %.*s",
+                                                where_sql.length(), where_sql.ptr()))) {
+      LOG_WARN("failed to append ai column retry predicate", K(ret));
+    } else {
+      saved_mode = session->get_ai_column_internal_mode();
+      session->set_ai_column_internal_mode(ObSQLSessionInfo::AI_COLUMN_MODE_RETRY);
+      mode_changed = true;
+      if (OB_FAIL(query::ObInnerSQLConnectionAccess::
+                      create_spi_connection_with_external_session(session, conn_guard))) {
+        LOG_WARN("failed to create inner sql connection for ai column retry", K(ret));
+      } else if (OB_ISNULL(conn = conn_guard.get_ptr())) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("inner sql connection is null", K(ret));
+      } else if (OB_FAIL(begin_ai_column_retry_tx(conn, session, in_tx, started_tx))) {
+      } else if (OB_FAIL(conn->execute_read(select_sql.ptr(), read_result))) {
+      } else if (OB_ISNULL(mysql_result = read_result.get_result())) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("ai column retry rowkey result is null", K(ret));
+      } else {
+        // Phase 1: collect all rowkey predicates. The inner read result must be CLOSED
+        // before any write on the same connection: ObInnerSQLConnection::query() returns
+        // -4020 OB_REF_NUM_NOT_ZERO while a read result is still referred.
+        while (OB_SUCC(ret)) {
+          ObSqlString rowkey_built;
+          ObString rowkey_predicate;
+          if (OB_FAIL(mysql_result->next())) {
+            if (OB_ITER_END == ret) {
+              ret = OB_SUCCESS;
+              break;
+            } else {
+            }
+          } else if (partitioned
+                     && OB_FAIL(build_ai_column_rowkey_predicate_from_result(
+                                    *table_schema, mysql_result, rowkey_built))) {
+            LOG_WARN("failed to build partitioned rowkey predicate", K(ret));
+          } else if (!partitioned
+                     && OB_FAIL(mysql_result->get_varchar("rowkey_predicate",
+                                                          rowkey_predicate))) {
+          } else {
+            const common::ObString &predicate_value =
+                partitioned ? rowkey_built.string() : rowkey_predicate;
+            ObString rowkey_copy;
+            if (OB_FAIL(ob_write_string(rowkey_allocator, predicate_value, rowkey_copy))) {
+            } else if (OB_FAIL(rowkey_predicates.push_back(rowkey_copy))) {
+            }
+          }
+        }
+        // reset() destroys the read-context handler, which clears the connection's
+        // prev_read_ctx_ reference; close() alone leaves it set and the next inner SQL
+        // on the same connection fails with -4020 OB_REF_NUM_NOT_ZERO.
+        read_result.reset();
+        // Phase 2: one RETRY-mode UPDATE per row, each with its own request id.
+        for (int64_t i = 0; OB_SUCC(ret) && i < rowkey_predicates.count(); ++i) {
+          const ObString &rowkey_predicate = rowkey_predicates.at(i);
+          int64_t one_row_affected = 0;
+          // The hidden request column and the task-table request_id are signed bigints;
+          // keep the generated id in positive int64 range while remaining unique.
+          uint64_t raw_request_id = generate_ai_column_request_id();
+          raw_request_id &= 0x7FFFFFFFFFFFFFFFULL;
+          const int64_t request_id = (0 == raw_request_id)
+                                         ? 1
+                                         : static_cast<int64_t>(raw_request_id);
+          update_sql.reuse();
+          const char *update_sql_fmt = partitioned
+              ? "UPDATE /*+NO_USE_PX*/ `%.*s`.`%.*s` SET `%.*s` = NULL, `%.*s` = %ld, `%.*s` = %ld, `%.*s` = %ld WHERE %.*s"
+              : "UPDATE `%.*s`.`%.*s` SET `%.*s` = NULL, `%.*s` = %ld, `%.*s` = %ld, `%.*s` = %ld WHERE %.*s";
+          if (OB_FAIL(update_sql.append_fmt(
+                  update_sql_fmt,
+                  db_name.length(), db_name.ptr(), table_name.length(), table_name.ptr(),
+                  result_name.length(), result_name.ptr(),
+                  state_name.length(), state_name.ptr(),
+                  static_cast<int64_t>(AiColumnHiddenState::PENDING),
+                  request_name.length(), request_name.ptr(), request_id,
+                  spec_name.length(), spec_name.ptr(), ai_column->get_definition_version(),
+                  rowkey_predicate.length(), rowkey_predicate.ptr()))) {
+          } else if (OB_FAIL(conn->execute_write(update_sql.ptr(), one_row_affected))) {
+          } else {
+            affected_rows += one_row_affected;
+          }
+        }
+      }
+      if (started_tx) {
+        if (OB_SUCC(ret)) {
+          const int tmp_ret = conn->commit();
+          if (OB_SUCCESS != tmp_ret) {
+            ret = tmp_ret;
+          }
+        } else {
+          const int tmp_ret = conn->rollback();
+        }
+      } else {
+      }
+    }
+  }
+  if (mode_changed) {
+    session->set_ai_column_internal_mode(saved_mode);
+  }
+  if (OB_SUCC(ret)) {
+    ObPhysicalPlanCtx *plan_ctx = ctx.get_physical_plan_ctx();
+    if (OB_NOT_NULL(plan_ctx)) {
+      plan_ctx->set_affected_rows(affected_rows);
+    }
+  } else {
   }
   return ret;
 }

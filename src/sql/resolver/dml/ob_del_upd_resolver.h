@@ -85,6 +85,28 @@ protected:
                             const share::schema::ObColumnSchemaV2 &column,
                             bool &need_assign);
 
+  // ---- AI COLUMN DML linkage (task-9) ----
+  // Reject NORMAL-mode user writes to AI result columns (INSERT column list /
+  // UPDATE assignment). Internal sessions (RETRY / PUBLISH / DDL backfill) bypass.
+  int check_ai_column_write_forbidden(const TableItem &table_item,
+                                      const uint64_t column_id);
+  // For an UPDATE (or INSERT ... ON DUPLICATE KEY UPDATE) assignment set, append
+  // the engine-generated assignments that invalidate every affected AI column:
+  // result column = NULL, hidden state = PENDING, hidden request = 0 (placeholder,
+  // rewritten per row by the executor), hidden spec = definition_version.
+  // "Affected" = primary key assigned (all AI columns) or any dependency column of
+  // the AI expression assigned. Runs only in NORMAL mode; internal modes assign
+  // these columns explicitly in their own SQL.
+  // result_column_only=true adds only the implicit `result_col = NULL`
+  // assignment (must run BEFORE check_update_vector_col_with_vector_index so the
+  // vector/scalar index delta-buffer attaches); false adds the hidden
+  // state/request/spec assignments (run after the vector-index check, which does
+  // not understand hidden columns).
+  int add_ai_column_invalidation_assignments(ObTableAssignment &table_assign,
+                                             const TableItem &table_item,
+                                             const share::schema::ObTableSchema &table_schema,
+                                             const bool result_column_only);
+
   int set_base_table_for_updatable_view(TableItem &table_item,
                                         const ObColumnRefRawExpr &col_ref,
                                         const bool log_error = true);

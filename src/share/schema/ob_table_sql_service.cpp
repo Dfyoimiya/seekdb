@@ -20,6 +20,8 @@
 #include "share/ob_global_stat_proxy.h"
 #include "share/schema/ob_constraint.h"
 #include "share/schema/ob_partition_sql_helper.h"
+#include "share/schema/ai_column_schema.h"
+#include "share/schema/ai_column_sql_service.h"
 #include "share/ob_timezone_mgr.h"
 
 namespace oceanbase
@@ -29,6 +31,56 @@ namespace share
 {
 namespace schema
 {
+
+namespace
+{
+// AI COLUMN: before ObTableSchema::check_valid()/the __all_table writes of a CREATE TABLE,
+// fix up the AI COLUMN definition ids (the resolver only knows the result column id) and
+// allocate the 3 hidden sibling columns, so they become part of __all_column.
+int prepare_ai_columns_for_create_tables(ObIArray<ObTableSchema> &tables)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < tables.count(); ++i) {
+    ObTableSchema &table = tables.at(i);
+    if (is_inner_table(table.get_table_id()) || 0 >= table.get_ai_column_count()) {
+      continue;
+    }
+    for (int64_t j = 0; OB_SUCC(ret) && j < table.get_ai_column_count(); ++j) {
+      ObAiColumnSchema &ai_column = table.get_ai_columns().at(j);
+      ai_column.set_table_id(table.get_table_id());
+      if (OB_FAIL(generate_ai_column_hidden_columns(table, ai_column))) {
+        LOG_WARN("failed to generate ai column hidden columns", KR(ret),
+                 K(table.get_table_id()), K(ai_column.get_column_name()));
+      }
+    }
+  }
+  return ret;
+}
+
+// AI COLUMN: write the __all_ai_column rows right after the __all_column rows, in the same
+// DDL transaction (sql_client is the caller's ObDDLSQLTransaction for user DDL).
+int insert_ai_columns_for_create_tables(common::ObISQLClient &sql_client,
+                                        ObIArray<ObTableSchema> &tables)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < tables.count(); ++i) {
+    ObTableSchema &table = tables.at(i);
+    if (is_inner_table(table.get_table_id()) || 0 >= table.get_ai_column_count()) {
+      continue;
+    }
+    for (int64_t j = 0; OB_SUCC(ret) && j < table.get_ai_column_count(); ++j) {
+      ObAiColumnSchema &ai_column = table.get_ai_columns().at(j);
+      // database_name is optional in the catalog (runtime derives it from the table schema).
+      if (OB_FAIL(ObAiColumnSqlService::insert_ai_column(sql_client, ai_column, ObString(),
+                                                         table.get_schema_version()))) {
+        LOG_WARN("failed to write ai column catalog row", KR(ret),
+                 K(table.get_table_id()), K(ai_column.get_column_name()));
+      }
+    }
+  }
+  return ret;
+}
+} // anonymous namespace
 
 int ObTableSqlService::exec_update(
     ObISQLClient &sql_client,
@@ -682,6 +734,13 @@ int ObTableSqlService::drop_table(const ObTableSchema &table_schema,
     }
   }
   bool need_drop_column = (!table_schema.is_view_table() || table_schema.view_column_filled());
+  // AI COLUMN: the catalog rows live in __all_ai_column; drop them in the same transaction
+  // as __all_table/__all_column (truncate keeps the definition).
+  if (OB_FAIL(ret)) {
+  } else if (!is_truncate_table && !is_inner_table(table_id)
+             && OB_FAIL(ObAiColumnSqlService::delete_ai_columns_by_table(sql_client, table_id))) {
+    LOG_WARN("failed to delete ai column catalog rows on drop table", KR(ret), K(table_id));
+  }
   // delete from __all_column_history
   if (OB_FAIL(ret)) {
   } else if (need_drop_column && OB_FAIL(delete_from_all_column_history(
@@ -2091,6 +2150,7 @@ int ObTableSqlService::batch_create_table(ObIArray<ObTableSchema> &tables,
   int64_t end_usec = 0;
   int64_t cost_usec = 0;
   if (tables.empty()) {
+  } else if (!is_truncate_table && OB_FAIL(prepare_ai_columns_for_create_tables(tables))) {
   } else {
     ObDMLSqlSplicer ddl_operation_dml;
     
@@ -2151,6 +2211,8 @@ int ObTableSqlService::batch_create_table(ObIArray<ObTableSchema> &tables,
     } else if (FALSE_IT(time_guard.click("insert_all_table"))) {
     } else if (OB_FAIL(batch_add_columns_for_create_table(sql_client, tables))) {
     } else if (FALSE_IT(time_guard.click("insert_all_column"))) {
+    } else if (!is_truncate_table
+               && OB_FAIL(insert_ai_columns_for_create_tables(sql_client, tables))) {
     } else if (OB_FAIL(batch_add_constraints_for_create_table(sql_client, tables))) {
     } else if (FALSE_IT(time_guard.click("insert_all_cst"))) {
     } else if (OB_FAIL(batch_add_table_part_info(sql_client, tables))) {

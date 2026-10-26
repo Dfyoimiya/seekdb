@@ -42,6 +42,7 @@
 #include "share/ob_define.h"
 #include "share/schema/ob_schema_struct.h"
 #include "share/schema/ob_trigger_info.h"
+#include "share/schema/ai_column_schema.h"
 #include "lib/compress/ob_compress_util.h"
 namespace oceanbase
 {
@@ -1091,6 +1092,19 @@ public:
   bool is_valid() const;
   int check_valid(const bool count_varchar_size_by_byte) const;
 
+  // -------- async AI COLUMN definitions (persisted with the table schema) --------
+  typedef common::ObSEArray<ObAiColumnSchema, 2> AiColumnArray;
+  // Deep-copies the definition into the table schema allocator.
+  int add_ai_column(const ObAiColumnSchema &ai_column);
+  int set_ai_columns(const common::ObIArray<ObAiColumnSchema> &ai_columns);
+  const ObAiColumnSchema *get_ai_column_by_column_id(const uint64_t column_id) const;
+  const AiColumnArray &get_ai_columns() const { return ai_columns_; }
+  AiColumnArray &get_ai_columns() { return ai_columns_; }
+  int64_t get_ai_column_count() const { return ai_columns_.count(); }
+  void reset_ai_columns() { ai_columns_.reset(); }
+  // Remaps column_id / 3 hidden column ids / dependency column ids of every AI column.
+  int remap_ai_column_ids(const common::hash::ObHashMap<uint64_t, uint64_t> &column_id_map);
+
   int get_generated_column_by_define(const common::ObString &col_def,
                                      const bool only_hidden_column,
                                      share::schema::ObColumnSchemaV2 *&gen_col);
@@ -1656,6 +1670,13 @@ protected:
   // exec_env
   common::ObString exec_env_;
   ObSemiStructEncodingType semistruct_encoding_type_;
+
+  // async AI COLUMN definitions (persisted as part of ObTableSchema serialization)
+  AiColumnArray ai_columns_;
+
+private:
+  // Deep-copy helper for OB_UNIS_DECODE_AND_FUNC in ObTableSchema::deserialize().
+  int deep_copy_ai_columns(const AiColumnArray &src, AiColumnArray &dst);
 };
 
 class ObPrintableTableSchema final : public ObTableSchema

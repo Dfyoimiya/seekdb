@@ -147,6 +147,7 @@ ObSQLSessionInfo::ObSQLSessionInfo() :
       is_ignore_stmt_(false),
       ddl_info_(),
       is_table_name_hidden_(false),
+      ai_column_internal_mode_(AI_COLUMN_MODE_NORMAL),
       piece_cache_(NULL),
       is_load_data_exec_session_(false),
       pl_exact_err_msg_(),
@@ -267,6 +268,7 @@ void ObSQLSessionInfo::reset(bool skip_sys_var)
     read_uncommited_ = false;
     trace_recorder_ = NULL;
     inner_flag_ = false;
+    ai_column_internal_mode_ = AI_COLUMN_MODE_NORMAL;
     is_max_availability_mode_ = false;
     ps_session_info_map_.reuse();
     ps_name_id_map_.reuse();

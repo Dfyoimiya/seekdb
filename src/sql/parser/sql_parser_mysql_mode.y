@@ -285,7 +285,7 @@ END_P SET_VAR DELIMITER
         ERROR_CODE ERROR_P ERRORS ESCAPE EXCHANGE EXCLUDING EXECUTE EXPANSION EXPORT OUTLINE
         EXTENDED EXCLUSIVE EXTENDED_NOADDR EXTENT_SIZE EXTRACT EXCEPT EXPIRED ENCODING EMPTY_FIELD_AS_NULL EUCLIDEAN
 
-        FAIL FAILOVER FAST FAULTS FIELDS FILEX FIRST FIRST_VALUE FIXED FLUSH FORMAT
+        FAIL FAILED FAILOVER FAST FAULTS FIELDS FILEX FIRST FIRST_VALUE FIXED FLUSH FORMAT
         FOUND FORK FREEZE FREQUENCY FUNCTION FOLLOWING FLASHBACK FULL FRAGMENTATION FROZEN FILE_ID FILTER
         FIELD_OPTIONALLY_ENCLOSED_BY FIELD_DELIMITER FIELD_ENCLOSED_BY FILE_EXTENSION
 
@@ -333,7 +333,7 @@ END_P SET_VAR DELIMITER
         QUANTIFIER_TABLE QUARTER QUERY QUEUE_TIME QUICK
 
         RECOVER REDUNDANT REFRESH RELAY RELAYLOG RELAY_LOG_FILE RELAY_LOG_POS RELAY_THREAD RELOAD REMOVE
-        REPEATABLE RESET RESPECT RESTART RESTORE RESUME RETURNED_SQLSTATE RETURNS RETURNING REVERSE
+        REPEATABLE RESET RESPECT RESTART RESTORE RESUME RETRY RETURNED_SQLSTATE RETURNS RETURNING REVERSE
         REWRITE ROLLBACK ROLLUP ROUTINE ROW ROWID ROW_COUNT ROW_FORMAT ROWS RTREE
         RUN RECYCLEBIN REPLICATION ROTATE ROW_NUMBER RUDUNDANT RECURSIVE RANDOM REDO_TRANSPORT_OPTIONS
         RANK READ_ONLY RECOVERY REJECT ROLE
@@ -497,6 +497,7 @@ END_P SET_VAR DELIMITER
 %type <node> dynamic_sampling_hint
 %type <node> skip_index_type opt_skip_index_type_list
 %type <node> vec_index_params vec_index_param vec_index_param_value opt_with_vector_index_parameters
+%type <node> ai_column_options ai_column_option ai_column_option_value opt_failed
 %type <node> json_table_expr unnest_expr mock_jt_on_error_on_empty jt_column_list json_table_column_def
 %type <node> json_table_ordinality_column_def json_table_exists_column_def json_table_value_column_def json_table_nested_column_def
 %type <node> opt_value_on_empty_or_error_or_mismatch opt_on_mismatch
@@ -6238,6 +6239,25 @@ not NULLX
 | INVISIBLE
 {
   malloc_terminal_node($$, result->malloc_pool_, T_INVISIBLE);
+}
+| AI COLUMN '(' expr ')'
+{
+  // AI column definition without WITH options. Node layout:
+  //   child[0] = AI function call expression
+  //   child[1] = ai_column_options list (NULL in this alternative)
+  // node->str_value_/str_len_ keeps the raw SQL text of the expression.
+  // RHS symbols: $1=AI $2=COLUMN $3='(' $4=expr $5=')'.
+  malloc_non_terminal_node($$, result->malloc_pool_, T_AI_COLUMN, 2, $4, NULL);
+  dup_expr_string($$, result, @4.first_column, @4.last_column);
+}
+| AI COLUMN '(' expr ')' WITH '(' ai_column_options ')'
+{
+  // AI column definition. Node layout: child[0] = AI function call expression,
+  // child[1] = T_LINK_NODE list of (option_name, option_value) pairs.
+  // RHS symbols: $1=AI $2=COLUMN $3='(' $4=expr $5=')' $6=WITH $7='('
+  //              $8=ai_column_options $9=')'.
+  malloc_non_terminal_node($$, result->malloc_pool_, T_AI_COLUMN, 2, $4, $8);
+  dup_expr_string($$, result, @4.first_column, @4.last_column);
 }
 ;
 
@@ -12646,6 +12666,14 @@ SHOW opt_extended_or_full TABLES opt_from_or_in_database_clause opt_show_conditi
   $$->value_ = $2[0];
   malloc_non_terminal_node($$, result->malloc_pool_, T_SHOW_COLUMNS, 4, $$, $5, $6, $7);
 }
+| SHOW AI COLUMNS from_or_in relation_factor opt_from_or_in_database_clause opt_show_condition
+{
+  // SHOW AI COLUMNS FROM <table> [LIKE/WHERE ...].
+  // Node layout: child[0] = relation_factor, child[1] = opt_from_or_in_database_clause,
+  // child[2] = opt_show_condition (T_LIKE_CLAUSE / T_WHERE_CLAUSE / NULL).
+  (void)$4;
+  malloc_non_terminal_node($$, result->malloc_pool_, T_SHOW_AI_COLUMNS, 3, $5, $6, $7);
+}
 | SHOW TABLE STATUS opt_from_or_in_database_clause opt_show_condition
 { malloc_non_terminal_node($$, result->malloc_pool_, T_SHOW_TABLE_STATUS, 2, $4, $5); }
 | SHOW PROCEDURE STATUS opt_from_or_in_database_clause opt_show_condition
@@ -14741,6 +14769,28 @@ DROP CONSTRAINT constraint_name
   (void)($3);
   $$ = NULL;
 }
+| RETRY opt_failed AI COLUMN column_definition_ref opt_where
+{
+  // ALTER TABLE ... RETRY [FAILED] AI COLUMN <col> [WHERE <predicate>]
+  // RHS symbols: $1=RETRY $2=opt_failed $3=AI $4=COLUMN $5=column_definition_ref
+  //              $6=opt_where.
+  // Node layout: child[0] = failed-only flag (T_INT node with value_ = 1, or NULL),
+  //              child[1] = column_definition_ref of the AI result column,
+  //              child[2] = opt_where (T_WHERE_CLAUSE / NULL).
+  malloc_non_terminal_node($$, result->malloc_pool_, T_AI_COLUMN_RETRY, 3, $2, $5, $6);
+}
+;
+
+opt_failed:
+/*empty*/
+{
+  $$ = NULL;
+}
+| FAILED
+{
+  malloc_terminal_node($$, result->malloc_pool_, T_INT);
+  $$->value_ = 1;
+}
 ;
 
 algorithm_opt:
@@ -16806,6 +16856,55 @@ INTNUM
 
 /*===========================================================
  *
+ *	AI column
+ *
+ *===========================================================*/
+
+// Options of the AI column WITH clause: `WITH (sync_mode='async', max_retries=2)`.
+// Parsed as a T_LINK_NODE list of (option_name T_IDENT, option_value literal) pairs;
+// the value node type is kept (T_VARCHAR/T_CHAR for string literals, T_INT/T_NUMBER for
+// integers, T_IDENT for bare words) so the resolver can distinguish and validate them.
+ai_column_options:
+ai_column_option
+{
+  $$ = $1;
+}
+| ai_column_options ',' ai_column_option
+{
+  malloc_non_terminal_node($$, result->malloc_pool_, T_LINK_NODE, 2, $1, $3);
+};
+
+ai_column_option:
+relation_name COMP_EQ ai_column_option_value
+{
+  malloc_non_terminal_node($$, result->malloc_pool_, T_LINK_NODE, 2, $1, $3);
+};
+
+ai_column_option_value:
+STRING_VALUE
+{
+  $$ = $1;
+}
+| INTNUM
+{
+  $1->type_ = T_NUMBER;
+  $$ = $1;
+}
+| BOOL_VALUE
+{
+  $$ = $1;
+}
+| DECIMAL_VAL
+{
+  $$ = $1;
+}
+| relation_name
+{
+  $$ = $1;
+};
+
+/*===========================================================
+ *
  *	json query
  *
  *===========================================================*/
@@ -17680,6 +17779,7 @@ ACCOUNT
 |       EXTENT_SIZE
 |       EXTRACT
 |       FAIL
+|       FAILED
 |       FAILOVER
 |       FAST
 |       FAULTS
@@ -17959,6 +18059,7 @@ ACCOUNT
 |       RESTART
 |       RESTORE
 |       RESUME
+|       RETRY
 |       RETURNED_SQLSTATE
 |       RETURNING
 |       RETURNS

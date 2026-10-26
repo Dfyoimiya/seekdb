@@ -348,11 +348,16 @@ public:
   ObAIFuncModel(ObIAllocator &allocator, const ObAIFuncExprInfo &info, const share::ObAiModelEndpointInfo &endpoint_info)
   : allocator_(&allocator),
     info_(info),
-    endpoint_info_(endpoint_info)
+    endpoint_info_(endpoint_info),
+    client_max_retry_times_(-1),
+    client_timeout_sec_(-1),
+    client_connect_timeout_ms_(-1)
   {}
    virtual ~ObAIFuncModel() {}
    // completion
    int call_completion(ObString &prompt, ObJsonObject *config, ObString &result);
+   // completion with an explicit system message (the AI column type prompt) and user content.
+   int call_completion_with_system(ObString &system, ObString &content, ObJsonObject *config, ObString &result);
    int call_completion_vector(ObArray<ObString> &prompts, ObJsonObject *config, ObArray<ObString> &results);
    // dense_embedding
    int call_dense_embedding(ObString &content, ObJsonObject *config, ObString &result);
@@ -360,6 +365,14 @@ public:
    int call_dense_embedding_vector_v2(ObArray<ObString> &contents, ObJsonObject *config, ObArray<ObString> &results);
    // rerank
    int call_rerank(ObString &query, ObJsonArray *contents, ObJsonArray *&results);
+   // < 0: keep the HTTP client default (3); >= 0: override the client internal retry count.
+   void set_client_max_retry_times(const int64_t max_retry_times) { client_max_retry_times_ = max_retry_times; }
+   int64_t get_client_max_retry_times() const { return client_max_retry_times_; }
+   // Bounded HTTP limits for background workers: total timeout (seconds) and connect
+   // timeout (milliseconds). <= 0 keeps the HTTP client defaults.
+   void set_client_timeout_sec(const int64_t timeout_sec) { client_timeout_sec_ = timeout_sec; }
+   void set_client_connect_timeout_ms(const int64_t connect_timeout_ms)
+   { client_connect_timeout_ms_ = connect_timeout_ms; }
  private:
    bool is_completion_type() {return info_.type_ == share::EndpointType::COMPLETION;}
    bool is_dense_embedding_type() {return info_.type_ == share::EndpointType::DENSE_EMBEDDING;}
@@ -368,6 +381,9 @@ public:
    ObIAllocator *allocator_;
    const ObAIFuncExprInfo &info_;
    const share::ObAiModelEndpointInfo &endpoint_info_;
+   int64_t client_max_retry_times_;
+   int64_t client_timeout_sec_;
+   int64_t client_connect_timeout_ms_;
    DISALLOW_COPY_AND_ASSIGN(ObAIFuncModel);
 };
 

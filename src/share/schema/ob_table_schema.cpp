@@ -1146,7 +1146,8 @@ ObTableSchema::ObTableSchema(ObIAllocator *allocator)
     micro_index_clustered_(false),
     index_params_(),
     exec_env_(),
-    semistruct_encoding_type_()
+    semistruct_encoding_type_(),
+    ai_columns_(SCHEMA_SMALL_MALLOC_BLOCK_SIZE, ModulePageAllocator(*allocator))
 {
   reset();
 }
@@ -1312,6 +1313,10 @@ int ObTableSchema::assign(const ObTableSchema &src_schema)
         }
       }
       if (OB_SUCC(ret)) {
+        if (OB_FAIL(deep_copy_ai_columns(src_schema.get_ai_columns(), ai_columns_))) {
+        }
+      }
+      if (OB_SUCC(ret)) {
         if (OB_FAIL(set_simple_index_infos(src_schema.get_simple_index_infos()))) {
         }
       }
@@ -1396,6 +1401,16 @@ int ObTableSchema::check_valid(const bool count_varchar_size_by_byte) const
   if (!ObSimpleTableSchemaV2::is_valid()) {
     ret = OB_INVALID_ERROR;
     LOG_WARN_RET(OB_INVALID_ERROR, "schema is invalid", K_(error_ret));
+  }
+
+  for (int64_t i = 0; OB_SUCC(ret) && i < ai_columns_.count(); ++i) {
+    if (OB_FAIL(ai_columns_.at(i).check_valid())) {
+      LOG_WARN_RET(OB_INVALID_ERROR, "invalid ai column definition",
+                   "index", i, K(ai_columns_.at(i)));
+    } else if (ai_columns_.at(i).get_table_id() != table_id_) {
+      LOG_WARN_RET(OB_INVALID_ERROR, "ai column table id mismatch",
+                   "index", i, K(table_id_), K(ai_columns_.at(i)));
+    }
   }
 
   if (OB_FAIL(ret) || is_view_table()) {
@@ -2518,6 +2533,11 @@ int64_t ObTableSchema::get_convert_size() const
 
   convert_size += trigger_list_.get_data_size();
 
+  convert_size += ai_columns_.get_data_size();
+  for (int64_t i = 0; i < ai_columns_.count(); ++i) {
+    convert_size += ai_columns_.at(i).get_convert_size();
+  }
+
   convert_size += simple_index_infos_.get_data_size();
   for (int64_t i = 0; i < simple_index_infos_.count(); ++i) {
     convert_size += simple_index_infos_.at(i).get_convert_size();
@@ -2590,6 +2610,7 @@ void ObTableSchema::reset()
   foreign_key_infos_.reset();
   simple_index_infos_.reset();
   trigger_list_.reset();
+  ai_columns_.reset();
   table_dop_ = 1;
   table_flags_ = 0;
 
@@ -5406,6 +5427,7 @@ OB_DEF_SERIALIZE(ObTableSchema)
   OB_UNIS_ENCODE(parser_properties_);
   OB_UNIS_ENCODE(semistruct_encoding_type_);
   OB_UNIS_ENCODE(micro_block_format_version_);
+  OB_UNIS_ENCODE(ai_columns_);
   // !!! end static check
   /*
    * Add deserialized members before this end static check comment
@@ -5609,6 +5631,7 @@ OB_DEF_DESERIALIZE(ObTableSchema)
   OB_UNIS_DECODE_AND_FUNC(parser_properties_, deep_copy_str);
   OB_UNIS_DECODE(semistruct_encoding_type_);
   OB_UNIS_DECODE(micro_block_format_version_);
+  OB_UNIS_DECODE_AND_FUNC(ai_columns_, deep_copy_ai_columns);
   // !!! end static check
   /*
    * Add deserialized members before this end static check comment
@@ -5719,6 +5742,7 @@ OB_DEF_SERIALIZE_SIZE(ObTableSchema)
   OB_UNIS_ADD_LEN(parser_properties_);
   OB_UNIS_ADD_LEN(semistruct_encoding_type_);
   OB_UNIS_ADD_LEN(micro_block_format_version_);
+  OB_UNIS_ADD_LEN(ai_columns_);
   // !!! end static check
   /*
    * Add deserialized members before this end static check comment
@@ -6463,6 +6487,78 @@ int ObTableSchema::set_trigger_list(const ObIArray<uint64_t> &trigger_list)
 {
   int ret = OB_SUCCESS;
   if (OB_FAIL(trigger_list_.assign(trigger_list))) {
+  }
+  return ret;
+}
+
+int ObTableSchema::add_ai_column(const ObAiColumnSchema &ai_column)
+{
+  int ret = OB_SUCCESS;
+  ObAiColumnSchema copied_column;
+  if (OB_UNLIKELY(!ai_column.is_valid())) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid ai column definition", KR(ret), K(ai_column));
+  } else if (OB_ISNULL(allocator_)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("table schema allocator is null", KR(ret), K_(table_id));
+  } else if (OB_FAIL(copied_column.assign(*allocator_, ai_column))) {
+    LOG_WARN("failed to deep copy ai column definition", KR(ret));
+  } else if (OB_FAIL(ai_columns_.push_back(copied_column))) {
+    LOG_WARN("failed to add ai column definition", KR(ret));
+  }
+  return ret;
+}
+
+int ObTableSchema::set_ai_columns(const common::ObIArray<ObAiColumnSchema> &ai_columns)
+{
+  int ret = OB_SUCCESS;
+  ai_columns_.reset();
+  for (int64_t i = 0; OB_SUCC(ret) && i < ai_columns.count(); ++i) {
+    if (OB_FAIL(add_ai_column(ai_columns.at(i)))) {
+      LOG_WARN("failed to set ai column definition", KR(ret), "index", i);
+    }
+  }
+  return ret;
+}
+
+const ObAiColumnSchema *ObTableSchema::get_ai_column_by_column_id(const uint64_t column_id) const
+{
+  const ObAiColumnSchema *ai_column = NULL;
+  for (int64_t i = 0; NULL == ai_column && i < ai_columns_.count(); ++i) {
+    if (ai_columns_.at(i).get_column_id() == column_id) {
+      ai_column = &ai_columns_.at(i);
+    }
+  }
+  return ai_column;
+}
+
+int ObTableSchema::remap_ai_column_ids(
+    const common::hash::ObHashMap<uint64_t, uint64_t> &column_id_map)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < ai_columns_.count(); ++i) {
+    if (OB_FAIL(ai_columns_.at(i).remap_column_ids(column_id_map))) {
+      LOG_WARN("failed to remap ai column ids", KR(ret), "index", i, K(ai_columns_.at(i)));
+    }
+  }
+  return ret;
+}
+
+int ObTableSchema::deep_copy_ai_columns(const AiColumnArray &src, AiColumnArray &dst)
+{
+  int ret = OB_SUCCESS;
+  dst.reset();
+  if (OB_ISNULL(allocator_)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("table schema allocator is null", KR(ret), K_(table_id));
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < src.count(); ++i) {
+    ObAiColumnSchema copied_column;
+    if (OB_FAIL(copied_column.assign(*allocator_, src.at(i)))) {
+      LOG_WARN("failed to deep copy ai column definition", KR(ret), "index", i);
+    } else if (OB_FAIL(dst.push_back(copied_column))) {
+      LOG_WARN("failed to push ai column definition", KR(ret), "index", i);
+    }
   }
   return ret;
 }

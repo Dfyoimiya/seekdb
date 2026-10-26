@@ -194,6 +194,10 @@ private:
 
   int refresh_schema_for_table();
   int populate_based_schema_obj_info_(obcall::ObAlterTableArg &alter_table_arg);
+  // AI COLUMN RETRY (task-11): ALTER TABLE ... RETRY [FAILED] AI COLUMN c [WHERE p] is
+  // executed locally here (result/state/request/spec invalidation in one inner SQL txn)
+  // instead of being forwarded to the RS DDL service.
+  int execute_ai_column_retry(ObExecContext &ctx, ObAlterTableStmt &stmt);
 
 private:
   //DISALLOW_COPY_AND_ASSIGN(ObAlterTableExecutor);

@@ -536,6 +536,13 @@ protected:
                                       bool &is_modify_column,
                                       bool &is_modify_column_visibility,
                                       const bool allow_has_default = true);
+  // Resolves one `AI COLUMN (expr) [WITH (...)]` column attribute: validates the AI
+  // function shape/model/options/target type/dependencies and appends the
+  // ObAiColumnSchema definition to the table schema under construction (CREATE) or to the
+  // AlterTableSchema (ADD/MODIFY). Hidden sibling columns and __all_ai_column rows are
+  // generated later on the RS side, once table/column ids are known.
+  int resolve_ai_column_attribute(share::schema::ObColumnSchemaV2 &column,
+                                  ParseNode *attr_node);
   int resolve_normal_column_attribute_check_cons(ObColumnSchemaV2 &column,
                                                  ParseNode *attrs_node,
                                                  ObCreateTableStmt *create_table_stmt);

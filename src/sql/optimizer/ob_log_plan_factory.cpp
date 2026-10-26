@@ -41,6 +41,7 @@ ObLogPlan *ObLogPlanFactory::create(ObOptimizerContext &ctx, const ObDMLStmt &st
   ObLogPlan *ret = NULL;
   switch (stmt.get_stmt_type()) {
   case stmt::T_SHOW_INDEXES:
+  case stmt::T_SHOW_AI_COLUMNS:
   case stmt::T_SELECT: {
     void *ptr = allocator_.alloc(sizeof(ObSelectLogPlan));
     if (NULL != ptr) {

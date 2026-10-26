@@ -1291,6 +1291,9 @@ int ObAIFuncModel::call_completion(ObString &prompt, ObJsonObject *config, ObStr
   ObString prompt_str;
   ObString result_str;
   ObAIFuncClient client;
+  if (client_max_retry_times_ >= 0) {
+    client.set_max_retry_times(client_max_retry_times_);
+  }
   ObString unencrypted_access_key;
   ObString request_model_name = get_request_model_name();
   if (!is_completion_type()) {
@@ -1317,6 +1320,62 @@ int ObAIFuncModel::call_completion(ObString &prompt, ObJsonObject *config, ObStr
       FORWARD_USER_ERROR(ret, "unexpected http message");
     }
   } 
+  return ret;
+}
+
+int ObAIFuncModel::call_completion_with_system(ObString &system,
+                                               ObString &content,
+                                               ObJsonObject *config,
+                                               ObString &result)
+{
+  int ret = OB_SUCCESS;
+  ObArray<ObString> headers;
+  ObJsonObject *body = nullptr;
+  ObJsonObject *response = nullptr;
+  ObIJsonBase *result_base = nullptr;
+  ObAIFuncIComplete *complete_provider = nullptr;
+  ObString result_str;
+  ObAIFuncClient client;
+  ObString unencrypted_access_key;
+  ObString request_model_name = get_request_model_name();
+  if (client_timeout_sec_ > 0) {
+    client.set_timeout_sec(client_timeout_sec_);
+  }
+  if (client_connect_timeout_ms_ > 0) {
+    client.set_connect_timeout_ms(client_connect_timeout_ms_);
+  }
+  if (content.empty()) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_complete, input is empty");
+  } else if (!is_completion_type()) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_complete, info type is not completion");
+  } else if (OB_FAIL(ObAIFuncUtils::get_complete_provider(*allocator_, endpoint_info_.get_provider(), complete_provider))) {
+  } else if (OB_FAIL(endpoint_info_.get_unencrypted_access_key(*allocator_, unencrypted_access_key))) {
+  } else if (OB_FAIL(complete_provider->get_header(*allocator_, unencrypted_access_key, headers))) {
+  } else if (OB_FAIL(complete_provider->get_body(*allocator_, request_model_name, system, content, config, body))) {
+  } else {
+    // The AI column worker owns the retry policy (retry_count/backoff in the task
+    // table), so the HTTP client must not retry internally.
+    client.set_max_retry_times(0);
+    if (OB_FAIL(client.send_post(*allocator_, endpoint_info_.get_url(), headers, body, response))) {
+    } else if (OB_FAIL(complete_provider->parse_output(*allocator_, response, result_base))) {
+    } else if (OB_FAIL(ObAIFuncJsonUtils::print_json_to_str(*allocator_, result_base, result_str))) {
+    } else {
+      result = result_str;
+    }
+  }
+  if (ret == OB_INVALID_DATA) {
+    ObString response_str;
+    if (OB_SUCCESS == ObAIFuncJsonUtils::print_json_to_str(*allocator_, response, response_str)) {
+      char http_message_str[1024];
+      snprintf(http_message_str, sizeof(http_message_str), "unexpected http message: %s", response_str.ptr());
+      ObString ob_http_message_str(http_message_str);
+      FORWARD_USER_ERROR(ret, ob_http_message_str.ptr());
+    } else {
+      FORWARD_USER_ERROR(ret, "unexpected http message");
+    }
+  }
   return ret;
 }
 
@@ -1443,6 +1502,12 @@ int ObAIFuncModel::call_dense_embedding_vector_v2(ObArray<ObString> &content, Ob
   ObString result_str;
   ObAIFuncClient client;
   int64_t dimension = 0;
+  if (client_timeout_sec_ > 0) {
+    client.set_timeout_sec(client_timeout_sec_);
+  }
+  if (client_connect_timeout_ms_ > 0) {
+    client.set_connect_timeout_ms(client_connect_timeout_ms_);
+  }
   if (OB_NOT_NULL(config)) {
     ObJsonNode *dimension_node = config->get_value("dimensions");
     if (OB_ISNULL(dimension_node)) {
@@ -1456,6 +1521,9 @@ int ObAIFuncModel::call_dense_embedding_vector_v2(ObArray<ObString> &content, Ob
   
   ObString unencrypted_access_key;
   ObString request_model_name = get_request_model_name();
+  if (client_max_retry_times_ >= 0) {
+    client.set_max_retry_times(client_max_retry_times_);
+  }
   if (!is_dense_embedding_type()) {
     ret = OB_INVALID_ARGUMENT;
     LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_embed, info type is not dense embedding");

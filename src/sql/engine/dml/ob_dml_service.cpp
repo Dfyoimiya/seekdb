@@ -630,6 +630,14 @@ int ObDMLService::process_insert_row(const ObInsCtDef &ins_ctdef,
                                       dml_op))) {
     } else if (OB_FAIL(check_filter_row(ins_ctdef, dml_op.get_eval_ctx(), is_skipped))) {
     }
+    // AI COLUMN (task-9): invalidate result columns, bump hidden request/state
+    // and queue task rows for the affected AI columns. The handler itself
+    // ignores bootstrap/DDL inner sessions (session mode NORMAL && is_inner()).
+    if (OB_SUCC(ret) && !is_skipped) {
+      if (OB_FAIL(dml_op.ai_column_handle_insert(ins_ctdef, ins_ctdef.new_row_))) {
+        LOG_WARN("failed to handle ai column insert", K(ret));
+      }
+    }
 
   }
   return ret;
@@ -730,6 +738,13 @@ int ObDMLService::process_delete_row(const ObDelCtDef &del_ctdef,
           dml_op, del_ctdef.das_base_ctdef_, del_ctdef.trig_ctdef_, del_rtdef.trig_rtdef_))) {
       }
     }
+    // AI COLUMN (task-9): remove the task rows of the deleted row in the same
+    // user transaction (no invocation for skipped/duplicate rowkeys).
+    if (OB_SUCC(ret) && !is_skipped) {
+      if (OB_FAIL(dml_op.ai_column_handle_delete(del_ctdef, del_ctdef.old_row_))) {
+        LOG_WARN("failed to handle ai column delete", K(ret));
+      }
+    }
     LOG_DEBUG("process delete row", K(ret), K(is_skipped),
                "old_row", ROWEXPR2STR(dml_op.get_eval_ctx(), del_ctdef.old_row_));
   }
@@ -813,6 +828,15 @@ int ObDMLService::process_update_row(const ObUpdCtDef &upd_ctdef,
           LOG_USER_WARN(OB_ERR_CHECK_CONSTRAINT_VIOLATED);
         } else {
           ret = OB_ERR_CHECK_CONSTRAINT_VIOLATED;
+        }
+      }
+      // AI COLUMN (task-9): invalidate the affected AI columns of a really
+      // changed row, bump the hidden request id and queue task rows. The
+      // resolver adds implicit hidden-column assignments for affected AI
+      // columns; this hook fills the per-row request id and task rows.
+      if (OB_SUCC(ret) && !is_skipped && upd_rtdef.is_row_changed_) {
+        if (OB_FAIL(dml_op.ai_column_handle_update(upd_ctdef, upd_ctdef.old_row_, upd_ctdef.new_row_))) {
+          LOG_WARN("failed to handle ai column update", K(ret));
         }
       }
     }

@@ -51,6 +51,7 @@ class ObPhyOperatorMonnitorInfo;
 struct ObAuditRecordData;
 class ObOpSpec;
 class ObSqlSchemaGuard;
+class ObDMLStmt;
 
 //class ObPhysicalPlan: public common::ObDLinkBase<ObPhysicalPlan>
 typedef common::ObFixedArray<common::ObFixedArray<int64_t, common::ObIAllocator>, common::ObIAllocator> PhyRowParamMap;
@@ -372,6 +373,26 @@ public:
   bool px_worker_share_plan_enabled() const { return px_worker_share_plan_enabled_; }
   void set_px_worker_share_plan_enabled(bool v) { px_worker_share_plan_enabled_ = v; }
 
+  // ======== AI COLUMN strict read (task-11) ========
+  // Statically captured (table_id, column_id) pairs of every column READ by the
+  // statement that produced this plan (projection / filter / join / order / limit /
+  // assignment values, including subqueries). Engine-generated invalidation assignment
+  // targets (e.g. result = NULL injected for a dependency-column UPDATE) are excluded,
+  // so strict read only covers columns the statement actually references; a target that
+  // is also read elsewhere (e.g. `SET content = ... WHERE result IS NULL`) is kept.
+  // Captured once at plan generation, so plan-cache hits / PS reuse keep the set. The
+  // execution-time checker filters it down to AI result columns and probes each column's
+  // hidden state column for non-READY rows.
+  int collect_ai_column_refs(const ObDMLStmt &stmt);
+  int add_ai_column_ref(const uint64_t table_id, const uint64_t column_id);
+  int64_t get_ai_column_ref_count() const { return ai_column_table_ids_.count(); }
+  int get_ai_column_ref(const int64_t idx, uint64_t &table_id, uint64_t &column_id) const;
+  void reset_ai_column_refs()
+  {
+    ai_column_table_ids_.reset();
+    ai_column_column_ids_.reset();
+  }
+
 public:
   static const int64_t MAX_PRINTABLE_SIZE = 2 * 1024 * 1024;
 private:
@@ -415,6 +436,10 @@ private:
   share::schema::ObStmtNeedPrivs stmt_need_privs_;
   // Involved system variables and user variables
   common::ObFixedArray<ObVarInfo, common::ObIAllocator> vars_;
+  // AI COLUMN strict read: statically referenced (table_id, column_id) pairs. Stored as
+  // two parallel arrays so they serialize with the generic ObFixedArray support.
+  common::ObSEArray<uint64_t, 16> ai_column_table_ids_;
+  common::ObSEArray<uint64_t, 16> ai_column_column_ids_;
   ObSqlExpressionFactory sql_expression_factory_;
   ObExprOperatorFactory expr_op_factory_;
   stmt::StmtType literal_stmt_type_; // meaning reference ObBasicStmt corresponding definition
@@ -522,6 +547,7 @@ private:
 public:
   bool udf_has_dml_stmt_;
 private:
+  int collect_ai_column_refs_recursive_(const ObDMLStmt &stmt);
   std::atomic<bool> can_set_feedback_info_;
   bool need_switch_to_table_lock_worker_; // for table lock switch worker thread
   bool data_complement_gen_doc_id_;

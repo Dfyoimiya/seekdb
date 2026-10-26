@@ -2008,6 +2008,68 @@ int ObSchemaRetrieveUtils::retrieve_routine_schema(T &result,
 }
 
 template<typename T>
+int ObSchemaRetrieveUtils::retrieve_ai_column_schema(T &result,
+                                                     ObAiColumnSchema &ai_column,
+                                                     int64_t &catalog_schema_version)
+{
+  int ret = common::OB_SUCCESS;
+  int64_t extracted_int = 0;
+  ObString varchar_value;
+  catalog_schema_version = 0;
+  ai_column.reset();
+  EXTRACT_INT_FIELD_MYSQL(result, "table_id", extracted_int, int64_t);
+  ai_column.set_table_id(static_cast<uint64_t>(extracted_int));
+  EXTRACT_INT_FIELD_MYSQL(result, "column_id", extracted_int, int64_t);
+  ai_column.set_column_id(static_cast<uint64_t>(extracted_int));
+  EXTRACT_VARCHAR_FIELD_MYSQL(result, "column_name", varchar_value);
+  ai_column.set_column_name(varchar_value);
+  EXTRACT_INT_FIELD_MYSQL(result, "ai_func_type", extracted_int, int64_t);
+  ai_column.set_ai_func_type_int(extracted_int);
+  EXTRACT_VARCHAR_FIELD_MYSQL(result, "model_name", varchar_value);
+  ai_column.set_model_name(varchar_value);
+  EXTRACT_VARCHAR_FIELD_MYSQL(result, "normalized_expr", varchar_value);
+  ai_column.set_normalized_expr(varchar_value);
+  EXTRACT_VARCHAR_FIELD_MYSQL_SKIP_RET(result, "content_expr_sql", varchar_value);
+  ai_column.set_content_expr_sql(varchar_value);
+  EXTRACT_VARCHAR_FIELD_MYSQL_SKIP_RET(result, "config_json", varchar_value);
+  ai_column.set_config_json(varchar_value);
+  EXTRACT_INT_FIELD_MYSQL(result, "sync_mode", extracted_int, int64_t);
+  ai_column.set_sync_mode_int(extracted_int);
+  EXTRACT_INT_FIELD_MYSQL(result, "max_retries", extracted_int, int64_t);
+  ai_column.set_max_retries(extracted_int);
+  EXTRACT_INT_FIELD_MYSQL(result, "target_type", extracted_int, int64_t);
+  ai_column.set_target_type_int(extracted_int);
+  EXTRACT_INT_FIELD_MYSQL(result, "target_dim", extracted_int, int64_t);
+  ai_column.set_target_dim(extracted_int);
+  EXTRACT_VARCHAR_FIELD_MYSQL_SKIP_RET(result, "type_prompt", varchar_value);
+  ai_column.set_type_prompt(varchar_value);
+  EXTRACT_INT_FIELD_MYSQL(result, "state_column_id", extracted_int, int64_t);
+  ai_column.set_state_column_id(static_cast<uint64_t>(extracted_int));
+  EXTRACT_INT_FIELD_MYSQL(result, "request_column_id", extracted_int, int64_t);
+  ai_column.set_request_column_id(static_cast<uint64_t>(extracted_int));
+  EXTRACT_INT_FIELD_MYSQL(result, "result_spec_column_id", extracted_int, int64_t);
+  ai_column.set_result_spec_column_id(static_cast<uint64_t>(extracted_int));
+  EXTRACT_INT_FIELD_MYSQL(result, "definition_version", extracted_int, int64_t);
+  ai_column.set_definition_version(extracted_int);
+  // schema_version is added to the catalog by the DDL owner; tolerate both a missing
+  // column (old build, OB_ERR_COLUMN_NOT_FOUND) and NULL. 0 means "unknown/legacy".
+  EXTRACT_INT_FIELD_MYSQL_WITH_DEFAULT_VALUE(result, "schema_version",
+                                             catalog_schema_version, int64_t,
+                                             true, true, 0);
+  EXTRACT_VARCHAR_FIELD_MYSQL_SKIP_RET(result, "dependency_column_ids", varchar_value);
+  if (OB_SUCC(ret) && !varchar_value.empty()) {
+    common::ObSEArray<uint64_t, 4> dependency_column_ids;
+    if (OB_FAIL(parse_dependency_column_ids(varchar_value, dependency_column_ids))) {
+      SHARE_SCHEMA_LOG(WARN, "fail to parse ai column dependency column ids",
+                       KR(ret), K(varchar_value));
+    } else if (OB_FAIL(ai_column.set_dependency_column_ids(dependency_column_ids))) {
+      SHARE_SCHEMA_LOG(WARN, "fail to store ai column dependency column ids", KR(ret));
+    }
+  }
+  return ret;
+}
+
+template<typename T>
 int ObSchemaRetrieveUtils::retrieve_trigger_list(T &result,
     ObIArray<uint64_t> &trigger_list)
 {
