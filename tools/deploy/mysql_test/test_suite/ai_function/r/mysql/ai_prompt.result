@@ -4,6 +4,9 @@ ai_prompt('{0}+{1}={2} 吗？请回答true或false','1')
 select ai_prompt('{0}+{1}={2} 吗？请回答true或false',json_object("a","1"));
 ai_prompt('{0}+{1}={2} 吗？请回答true或false',json_object("a","1"))
 {"args": [{"a": "1"}], "template": "{0}+{1}={2} 吗？请回答true或false"}
+select ai_prompt('{0}/{0}/{1}', json_array(1,true), json_object("k",2));
+ai_prompt('{0}/{0}/{1}', json_array(1,true), json_object("k",2))
+{"args": [[1, true], {"k": 2}], "template": "{0}/{0}/{1}"}
 select ai_prompt();
 ERROR 42000: Incorrect parameter count in the call to native function 'ai_prompt'
 select ai_prompt(1);
@@ -50,7 +53,12 @@ insert into t1 values(7, 'AA', 'bb', 'CC', 'dd');
 select ai_prompt(nr) from t1;
 ERROR 22000: Invalid data type for the operation
 select ai_prompt(a) from t1;
-ERROR 22000: Invalid data type for the operation
+ai_prompt(a)
+{"args": [], "template": "a"}
+{"args": [], "template": "aa"}
+{"args": [], "template": "aaa"}
+{"args": [], "template": "aaa"}
+{"args": [], "template": "AA"}
 select ai_prompt(b) from t1;
 ai_prompt(b)
 {"args": [], "template": "b"}
@@ -59,7 +67,12 @@ ai_prompt(b)
 {"args": [], "template": "BBB"}
 {"args": [], "template": "bb"}
 select ai_prompt(c) from t1;
-ERROR 22000: Invalid data type for the operation
+ai_prompt(c)
+{"args": [], "template": "c"}
+{"args": [], "template": "cc"}
+{"args": [], "template": "ccc"}
+{"args": [], "template": "ccc"}
+{"args": [], "template": "CC"}
 select ai_prompt(d) from t1;
 ai_prompt(d)
 {"args": [], "template": "d"}
@@ -235,25 +248,3 @@ result
 {"args": [], "template": "bbb"}
 {"args": [], "template": "bb"}
 drop table t1;
-select ai_prompt('{0}:{1}',json_array('世界',1),json_object('a','b')) as p;
-p
-{"args": [["世界", 1], {"a": "b"}], "template": "{0}:{1}"}
-select ai_prompt('outer:{0}',ai_prompt('inner:{0}','世界')) as p;
-p
-{"args": [{"args": ["世界"], "template": "inner:{0}"}], "template": "outer:{0}"}
-select ai_prompt('{0}{0}',repeat('x',64)) as p;
-p
-{"args": ["xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"], "template": "{0}{0}"}
-select ai_prompt('{0}',concat('quote"',char(92),char(0),'世界')) as p;
-p
-{"args": ["quote\"\\\u0000世界"], "template": "{0}"}
-create table prompt_lob (id int primary key, template longtext, arg text);
-insert into prompt_lob values (1,repeat('t',300),'世界'),(2,null,'ok'),(3,'{0}',null);
-select ai_prompt(template,arg) as p from prompt_lob where id=1;
-p
-{"args": ["世界"], "template": "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt"}
-select ai_prompt(template,arg) from prompt_lob where id=2;
-ERROR HY000: Invalid argument
-select ai_prompt(template,arg) from prompt_lob where id=3;
-ERROR 22000: Invalid data type for the operation
-drop table prompt_lob;

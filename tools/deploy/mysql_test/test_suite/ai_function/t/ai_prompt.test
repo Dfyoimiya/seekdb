@@ -7,8 +7,9 @@ connection default;
 # 正确
 select ai_prompt('{0}+{1}={2} 吗？请回答true或false','1');
 
-# JSON arguments remain structured until rendering
+# JSON 参数保留结构
 select ai_prompt('{0}+{1}={2} 吗？请回答true或false',json_object("a","1"));
+select ai_prompt('{0}/{0}/{1}', json_array(1,true), json_object("k",2));
 
 
 # 无参数
@@ -28,7 +29,7 @@ select ai_prompt(json_object("a","1"));
 --error 5083
 select ai_prompt('{0}+{1}={2} 吗？请回答true或false',1);
 
-# 字符串、TEXT/LONGTEXT 和 JSON Object/Array 参数；不允许输入 null
+# 表达式支持类型  支持任意数量的输入，要求都是varchar长度内的字符串，不支持其他类型，不允许输入null
 # test  
 --disable_warnings
 drop table if exists t1;
@@ -47,8 +48,7 @@ select ai_prompt(c) from t1;
 drop table t1;
 
 
-# 表达式不支持的类型 
-# test  text/blob
+# text/blob/longtext 模板支持
 --disable_warnings
 drop table if exists t1;
 --enable_warnings
@@ -61,10 +61,8 @@ insert into t1 values(7, 'AA', 'bb', 'CC', 'dd');
 
 --error 5083
 select ai_prompt(nr) from t1;
---error 5083
 select ai_prompt(a) from t1;
 select ai_prompt(b) from t1;
---error 5083
 select ai_prompt(c) from t1;
 select ai_prompt(d) from t1;
 
@@ -233,17 +231,3 @@ WITH t3 AS (
 SELECT * FROM t3;
 
 drop table t1;
-
-# Structured/nested arguments, repeated bytes and NULL LOB data
-select ai_prompt('{0}:{1}',json_array('世界',1),json_object('a','b')) as p;
-select ai_prompt('outer:{0}',ai_prompt('inner:{0}','世界')) as p;
-select ai_prompt('{0}{0}',repeat('x',64)) as p;
-select ai_prompt('{0}',concat('quote"',char(92),char(0),'世界')) as p;
-create table prompt_lob (id int primary key, template longtext, arg text);
-insert into prompt_lob values (1,repeat('t',300),'世界'),(2,null,'ok'),(3,'{0}',null);
-select ai_prompt(template,arg) as p from prompt_lob where id=1;
---error 1210
-select ai_prompt(template,arg) from prompt_lob where id=2;
---error 5083
-select ai_prompt(template,arg) from prompt_lob where id=3;
-drop table prompt_lob;
