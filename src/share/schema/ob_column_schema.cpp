@@ -518,6 +518,41 @@ int ObColumnSchemaV2::add_type_info(const ObString &type_info)
   return add_string_to_array(type_info, extended_type_info_);
 }
 
+int ObColumnSchemaV2::get_ai_column_info(ObAiColumnInfo &info) const
+{
+  int ret = OB_SUCCESS;
+  info.reset();
+  if (OB_UNLIKELY(!is_ai_column())) {
+    ret = OB_INVALID_ARGUMENT;
+    SHARE_SCHEMA_LOG(WARN, "column is not ai column", K(ret), K_(column_id));
+  } else if (OB_UNLIKELY(extended_type_info_.count() < 1)) {
+    ret = OB_INVALID_ARGUMENT;
+    SHARE_SCHEMA_LOG(WARN, "ai column info is empty", K(ret), K_(column_id));
+  } else {
+    const ObString &info_str = extended_type_info_.at(0);
+    if (OB_FAIL(info.deserialize_from_string(info_str.ptr(), info_str.length()))) {
+      SHARE_SCHEMA_LOG(WARN, "deserialize ai column info failed", K(ret), K_(column_id));
+    }
+  }
+  return ret;
+}
+
+int ObColumnSchemaV2::set_ai_column_info(const ObAiColumnInfo &info)
+{
+  int ret = OB_SUCCESS;
+  ObArenaAllocator allocator(ObModIds::OB_SCHEMA_OB_SCHEMA_ARENA);
+  ObString info_str;
+  reset_string_array(extended_type_info_);
+  if (OB_FAIL(info.serialize_to_string(allocator, info_str))) {
+    SHARE_SCHEMA_LOG(WARN, "serialize ai column info failed", K(ret));
+  } else if (OB_FAIL(add_type_info(info_str))) {
+    SHARE_SCHEMA_LOG(WARN, "add ai column info failed", K(ret));
+  } else {
+    set_ai_column();
+  }
+  return ret;
+}
+
 int ObColumnSchemaV2::convert_column_id(const hash::ObHashMap<uint64_t, uint64_t> &column_id_map)
 {
   int ret = OB_SUCCESS;

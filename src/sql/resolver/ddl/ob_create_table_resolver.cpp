@@ -65,6 +65,75 @@ uint64_t ObCreateTableResolver::gen_udt_set_id()
   return ++cur_udt_set_id_;
 }
 
+// Every AI column owns three hidden aux columns: state / request / result spec.
+// Their ids are recorded in the AI column metadata so that DML and the async
+// worker can address them directly.
+int ObCreateTableResolver::resolve_ai_column_aux_columns(ObTableSchema &table_schema)
+{
+  int ret = OB_SUCCESS;
+  ObSEArray<uint64_t, 8> ai_column_ids;
+  for (int64_t i = 0; OB_SUCC(ret) && i < table_schema.get_column_count(); ++i) {
+    const ObColumnSchemaV2 *col = table_schema.get_column_schema_by_idx(i);
+    if (OB_ISNULL(col)) {
+      ret = OB_ERR_UNEXPECTED;
+      SQL_RESV_LOG(WARN, "column schema is null", K(ret), K(i));
+    } else if (col->is_ai_column() && OB_FAIL(ai_column_ids.push_back(col->get_column_id()))) {
+      SQL_RESV_LOG(WARN, "push ai column id failed", K(ret));
+    }
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < ai_column_ids.count(); ++i) {
+    ObColumnSchemaV2 *ai_col = table_schema.get_column_schema(ai_column_ids.at(i));
+    ObAiColumnInfo info;
+    uint64_t aux_ids[3] = {common::OB_INVALID_ID, common::OB_INVALID_ID, common::OB_INVALID_ID};
+    if (OB_ISNULL(ai_col)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_FAIL(ai_col->get_ai_column_info(info))) {
+      SQL_RESV_LOG(WARN, "get ai column info failed", K(ret));
+    }
+    for (int64_t k = 0; OB_SUCC(ret) && k < 3; ++k) {
+      ObColumnSchemaV2 aux_col;
+      char col_name[common::OB_MAX_COLUMN_NAME_LENGTH];
+      const char *suffix = (0 == k) ? "state" : ((1 == k) ? "request" : "spec");
+      int64_t name_len = snprintf(col_name, sizeof(col_name), "__ai_%s_%lu", suffix,
+                                  ai_col->get_column_id());
+      if (OB_UNLIKELY(name_len <= 0 || name_len >= static_cast<int64_t>(sizeof(col_name)))) {
+        ret = OB_ERR_UNEXPECTED;
+        SQL_RESV_LOG(WARN, "ai aux column name is too long", K(ret));
+      } else if (OB_FAIL(aux_col.set_column_name(col_name))) {
+        SQL_RESV_LOG(WARN, "set ai aux column name failed", K(ret));
+      } else {
+        aux_col.set_table_id(table_schema.get_table_id());
+        aux_col.set_column_id(gen_column_id());
+        aux_col.set_nullable(true);
+        aux_col.set_is_hidden(true);
+        if (1 == k) {
+          aux_col.set_data_type(ObIntType);
+        } else {
+          aux_col.set_data_type(ObVarcharType);
+          aux_col.set_data_length(0 == k ? 32 : 512);
+          aux_col.set_charset_type(ObCharset::get_default_charset());
+          aux_col.set_collation_type(
+              ObCharset::get_default_collation(ObCharset::get_default_charset()));
+        }
+        if (OB_SUCC(ret) && OB_FAIL(table_schema.add_column(aux_col))) {
+          SQL_RESV_LOG(WARN, "add ai aux column failed", K(ret), K(aux_col));
+        } else if (OB_SUCC(ret)) {
+          aux_ids[k] = aux_col.get_column_id();
+        }
+      }
+    }
+    if (OB_SUCC(ret)) {
+      info.state_column_id_ = aux_ids[0];
+      info.request_column_id_ = aux_ids[1];
+      info.result_spec_column_id_ = aux_ids[2];
+      if (OB_FAIL(ai_col->set_ai_column_info(info))) {
+        SQL_RESV_LOG(WARN, "finalize ai column info failed", K(ret));
+      }
+    }
+  }
+  return ret;
+}
+
 int64_t ObCreateTableResolver::get_primary_key_size() const
 {
   return primary_keys_.count();
@@ -884,6 +953,9 @@ int ObCreateTableResolver::resolve_table_elements(const ParseNode *node,
       }
     }
 
+    if (OB_SUCC(ret) && OB_FAIL(resolve_ai_column_aux_columns(table_schema))) {
+      SQL_RESV_LOG(WARN, "fail to resolve ai column aux columns", K(ret));
+    }
     if (OB_SUCC(ret)) {
       for (int32_t i = resolved_cols_count; i < resolved_cols.count() && OB_SUCC(ret); i++) {
         ObColumnSchemaV2 &hidden_col = resolved_cols.at(i);

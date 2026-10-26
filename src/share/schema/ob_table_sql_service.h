@@ -120,6 +120,16 @@ public:
                             const bool need_to_deal_with_cst_cols,
                             const bool do_cst_revise);
 
+  // ai column metadata (__all_ai_column)
+  int gen_ai_column_dml(const ObTableSchema &table_schema,
+                        const ObColumnSchemaV2 &ai_column,
+                        share::ObDMLSqlSplicer &dml);
+  int insert_single_ai_column(common::ObISQLClient &sql_client,
+                              const ObTableSchema &table_schema,
+                              const ObColumnSchemaV2 &ai_column);
+  int batch_add_ai_columns_for_create_table(common::ObISQLClient &sql_client,
+                                            ObIArray<ObTableSchema> &tables);
+  int delete_ai_columns(common::ObISQLClient &sql_client, const uint64_t table_id);
   //alter table add column
   int insert_single_column(common::ObISQLClient &sql_client,
                            const ObTableSchema &new_table_schema,

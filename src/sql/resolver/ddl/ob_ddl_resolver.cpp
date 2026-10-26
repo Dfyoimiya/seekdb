@@ -1875,6 +1875,11 @@ int ObDDLResolver::resolve_column_definition(ObColumnSchemaV2 &column,
       }
     }
   }
+  if (OB_SUCC(ret) && AI_COLUMN_DEFINITION_NUM_CHILD == node->num_child_) {
+    if (OB_FAIL(resolve_ai_column_definition(column, node))) {
+      SQL_RESV_LOG(WARN, "fail to resolve ai column definition", K(ret));
+    }
+  }
   if (OB_SUCC(ret) && GEN_COLUMN_DEFINITION_NUM_CHILD == node->num_child_) {
     ParseNode *expr_node = NULL;
     if (OB_ISNULL(expr_node = node->children_[3])) {
@@ -1964,6 +1969,85 @@ int ObDDLResolver::resolve_column_definition(ObColumnSchemaV2 &column,
           }
         }
       }
+    }
+  }
+  return ret;
+}
+
+int ObDDLResolver::resolve_ai_column_definition(ObColumnSchemaV2 &column, ParseNode *node)
+{
+  int ret = OB_SUCCESS;
+  ObAiColumnInfo info;
+  ParseNode *expr_node = NULL;
+  ParseNode *params_node = NULL;
+  if (OB_ISNULL(node) || AI_COLUMN_DEFINITION_NUM_CHILD != node->num_child_) {
+    ret = OB_ERR_UNEXPECTED;
+    SQL_RESV_LOG(WARN, "invalid ai column parse node", K(ret));
+  } else if (OB_ISNULL(expr_node = node->children_[4])) {
+    ret = OB_ERR_UNEXPECTED;
+    SQL_RESV_LOG(WARN, "ai column expression node is null", K(ret));
+  } else if (OB_UNLIKELY(expr_node->str_len_ <= 0 || NULL == expr_node->str_value_)) {
+    ret = OB_ERR_UNEXPECTED;
+    SQL_RESV_LOG(WARN, "ai column expression string is empty", K(ret));
+  } else {
+    info.expr_.assign_ptr(expr_node->str_value_, static_cast<int32_t>(expr_node->str_len_));
+    info.sync_async_ = true;
+    params_node = node->children_[5];
+    for (int64_t i = 0; OB_SUCC(ret) && NULL != params_node && i < params_node->num_child_; ++i) {
+      ParseNode *param = params_node->children_[i];
+      ParseNode *name_node = NULL;
+      ParseNode *value_node = NULL;
+      if (OB_ISNULL(param) || 2 != param->num_child_
+          || OB_ISNULL(name_node = param->children_[0])
+          || OB_ISNULL(value_node = param->children_[1])
+          || OB_ISNULL(name_node->str_value_)) {
+        ret = OB_ERR_UNEXPECTED;
+        SQL_RESV_LOG(WARN, "invalid ai column option node", K(ret));
+      } else {
+        ObString name(name_node->str_len_, name_node->str_value_);
+        if (0 == name.case_compare("max_retries")) {
+          if (T_NUMBER == value_node->type_ || T_INT == value_node->type_) {
+            info.max_retries_ = value_node->value_;
+            if (info.max_retries_ < 0) {
+              ret = OB_INVALID_ARGUMENT;
+              LOG_USER_ERROR(OB_INVALID_ARGUMENT, "max_retries");
+            }
+          } else {
+            ret = OB_INVALID_ARGUMENT;
+            LOG_USER_ERROR(OB_INVALID_ARGUMENT, "max_retries");
+          }
+        } else if (0 == name.case_compare("sync_mode")) {
+          ObString mode(value_node->str_len_, value_node->str_value_);
+          if (0 == mode.case_compare("async")) {
+            info.sync_async_ = true;
+          } else {
+            ret = OB_NOT_SUPPORTED;
+            LOG_USER_ERROR(OB_NOT_SUPPORTED, "sync_mode other than async is");
+          }
+        } else {
+          ret = OB_INVALID_ARGUMENT;
+          LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai column option");
+          SQL_RESV_LOG(WARN, "unknown ai column option", K(ret), K(name));
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    if (column.is_json()) {
+      info.type_hint_.assign_ptr(ObAiColumnInfo::JSON_TYPE_HINT(),
+                                 static_cast<int32_t>(strlen(ObAiColumnInfo::JSON_TYPE_HINT())));
+    } else if (column.get_meta_type().is_integer_type()) {
+      info.type_hint_.assign_ptr(ObAiColumnInfo::INTEGER_TYPE_HINT(),
+                                 static_cast<int32_t>(strlen(ObAiColumnInfo::INTEGER_TYPE_HINT())));
+    } else if (column.is_collection()) {
+      info.type_hint_.assign_ptr(ObAiColumnInfo::VECTOR_TYPE_HINT(),
+                                 static_cast<int32_t>(strlen(ObAiColumnInfo::VECTOR_TYPE_HINT())));
+    } else {
+      info.type_hint_.assign_ptr(ObAiColumnInfo::VARCHAR_TYPE_HINT(),
+                                 static_cast<int32_t>(strlen(ObAiColumnInfo::VARCHAR_TYPE_HINT())));
+    }
+    if (OB_FAIL(column.set_ai_column_info(info))) {
+      SQL_RESV_LOG(WARN, "set ai column info failed", K(ret));
     }
   }
   return ret;
