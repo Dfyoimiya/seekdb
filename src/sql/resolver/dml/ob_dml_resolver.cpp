@@ -4448,10 +4448,11 @@ int apply_file_read_format(const ObString &function_name,
     }
   } else if (0 == function_name.case_compare("read_json")
              || 0 == function_name.case_compare("read_ndjson")) {
+    // Competition scope: newline-delimited JSON only. `format='json'`/array documents are not
+    // supported (deterministic 1235), matching the task contract (JSONL only).
     if (0 == format_name.case_compare("newline_delimited")
         || 0 == format_name.case_compare("ndjson")
-        || 0 == format_name.case_compare("jsonl")
-        || 0 == format_name.case_compare("json")) {
+        || 0 == format_name.case_compare("jsonl")) {
       format = ObFileFormat::JSONL;
     } else {
       ret = OB_NOT_SUPPORTED;
