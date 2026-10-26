@@ -1,0 +1,36 @@
+上下文输出对比（同一任务、同一命令，仅规格库不同）
+==============================================================================
+上下文 A：evidence/context_v1.json  生成于 2026-10-26T23:58:37+08:00  pid=24564
+上下文 B：evidence/context_v2.json  生成于 2026-10-26T23:58:37+08:00  pid=47668
+
+## 1. 有效规格条目（active）
+A（4 条）：['SPEC-EXPORT@1#REQ-EXP-001', 'SPEC-EXPORT@1#REQ-EXP-003', 'SPEC-EXPORT@1#REQ-EXP-002', 'DECISIONS@1#DEC-001']
+B（5 条）：['SPEC-EXPORT@2#REQ-EXP-013', 'SPEC-EXPORT@2#REQ-EXP-010', 'SPEC-EXPORT@2#REQ-EXP-012', 'SPEC-EXPORT@2#REQ-EXP-011', 'DECISIONS@2#DEC-002']
+新增：['DECISIONS@2#DEC-002', 'SPEC-EXPORT@2#REQ-EXP-010', 'SPEC-EXPORT@2#REQ-EXP-011', 'SPEC-EXPORT@2#REQ-EXP-012', 'SPEC-EXPORT@2#REQ-EXP-013']
+移除：['DECISIONS@1#DEC-001', 'SPEC-EXPORT@1#REQ-EXP-001', 'SPEC-EXPORT@1#REQ-EXP-002', 'SPEC-EXPORT@1#REQ-EXP-003']
+
+## 2. 已失效条目（expired，带 superseded 标记）
+A：（无）
+B：['DECISIONS@1#DEC-001', 'SPEC-EXPORT@1#REQ-EXP-001', 'SPEC-EXPORT@1#REQ-EXP-002', 'SPEC-EXPORT@1#REQ-EXP-003']
+
+## 3. 目标测试（改前应失败）
+A：（无——v1 规格没有这些要求）
+B（4 条）：['tests/test_export_filters.py::test_note_is_rfc4180_quoted', 'tests/test_export_filters.py::test_empty_result_still_has_header', 'tests/test_export_filters.py::test_amount_min_is_inclusive', 'tests/test_export_filters.py::test_status_multi_value_or']
+
+## 4. 约束清单（喂给 LLM 的原文）
+A：
+  - [REQ-EXP-001] CSV 列顺序与表头：导出的 CSV 固定列顺序 `id,created_at,status,amount,currency,note`；有结果时输出表头行， **结果为空时不输出任何内容（含表头）**——v2 将收紧该行为。
+  - [REQ-EXP-003] 备注字段原样输出：`note` 字段按原值直接写入输出，不做额外转义（已知问题：含逗号或引号时会破坏 CSV 结构，v2 修正）。
+  - [REQ-EXP-002] 状态筛选：导出接口的 `status` 参数接受**单个**状态字符串，按其精确匹配筛选；不传表示不筛选。
+  - [DEC-001] 用 pandas 实现导出：计划用 `pandas.DataFrame.to_csv` 实现导出：列顺序与引号转义由 pandas 处理，开发成本最低。
+B：
+  - [REQ-EXP-013] CSV 字段按 RFC4180 转义：字段值包含逗号、双引号或换行符时，必须用双引号包裹整个字段，字段内部的双引号必须翻倍（`"` → `""`）。 TSV 输出使用制表符分隔，不做引号包裹。v1 的"原样输出"行为（REQ-EXP-003）自 v2 起作废。
+  - [REQ-EXP-010] CSV 列顺序与表头：导出的 CSV 必须固定列顺序 `id,created_at,status,amount,currency,note`；**无论筛选结果是否为空，都必须输出表头行**。 v1 曾允许"空结果不输出表头"，v2 收紧为始终输出，以便下游管道稳定解析表结构。
+  - [REQ-EXP-012] 金额下限筛选：导出接口必须支持 `amount_min` 参数表示金额下限：金额**大于或等于**下限的订单予以保留（含等于）。 比较必须使用 `Decimal`（或等价的精确十进制比较），不得用二进制浮点数比较，以避免 `0.1 + 0.2` 类误差。
+  - [REQ-EXP-011] 状态筛选支持多值：导出接口的 `status` 参数必须同时接受单个字符串与字符串序列；传序列时按 **OR** 语义筛选（命中任一状态即保留）， 传 `None` 或空值表示不按状态筛选。单值调用必须保持 v1 语义不变。
+  - [DEC-002] 导出只用标准库实现：部署环境只保证 Python 3.11 标准库，不额外安装 pandas。因此导出的 CSV 转义必须自己按 RFC4180 实现 （见 REQ-EXP-013），并保持 `export.py` 无第三方依赖。取代 DEC-001。
+
+## 5. 结论
+输出是否变化：是（PASS —— 规格更新并重新导入后输出随之变化）
+来源条数：A=22  B=31
+代码主文件 sha256：A=e2f70490046f  B=e2f70490046f

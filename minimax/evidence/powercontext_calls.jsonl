@@ -1,0 +1,4 @@
+{"ts": "2026-10-26T23:58:40+08:00", "backend": "local", "operation": "load_progress", "task_id": "TASK-EXPORT-V2", "hit": false}
+{"ts": "2026-10-26T23:58:43+08:00", "backend": "local", "operation": "load_progress", "task_id": "TASK-EXPORT-V2", "hit": false}
+{"ts": "2026-10-26T23:58:43+08:00", "backend": "local", "operation": "save_progress", "task_id": "TASK-EXPORT-V2", "source_ref": "taskstate:TASK-EXPORT-V2:e66470c61674", "memory_ref": "mem-2c25d9cf9fc4d2e1", "revision": 1, "note": "local 后端：与 HTTP 后端同签名的本地回退，无 Server 时保证链路可跑"}
+{"ts": "2026-10-26T23:58:43+08:00", "backend": "local", "operation": "load_progress", "task_id": "TASK-EXPORT-V2", "hit": true, "source_ref": "taskstate:TASK-EXPORT-V2:e66470c61674", "revision": 1}

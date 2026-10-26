@@ -1,0 +1,43 @@
+{
+  "_comment": "sddctx 配置示例（占位值，不含任何真实凭据）。环境变量可覆盖，见 sddctx/config.py 顶部。",
+  "project_root": "demo_project",
+  "db": {
+    "backend": "sqlite",
+    "path": "build/ctx.sqlite3",
+    "seekdb": {
+      "host": "127.0.0.1",
+      "port": 2881,
+      "user": "root",
+      "password": "",
+      "database": "sddctx",
+      "charset": "utf8mb4"
+    }
+  },
+  "evidence_dir": "evidence",
+  "retrieval": {
+    "dim": 256,
+    "top_specs": 8,
+    "top_code": 8,
+    "top_tests": 8
+  },
+  "powercontext": {
+    "backend": "local",
+    "base_url": "http://127.0.0.1:8000",
+    "scope_id": "",
+    "scope_title": "600077 SDD context (minimax)",
+    "scope_key": "sddctx-600077",
+    "token": "",
+    "store_path": ".state/powercontext_local.json",
+    "timeout": 10
+  },
+  "llm": {
+    "provider": "mock",
+    "style": "openai",
+    "base_url": "https://api.minimax.chat/v1",
+    "model": "MiniMax-M3",
+    "api_key_env": "MINIMAX_API_KEY",
+    "temperature": 0.2,
+    "max_tokens": 4096,
+    "timeout": 120
+  }
+}

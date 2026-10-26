@@ -1,0 +1,23 @@
+{
+  "task_id": "TASK-EXPORT-V2",
+  "title": "订单导出 v2：多值状态 + 金额下限 + 表头始终输出 + RFC4180 转义",
+  "done": [
+    "导入 SPEC-EXPORT v2 规格（REQ-EXP-010/011/012/013）与代码/测试索引",
+    "生成 v2 开发上下文，命中 4 条有效约束与 4 个目标测试",
+    "用上下文调用 LLM 生成补丁并应用到 app/orders/export.py"
+  ],
+  "todo": [
+    "复跑目标测试与回归测试并记录命令/退出码/代码版本",
+    "把 diff 与测试日志归档到 diff/ 与 evidence/"
+  ],
+  "verifications": [
+    {
+      "cmd": "python -m pytest tests/test_export_filters.py -q",
+      "exit_code": 1,
+      "status": "修改前：4 个目标测试因目标行为未实现而失败（预期）",
+      "log": "evidence/test_before.log"
+    }
+  ],
+  "commit": "见 evidence/test_before.log 的 repo_head 字段（本机无提交权限，由 Lead 统一提交）",
+  "notes": "本记录用于验收第 5 项：保存后在新进程里 context 必须读回 done/todo/verifications。"
+}

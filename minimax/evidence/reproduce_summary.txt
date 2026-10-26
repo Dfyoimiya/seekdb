@@ -1,0 +1,78 @@
+# reproduce.py 汇总（自动生成，勿手改）
+# 时间：2026-10-26T23:58:44+08:00
+# 仓库 HEAD：d647275c308e09b7b623f322a26f5c4e85734fb0
+# python：3.11.9
+
+llm: mock
+repo_head: d647275c308e09b7b623f322a26f5c4e85734fb0
+export_sha256_before: e2f70490046fc3ad1c0d4e00c999119fb39fce68406d09345708fddeb2b10e1e
+import_v1: {"run_id": "IMP-20261026T235837+0800-v1", "spec_dir": "C:/Users/redwood/OceanBase/eco-work/minimax/powercontext/minimax/demo_project/specs_history/v1", "specs": 4, "spec_ids": ["DECISIONS", "SPEC-EXPORT"], "versions": {"DECISIONS": 1, "SPEC-EXPORT": 1}, "symbols": 15, "tests": 17, "target_tests": 4, "db_backend": "sqlite", "stats": {"spec_item": 4, "code_symbol": 15, "test_case": 17, "task_state": 0, "import_run": 1}}
+import_v2: {"run_id": "IMP-20261026T235837+0800-specs", "spec_dir": "C:/Users/redwood/OceanBase/eco-work/minimax/powercontext/minimax/demo_project/specs", "specs": 6, "spec_ids": ["DECISIONS", "SPEC-EXPORT"], "versions": {"DECISIONS": 2, "SPEC-EXPORT": 2}, "symbols": 15, "tests": 17, "target_tests": 4, "db_backend": "sqlite", "stats": {"spec_item": 10, "code_symbol": 15, "test_case": 17, "task_state": 0, "import_run": 2}}
+test_before_exit: 1
+test_regression_before_exit: 0
+export_sha256_after: 4caa72490da4a46142f09e72a9e1ed21f7db1967d949d0229927a414365edfc1
+test_after_exit: 0
+test_regression_after_exit: 0
+state_save: {"db": {"task_id": "TASK-EXPORT-V2", "revision": 1}, "powercontext": {"backend": "local", "source_ref": "taskstate:TASK-EXPORT-V2:e66470c61674", "memory_ref": "mem-2c25d9cf9fc4d2e1", "revision": 1}}
+state_reuse: {"pid_before": 43704, "pid_after": 46980, "progress_hit": true}
+sources_check_exit: 0
+verdict: PASS
+
+## 逐步日志
+
+=== 0. 检查快照与清空构建产物 ===
+已清空 build/ctx.sqlite3、.state/powercontext_local.json、evidence/*.jsonl（保证不是预置状态）
+
+=== 1. 恢复修改前代码快照 ===
+恢复 before 代码：diff/before/export.py → demo_project/app/orders/export.py (sha256=e2f70490046f)
+
+=== 2. 导入 v1 规格并生成上下文 A（规格更新前） ===
+[init demo_project/specs_history/v1] exit_code=0
+context A：有效规格 ['REQ-EXP-001', 'REQ-EXP-003', 'REQ-EXP-002', 'DEC-001']；目标测试 []；来源 22 条
+
+=== 3. 重新导入 v2 规格并生成上下文 B（硬探针：输出必须变化） ===
+[init demo_project/specs] exit_code=0
+context B：有效规格 ['REQ-EXP-013', 'REQ-EXP-010', 'REQ-EXP-012', 'REQ-EXP-011', 'DEC-002']；失效 ['DEC-001', 'REQ-EXP-001', 'REQ-EXP-002', 'REQ-EXP-003']；目标测试 4 条；来源 31 条
+上下文 diff 已写入 evidence/context_diff.txt
+
+=== 4. 修改前跑同一组测试（目标测试预期失败） ===
+[before/target] exit_code=1 → evidence/test_before.log
+[before/regression] exit_code=0 → evidence/test_regression_before.log
+
+=== 5. 用上下文调用 LLM（provider=mock）生成补丁并应用 ===
+{
+  "provider": "mock",
+  "model": "rule-fallback",
+  "status": "ok",
+  "error": "",
+  "prompt_sha256": "d6fa202a25c108328a307c864ab83fc5f520403f5306e12d8ee987d3ec177253",
+  "patch_path": "C:\\Users\\redwood\\OceanBase\\eco-work\\minimax\\powercontext\\minimax\\evidence\\llm_patch.patch",
+  "patch_lines": 114,
+  "applied": {
+    "path": "app/orders/export.py",
+    "abs_path": "C:\\Users\\redwood\\OceanBase\\eco-work\\minimax\\powercontext\\minimax\\demo_project\\app\\orders\\export.py",
+    "sha256_before": "e2f70490046fc3ad1c0d4e00c999119fb39fce68406d09345708fddeb2b10e1e",
+    "sha256_after": "4caa72490da4a46142f09e72a9e1ed21f7db1967d949d0229927a414365edfc1",
+    "added_lines": 58,
+    "removed_lines": 34
+  },
+  "usage_log": "C:\\Users\\redwood\\OceanBase\\eco-work\\minimax\\powercontext\\minimax\\evidence\\minimax_usage.jsonl"
+}
+已更新 diff/after/export.py（sha256=4caa72490da4）
+已生成 diff/export.patch（114 行）
+
+=== 6. 修改后跑同一组测试（必须全绿） ===
+[after/target] exit_code=0 → evidence/test_after.log
+[after/regression] exit_code=0 → evidence/test_regression.log
+
+=== 7. 重新索引（代码已修改）并保存任务进展到 DB + PowerContext ===
+[init demo_project/specs] exit_code=0
+[state-save] exit_code=0
+
+=== 8. 新进程读回任务进展（状态复用） ===
+context_presave pid=43704 → state_reuse pid=46980
+progress 是否读回：是
+
+=== 9. 数据库与来源核对 ===
+[db] 查询日志已写入 evidence/db_verify.txt（后端与行数见该文件）
+[check_sources] exit_code=0

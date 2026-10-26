@@ -1,0 +1,21 @@
+任务状态复用证明（PowerContext）
+==============================================================================
+保存回执：source_ref=taskstate:TASK-EXPORT-V2:e66470c61674 memory_ref=mem-2c25d9cf9fc4d2e1 revision=1 backend=local
+本地库回执：task_id=TASK-EXPORT-V2 revision=1
+
+## 保存前（空状态）的上下文
+process.pid = 43704
+progress = null
+
+## 保存后（新进程）的上下文
+process.pid = 46980
+progress.resumed_from = {"backend": "local", "source_ref": "taskstate:TASK-EXPORT-V2:e66470c61674", "memory_ref": "mem-2c25d9cf9fc4d2e1", "revision": 1, "saved_at": "2026-10-26T23:58:43+08:00", "commit": "见 evidence/test_before.log 的 repo_head 字段（本机无提交权限，由 Lead 统一提交）"}
+record.done = ["导入 SPEC-EXPORT v2 规格（REQ-EXP-010/011/012/013）与代码/测试索引", "生成 v2 开发上下文，命中 4 条有效约束与 4 个目标测试", "用上下文调用 LLM 生成补丁并应用到 app/orders/export.py"]
+record.todo = ["复跑目标测试与回归测试并记录命令/退出码/代码版本", "把 diff 与测试日志归档到 diff/ 与 evidence/"]
+record.verifications = [{"cmd": "python -m pytest tests/test_export_filters.py -q", "exit_code": 1, "status": "修改前：4 个目标测试因目标行为未实现而失败（预期）", "log": "evidence/test_before.log"}]
+
+## 判定
+进程是否为不同进程：是（43704 → 46980）
+保存前是否为空：是
+新进程是否读回同一记录：是（PASS）
+下一轮待办是否进入上下文：复跑目标测试与回归测试并记录命令/退出码/代码版本

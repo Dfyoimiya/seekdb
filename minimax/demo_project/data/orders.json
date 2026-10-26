@@ -1,0 +1,53 @@
+{
+  "_note": "示例工程种子数据。note 字段故意包含逗号与双引号，用于验证 CSV 的 RFC4180 转义（REQ-EXP-013）。",
+  "orders": [
+    {
+      "id": "SO-1001",
+      "created_at": "2026-09-01T09:00:00Z",
+      "status": "PAID",
+      "amount": "120.00",
+      "currency": "CNY",
+      "note": ""
+    },
+    {
+      "id": "SO-1002",
+      "created_at": "2026-09-02T10:30:00Z",
+      "status": "SHIPPED",
+      "amount": "88.50",
+      "currency": "CNY",
+      "note": "标准件"
+    },
+    {
+      "id": "SO-1003",
+      "created_at": "2026-09-03T14:15:00Z",
+      "status": "CANCELLED",
+      "amount": "42.00",
+      "currency": "CNY",
+      "note": "Room 12, Building 3"
+    },
+    {
+      "id": "SO-1004",
+      "created_at": "2026-09-04T08:05:00Z",
+      "status": "PAID",
+      "amount": "300.00",
+      "currency": "USD",
+      "note": "USD 结算"
+    },
+    {
+      "id": "SO-1005",
+      "created_at": "2026-09-05T16:45:00Z",
+      "status": "SHIPPED",
+      "amount": "15.75",
+      "currency": "CNY",
+      "note": "补发"
+    },
+    {
+      "id": "SO-1006",
+      "created_at": "2026-09-06T11:20:00Z",
+      "status": "PAID",
+      "amount": "59.90",
+      "currency": "CNY",
+      "note": "客户要求\"加急\""
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+# 数据库参与证据（后端、表行数、最近查询）
+# command: C:\dlcv\python.exe -m sddctx db stats  | exit_code=0
+{
+  "backend": "sqlite",
+  "stats": {
+    "spec_item": 10,
+    "code_symbol": 20,
+    "test_case": 17,
+    "task_state": 1,
+    "import_run": 3
+  },
+  "last_import": {
+    "run_id": "IMP-20261026T235837+0800-specs",
+    "imported_at": "2026-10-26T23:58:37+08:00",
+    "spec_dir": "C:\\Users\\redwood\\OceanBase\\eco-work\\minimax\\powercontext\\minimax\\demo_project\\specs",
+    "project_root": "C:\\Users\\redwood\\OceanBase\\eco-work\\minimax\\powercontext\\minimax\\demo_project",
+    "spec_count": 6,
+    "symbol_count": 15,
+    "test_count": 17,
+    "note": "reproduce: demo_project/specs"
+  }
+}
+
+# command: C:\dlcv\python.exe -m sddctx db log --tail 40  | exit_code=0
+2026-10-26T23:58:43+08:00 [sqlite] import:test_case: rows=0 0.019ms :: INSERT INTO test_case (id, file, nodeid, name, kind, lineno, doc, module, covers, embedding) VALUES (?, ?, ?, 
+2026-10-26T23:58:43+08:00 [sqlite] import:test_case: rows=0 0.023ms :: INSERT INTO test_case (id, file, nodeid, name, kind, lineno, doc, module, covers, embedding) VALUES (?, ?, ?, 
+2026-10-26T23:58:43+08:00 [sqlite] import:test_case: rows=0 0.019ms :: INSERT INTO test_case (id, file, nodeid, name, kind, lineno, doc, module, covers, embedding) VALUES (?, ?, ?, 
+2026-10-26T23:58:43+08:00 [sqlite] import:test_case: rows=0 0.018ms :: INSERT INTO test_case (id, file, nodeid, name, kind, lineno, doc, module, covers, embedding) VALUES (?, ?, ?, 
+2026-10-26T23:58:43+08:00 [sqlite] import:record_run: rows=0 1.698ms :: INSERT INTO import_run (run_id, imported_at, spec_dir, project_root, spec_count, symbol_count, test_count, not
+2026-10-26T23:58:43+08:00 [sqlite] import:stats: rows=1 0.037ms :: SELECT COUNT(*) AS n FROM spec_item
+2026-10-26T23:58:43+08:00 [sqlite] import:stats: rows=1 0.022ms :: SELECT COUNT(*) AS n FROM code_symbol
+2026-10-26T23:58:43+08:00 [sqlite] import:stats: rows=1 0.019ms :: SELECT COUNT(*) AS n FROM test_case
+2026-10-26T23:58:43+08:00 [sqlite] import:stats: rows=1 0.025ms :: SELECT COUNT(*) AS n FROM task_state
+2026-10-26T23:58:43+08:00 [sqlite] import:stats: rows=1 0.031ms :: SELECT COUNT(*) AS n FROM import_run
+2026-10-26T23:58:43+08:00 [sqlite] context:spec_active: rows=5 0.096ms :: SELECT * FROM spec_item WHERE 1 = 1 AND status = ? ORDER BY spec_id, version
+2026-10-26T23:58:43+08:00 [sqlite] context:spec_all: rows=10 0.107ms :: SELECT * FROM spec_item WHERE 1 = 1 ORDER BY spec_id, version
+2026-10-26T23:58:43+08:00 [sqlite] context:code_symbols: rows=20 0.142ms :: SELECT * FROM code_symbol WHERE 1 = 1 ORDER BY file, lineno
+2026-10-26T23:58:43+08:00 [sqlite] context:test_cases: rows=17 0.133ms :: SELECT * FROM test_case WHERE 1 = 1 ORDER BY file, lineno
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.035ms :: SELECT COUNT(*) AS n FROM spec_item
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.025ms :: SELECT COUNT(*) AS n FROM code_symbol
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.025ms :: SELECT COUNT(*) AS n FROM test_case
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.025ms :: SELECT COUNT(*) AS n FROM task_state
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.024ms :: SELECT COUNT(*) AS n FROM import_run
+2026-10-26T23:58:43+08:00 [sqlite] context:spec_recall_like: rows=3 0.155ms :: SELECT id, spec_id, version, title, status, module, source_path, source_line FROM spec_item WHERE status = ? A
+2026-10-26T23:58:43+08:00 [sqlite] import:last_run: rows=3 0.059ms :: SELECT * FROM import_run ORDER BY imported_at DESC
+2026-10-26T23:58:43+08:00 [sqlite] state:load_for_write: rows=0 0.041ms :: SELECT * FROM task_state WHERE task_id = ?
+2026-10-26T23:58:43+08:00 [sqlite] state:save: rows=0 4.099ms :: INSERT INTO task_state (task_id, revision, record, updated, source) VALUES (?, ?, ?, ?, ?) ON CONFLICT(task_id
+2026-10-26T23:58:43+08:00 [sqlite] context:spec_active: rows=5 0.099ms :: SELECT * FROM spec_item WHERE 1 = 1 AND status = ? ORDER BY spec_id, version
+2026-10-26T23:58:43+08:00 [sqlite] context:spec_all: rows=10 0.123ms :: SELECT * FROM spec_item WHERE 1 = 1 ORDER BY spec_id, version
+2026-10-26T23:58:43+08:00 [sqlite] context:code_symbols: rows=20 0.152ms :: SELECT * FROM code_symbol WHERE 1 = 1 ORDER BY file, lineno
+2026-10-26T23:58:43+08:00 [sqlite] context:test_cases: rows=17 0.135ms :: SELECT * FROM test_case WHERE 1 = 1 ORDER BY file, lineno
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.035ms :: SELECT COUNT(*) AS n FROM spec_item
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.03ms :: SELECT COUNT(*) AS n FROM code_symbol
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.036ms :: SELECT COUNT(*) AS n FROM test_case
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.029ms :: SELECT COUNT(*) AS n FROM task_state
+2026-10-26T23:58:43+08:00 [sqlite] context:db_stats: rows=1 0.026ms :: SELECT COUNT(*) AS n FROM import_run
+2026-10-26T23:58:43+08:00 [sqlite] context:spec_recall_like: rows=3 0.162ms :: SELECT id, spec_id, version, title, status, module, source_path, source_line FROM spec_item WHERE status = ? A
+2026-10-26T23:58:43+08:00 [sqlite] import:last_run: rows=3 0.114ms :: SELECT * FROM import_run ORDER BY imported_at DESC
+2026-10-26T23:58:44+08:00 [sqlite] cli:stats: rows=1 0.029ms :: SELECT COUNT(*) AS n FROM spec_item
+2026-10-26T23:58:44+08:00 [sqlite] cli:stats: rows=1 0.033ms :: SELECT COUNT(*) AS n FROM code_symbol
+2026-10-26T23:58:44+08:00 [sqlite] cli:stats: rows=1 0.025ms :: SELECT COUNT(*) AS n FROM test_case
+2026-10-26T23:58:44+08:00 [sqlite] cli:stats: rows=1 0.023ms :: SELECT COUNT(*) AS n FROM task_state
+2026-10-26T23:58:44+08:00 [sqlite] cli:stats: rows=1 0.023ms :: SELECT COUNT(*) AS n FROM import_run
+2026-10-26T23:58:44+08:00 [sqlite] import:last_run: rows=3 0.058ms :: SELECT * FROM import_run ORDER BY imported_at DESC

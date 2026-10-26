@@ -1,0 +1,639 @@
+{
+  "schema": "sddctx/context@1",
+  "generated_at": "2026-10-26T23:58:37+08:00",
+  "process": {
+    "pid": 24564,
+    "python": "3.11.9",
+    "started_at": "2026-10-26T23:58:37+08:00"
+  },
+  "task": {
+    "task_id": "TASK-EXPORT-V2",
+    "title": "# 验证样例任务（对应 SPEC-EXPORT v2）",
+    "description": "# 验证样例任务（对应 SPEC-EXPORT v2）\n\n## 要改什么\n\n`demo_project/app/orders/export.py` 的 `export_orders` 需要按 SPEC-EXPORT v2 收紧行为：\n\n1. **REQ-EXP-011** `status` 参数同时接受单值与多值，多值按 OR 语义筛选；\n2. **REQ-EXP-012** 新增 `amount_min` 金额下限筛选，含等于，用 `Decimal` 比较；\n3. **REQ-EXP-010** 筛选结果为空时也要输出表头行；\n4. **REQ-EXP-013** `note` 等字段含逗号 / 双引号 / 换行时按 RFC4180 转义（内部引号翻倍）。\n\n## 哪些原有行为必须保持\n\n- **列顺序**固定为 `id,created_at,status,amount,currency,note`，不得因加筛选而改变；\n- **单值** `status` 筛选语义与 v1 一致；TSV 输出仍用制表符分隔；\n- 金额输出保留两位小数；\n- 未知 `fmt` 仍显式抛 `ValueError`；\n- `app/orders/report.py` 的按币种汇总口径完全不变（CNY 5 单合计 326.15，USD 1 单合计 300.00）。\n\n## 验收命令\n\n```bash\n# 目标测试：修改前应失败（退出码 1），修改后必须全绿（退出码 0）\npython -m pytest tests/test_export_filters.py -q\n\n# 回归测试：修改前后都必须全绿\npython -m pytest tests/test_export_baseline.py tests/test_store.py tests/test_report.py -q\n```\n\n## 任务 id\n\n`TASK-EXPORT-V2`（脚本里显式传入，保证\"保存进展 → 重启读取\"用的是同一条记录）"
+  },
+  "index": {
+    "import_run": {
+      "run_id": "IMP-20261026T235837+0800-v1",
+      "imported_at": "2026-10-26T23:58:37+08:00",
+      "spec_dir": "C:\\Users\\redwood\\OceanBase\\eco-work\\minimax\\powercontext\\minimax\\demo_project\\specs_history\\v1",
+      "project_root": "C:\\Users\\redwood\\OceanBase\\eco-work\\minimax\\powercontext\\minimax\\demo_project",
+      "spec_count": 4,
+      "symbol_count": 15,
+      "test_count": 17,
+      "note": "reproduce: demo_project/specs_history/v1"
+    },
+    "db": {
+      "backend": "sqlite",
+      "stats": {
+        "spec_item": 4,
+        "code_symbol": 15,
+        "test_case": 17,
+        "task_state": 0,
+        "import_run": 1
+      },
+      "query_log": "evidence/db_query_log.jsonl"
+    }
+  },
+  "retrieval": {
+    "mode": "sql_scalar + sql_like + lexical_tfidf + hashed_vector + module_boost",
+    "task_terms": [
+      "spec",
+      "export",
+      "v2",
+      "demo_project",
+      "app",
+      "orders",
+      "export",
+      "py",
+      "export_orders",
+      "spec",
+      "export",
+      "v2",
+      "req",
+      "exp",
+      "011",
+      "status",
+      "req",
+      "exp",
+      "012",
+      "amount_min",
+      "decimal",
+      "req",
+      "exp",
+      "010",
+      "req",
+      "exp",
+      "013",
+      "note",
+      "rfc4180",
+      "id",
+      "created_at",
+      "status",
+      "amount",
+      "currency",
+      "note",
+      "status",
+      "v1",
+      "tsv",
+      "fmt",
+      "valueerror"
+    ],
+    "recall_sql_rows": 2,
+    "recalled_spec_ids": [
+      "SPEC-EXPORT@1#REQ-EXP-001",
+      "SPEC-EXPORT@1#REQ-EXP-003"
+    ],
+    "selected_modules": [
+      "orders"
+    ]
+  },
+  "specs": {
+    "active": [
+      {
+        "req_id": "REQ-EXP-001",
+        "id": "SPEC-EXPORT@1#REQ-EXP-001",
+        "spec_id": "SPEC-EXPORT",
+        "version": 1,
+        "title": "CSV 列顺序与表头",
+        "statement": "导出的 CSV 固定列顺序 `id,created_at,status,amount,currency,note`；有结果时输出表头行，\n**结果为空时不输出任何内容（含表头）**——v2 将收紧该行为。",
+        "status": "active",
+        "module": "orders",
+        "tags": [
+          "csv",
+          "header",
+          "columns",
+          "表头",
+          "列顺序",
+          "导出",
+          "订单"
+        ],
+        "supersedes": "",
+        "locator": "specs_history/v1/SPEC-EXPORT.md:15",
+        "source_ref": "spec:SPEC-EXPORT@1#REQ-EXP-001",
+        "db_row_id": "SPEC-EXPORT@1#REQ-EXP-001",
+        "score": 2.166855,
+        "score_parts": {
+          "lexical": 3.473043,
+          "vector": 0.207575,
+          "module_boost": 1.0
+        }
+      },
+      {
+        "req_id": "REQ-EXP-003",
+        "id": "SPEC-EXPORT@1#REQ-EXP-003",
+        "spec_id": "SPEC-EXPORT",
+        "version": 1,
+        "title": "备注字段原样输出",
+        "statement": "`note` 字段按原值直接写入输出，不做额外转义（已知问题：含逗号或引号时会破坏 CSV 结构，v2 修正）。",
+        "status": "active",
+        "module": "orders",
+        "tags": [
+          "note",
+          "备注",
+          "输出",
+          "csv",
+          "导出"
+        ],
+        "supersedes": "",
+        "locator": "specs_history/v1/SPEC-EXPORT.md:34",
+        "source_ref": "spec:SPEC-EXPORT@1#REQ-EXP-003",
+        "db_row_id": "SPEC-EXPORT@1#REQ-EXP-003",
+        "score": 0.892755,
+        "score_parts": {
+          "lexical": 1.380038,
+          "vector": 0.161831,
+          "module_boost": 1.0
+        }
+      },
+      {
+        "req_id": "REQ-EXP-002",
+        "id": "SPEC-EXPORT@1#REQ-EXP-002",
+        "spec_id": "SPEC-EXPORT",
+        "version": 1,
+        "title": "状态筛选",
+        "statement": "导出接口的 `status` 参数接受**单个**状态字符串，按其精确匹配筛选；不传表示不筛选。",
+        "status": "active",
+        "module": "orders",
+        "tags": [
+          "status",
+          "状态",
+          "筛选",
+          "导出"
+        ],
+        "supersedes": "",
+        "locator": "specs_history/v1/SPEC-EXPORT.md:25",
+        "source_ref": "spec:SPEC-EXPORT@1#REQ-EXP-002",
+        "db_row_id": "SPEC-EXPORT@1#REQ-EXP-002",
+        "score": 0.733366,
+        "score_parts": {
+          "lexical": 1.123598,
+          "vector": 0.148019,
+          "module_boost": 1.0
+        }
+      },
+      {
+        "req_id": "DEC-001",
+        "id": "DECISIONS@1#DEC-001",
+        "spec_id": "DECISIONS",
+        "version": 1,
+        "title": "用 pandas 实现导出",
+        "statement": "计划用 `pandas.DataFrame.to_csv` 实现导出：列顺序与引号转义由 pandas 处理，开发成本最低。",
+        "status": "active",
+        "module": "orders",
+        "tags": [
+          "pandas",
+          "csv",
+          "实现",
+          "依赖",
+          "导出"
+        ],
+        "supersedes": "",
+        "locator": "specs_history/v1/DECISIONS.md:11",
+        "source_ref": "spec:DECISIONS@1#DEC-001",
+        "db_row_id": "DECISIONS@1#DEC-001",
+        "score": 0.452818,
+        "score_parts": {
+          "lexical": 0.692231,
+          "vector": 0.0937,
+          "module_boost": 1.0
+        }
+      }
+    ],
+    "expired": []
+  },
+  "constraints": [
+    "[REQ-EXP-001] CSV 列顺序与表头：导出的 CSV 固定列顺序 `id,created_at,status,amount,currency,note`；有结果时输出表头行， **结果为空时不输出任何内容（含表头）**——v2 将收紧该行为。",
+    "[REQ-EXP-003] 备注字段原样输出：`note` 字段按原值直接写入输出，不做额外转义（已知问题：含逗号或引号时会破坏 CSV 结构，v2 修正）。",
+    "[REQ-EXP-002] 状态筛选：导出接口的 `status` 参数接受**单个**状态字符串，按其精确匹配筛选；不传表示不筛选。",
+    "[DEC-001] 用 pandas 实现导出：计划用 `pandas.DataFrame.to_csv` 实现导出：列顺序与引号转义由 pandas 处理，开发成本最低。"
+  ],
+  "code": {
+    "primary_file": {
+      "path": "app/orders/export.py",
+      "abs_path": "C:\\Users\\redwood\\OceanBase\\eco-work\\minimax\\powercontext\\minimax\\demo_project\\app\\orders\\export.py",
+      "content": "\"\"\"订单导出：把订单列表写成 CSV / TSV 文本。\n\n规格依据：SPEC-EXPORT **v1**（REQ-EXP-001 / 002 / 003）。\nv2 规格新增的四条约束（REQ-EXP-010/011/012/013）尚未实现，见文件末尾 TODO。\n\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Iterable\n\nfrom .models import Order\n\nCOLUMNS: tuple[str, ...] = (\"id\", \"created_at\", \"status\", \"amount\", \"currency\", \"note\")\n\n\ndef export_orders(\n    orders: Iterable[Order],\n    fmt: str = \"csv\",\n    status: str | None = None,\n    amount_min: object | None = None,\n) -> str:\n    \"\"\"导出订单。\n\n    status: 单值筛选（REQ-EXP-002）。传列表时按\"不等于任何值\"处理——v2 才要求多值 OR。\n    amount_min: 预留参数。v2 规格 REQ-EXP-012 要求\"金额下限、含等于\"，当前版本忽略。\n    \"\"\"\n    if fmt not in {\"csv\", \"tsv\"}:\n        raise ValueError(f\"unsupported fmt: {fmt}\")\n\n    selected = [order for order in orders if status is None or order.status == status]\n    if not selected:\n        # v1 行为：空结果不输出任何内容（表头也不输出）。\n        return \"\"\n\n    if fmt == \"tsv\":\n        lines = [\"\\t\".join(COLUMNS)]\n        lines.extend(\"\\t\".join(_values(order)) for order in selected)\n        return \"\\n\".join(lines) + \"\\n\"\n\n    lines = [\",\".join(COLUMNS)]\n    lines.extend(\",\".join(_values(order)) for order in selected)\n    return \"\\n\".join(lines) + \"\\n\"\n\n\ndef _values(order: Order) -> list[str]:\n    return [\n        order.id,\n        order.created_at,\n        order.status,\n        f\"{order.amount:.2f}\",\n        order.currency,\n        order.note,\n    ]\n\n\n# TODO(v2): 待实现 REQ-EXP-010（表头始终输出）、REQ-EXP-011（status 多值 OR）、\n#           REQ-EXP-012（amount_min 含等于）、REQ-EXP-013（RFC4180 转义）。\n",
+      "bytes": 1800,
+      "sha256": "e2f70490046fc3ad1c0d4e00c999119fb39fce68406d09345708fddeb2b10e1e",
+      "selected_because": "符号检索得分最高",
+      "source_ref": "code:app/orders/export.py"
+    },
+    "files": [
+      {
+        "path": "app/orders/export.py",
+        "module": "orders",
+        "score": 5.16603,
+        "symbols": [
+          {
+            "symbol": "export_orders",
+            "kind": "function",
+            "lineno": 15,
+            "end_lineno": 41,
+            "score": 5.16603,
+            "source_ref": "code:app/orders/export.py:15:export_orders",
+            "db_row_id": "app/orders/export.py:15:export_orders"
+          },
+          {
+            "symbol": "_values",
+            "kind": "function",
+            "lineno": 44,
+            "end_lineno": 52,
+            "score": 0.668122,
+            "source_ref": "code:app/orders/export.py:44:_values",
+            "db_row_id": "app/orders/export.py:44:_values"
+          }
+        ]
+      },
+      {
+        "path": "app/orders/report.py",
+        "module": "orders",
+        "score": 3.402129,
+        "symbols": [
+          {
+            "symbol": "summarize",
+            "kind": "function",
+            "lineno": 15,
+            "end_lineno": 26,
+            "score": 3.402129,
+            "source_ref": "code:app/orders/report.py:15:summarize",
+            "db_row_id": "app/orders/report.py:15:summarize"
+          },
+          {
+            "symbol": "total_amount",
+            "kind": "function",
+            "lineno": 29,
+            "end_lineno": 30,
+            "score": 1.174695,
+            "source_ref": "code:app/orders/report.py:29:total_amount",
+            "db_row_id": "app/orders/report.py:29:total_amount"
+          }
+        ]
+      },
+      {
+        "path": "app/orders/store.py",
+        "module": "orders",
+        "score": 0.619345,
+        "symbols": [
+          {
+            "symbol": "by_status",
+            "kind": "function",
+            "lineno": 30,
+            "end_lineno": 31,
+            "score": 0.619345,
+            "source_ref": "code:app/orders/store.py:30:by_status",
+            "db_row_id": "app/orders/store.py:30:by_status"
+          },
+          {
+            "symbol": "InMemoryOrderStore",
+            "kind": "class",
+            "lineno": 18,
+            "end_lineno": 34,
+            "score": 0.371458,
+            "source_ref": "code:app/orders/store.py:18:InMemoryOrderStore",
+            "db_row_id": "app/orders/store.py:18:InMemoryOrderStore"
+          },
+          {
+            "symbol": "__init__",
+            "kind": "function",
+            "lineno": 21,
+            "end_lineno": 22,
+            "score": 0.196309,
+            "source_ref": "code:app/orders/store.py:21:__init__",
+            "db_row_id": "app/orders/store.py:21:__init__"
+          }
+        ]
+      },
+      {
+        "path": "app/orders/models.py",
+        "module": "orders",
+        "score": 0.202438,
+        "symbols": [
+          {
+            "symbol": "Order",
+            "kind": "class",
+            "lineno": 10,
+            "end_lineno": 37,
+            "score": 0.202438,
+            "source_ref": "code:app/orders/models.py:10:Order",
+            "db_row_id": "app/orders/models.py:10:Order"
+          }
+        ]
+      }
+    ],
+    "covered_paths": []
+  },
+  "tests": {
+    "target": [],
+    "regression": [
+      {
+        "nodeid": "tests/test_export_baseline.py::test_amount_keeps_two_decimals",
+        "file": "tests/test_export_baseline.py",
+        "name": "test_amount_keeps_two_decimals",
+        "kind": "baseline",
+        "lineno": 38,
+        "doc": "REQ-EXP-003：金额输出保留两位小数。",
+        "covers": [
+          "REQ-EXP-001",
+          "REQ-EXP-002"
+        ],
+        "locator": "tests/test_export_baseline.py:38",
+        "source_ref": "test:tests/test_export_baseline.py::test_amount_keeps_two_decimals",
+        "db_row_id": "tests/test_export_baseline.py::test_amount_keeps_two_decimals",
+        "score": 4.233683
+      },
+      {
+        "nodeid": "tests/test_export_baseline.py::test_tsv_format_uses_tabs",
+        "file": "tests/test_export_baseline.py",
+        "name": "test_tsv_format_uses_tabs",
+        "kind": "baseline",
+        "lineno": 31,
+        "doc": "兼容性：TSV 输出仍用制表符分隔，且表头存在。",
+        "covers": [
+          "REQ-EXP-001",
+          "REQ-EXP-002"
+        ],
+        "locator": "tests/test_export_baseline.py:31",
+        "source_ref": "test:tests/test_export_baseline.py::test_tsv_format_uses_tabs",
+        "db_row_id": "tests/test_export_baseline.py::test_tsv_format_uses_tabs",
+        "score": 3.77875
+      },
+      {
+        "nodeid": "tests/test_export_baseline.py::test_header_column_order",
+        "file": "tests/test_export_baseline.py",
+        "name": "test_header_column_order",
+        "kind": "baseline",
+        "lineno": 18,
+        "doc": "REQ-EXP-001：列顺序固定，不得因为加筛选而改变。",
+        "covers": [
+          "REQ-EXP-001",
+          "REQ-EXP-002"
+        ],
+        "locator": "tests/test_export_baseline.py:18",
+        "source_ref": "test:tests/test_export_baseline.py::test_header_column_order",
+        "db_row_id": "tests/test_export_baseline.py::test_header_column_order",
+        "score": 3.763513
+      },
+      {
+        "nodeid": "tests/test_export_baseline.py::test_single_status_filter",
+        "file": "tests/test_export_baseline.py",
+        "name": "test_single_status_filter",
+        "kind": "baseline",
+        "lineno": 24,
+        "doc": "REQ-EXP-002：单值 status 筛选语义不变。",
+        "covers": [
+          "REQ-EXP-001",
+          "REQ-EXP-002"
+        ],
+        "locator": "tests/test_export_baseline.py:24",
+        "source_ref": "test:tests/test_export_baseline.py::test_single_status_filter",
+        "db_row_id": "tests/test_export_baseline.py::test_single_status_filter",
+        "score": 3.06281
+      },
+      {
+        "nodeid": "tests/test_report.py::test_status_breakdown_unchanged",
+        "file": "tests/test_report.py",
+        "name": "test_status_breakdown_unchanged",
+        "kind": "baseline",
+        "lineno": 28,
+        "doc": "回归测试（汇总报表）：导出功能演进**不得**改变汇总口径。",
+        "covers": [
+          "REQ-EXP-001"
+        ],
+        "locator": "tests/test_report.py:28",
+        "source_ref": "test:tests/test_report.py::test_status_breakdown_unchanged",
+        "db_row_id": "tests/test_report.py::test_status_breakdown_unchanged",
+        "score": 1.71039
+      },
+      {
+        "nodeid": "tests/test_report.py::test_usd_bucket_unchanged",
+        "file": "tests/test_report.py",
+        "name": "test_usd_bucket_unchanged",
+        "kind": "baseline",
+        "lineno": 22,
+        "doc": "回归测试（汇总报表）：导出功能演进**不得**改变汇总口径。",
+        "covers": [
+          "REQ-EXP-001"
+        ],
+        "locator": "tests/test_report.py:22",
+        "source_ref": "test:tests/test_report.py::test_usd_bucket_unchanged",
+        "db_row_id": "tests/test_report.py::test_usd_bucket_unchanged",
+        "score": 1.71039
+      },
+      {
+        "nodeid": "tests/test_report.py::test_cny_bucket_unchanged",
+        "file": "tests/test_report.py",
+        "name": "test_cny_bucket_unchanged",
+        "kind": "baseline",
+        "lineno": 16,
+        "doc": "回归测试（汇总报表）：导出功能演进**不得**改变汇总口径。",
+        "covers": [
+          "REQ-EXP-001"
+        ],
+        "locator": "tests/test_report.py:16",
+        "source_ref": "test:tests/test_report.py::test_cny_bucket_unchanged",
+        "db_row_id": "tests/test_report.py::test_cny_bucket_unchanged",
+        "score": 1.70524
+      },
+      {
+        "nodeid": "tests/test_report.py::test_total_amount_helper",
+        "file": "tests/test_report.py",
+        "name": "test_total_amount_helper",
+        "kind": "baseline",
+        "lineno": 35,
+        "doc": "回归测试（汇总报表）：导出功能演进**不得**改变汇总口径。",
+        "covers": [
+          "REQ-EXP-001"
+        ],
+        "locator": "tests/test_report.py:35",
+        "source_ref": "test:tests/test_report.py::test_total_amount_helper",
+        "db_row_id": "tests/test_report.py::test_total_amount_helper",
+        "score": 1.70524
+      }
+    ],
+    "commands": {
+      "target": "",
+      "regression": "python -m pytest tests/test_export_baseline.py tests/test_report.py -q"
+    }
+  },
+  "progress": null,
+  "powercontext": {
+    "backend": null
+  },
+  "next_actions": [
+    "用上下文调用 MiniMax 生成补丁：`python scripts/minimax_apply.py --llm minimax --apply`",
+    "应用补丁后复跑目标测试与回归测试，并记录命令/退出码/代码版本",
+    "保存本次任务进展：`python -m sddctx state-save --file samples/task_state.json`"
+  ],
+  "evidence": {
+    "db_query_log": "evidence/db_query_log.jsonl",
+    "powercontext_calls": "evidence/powercontext_calls.jsonl",
+    "minimax_usage": "evidence/minimax_usage.jsonl"
+  },
+  "sources": [
+    {
+      "type": "spec",
+      "group": "active",
+      "ref": "spec:SPEC-EXPORT@1#REQ-EXP-001",
+      "locator": "specs_history/v1/SPEC-EXPORT.md:15",
+      "db_row_id": "SPEC-EXPORT@1#REQ-EXP-001",
+      "status": "active"
+    },
+    {
+      "type": "spec",
+      "group": "active",
+      "ref": "spec:SPEC-EXPORT@1#REQ-EXP-003",
+      "locator": "specs_history/v1/SPEC-EXPORT.md:34",
+      "db_row_id": "SPEC-EXPORT@1#REQ-EXP-003",
+      "status": "active"
+    },
+    {
+      "type": "spec",
+      "group": "active",
+      "ref": "spec:SPEC-EXPORT@1#REQ-EXP-002",
+      "locator": "specs_history/v1/SPEC-EXPORT.md:25",
+      "db_row_id": "SPEC-EXPORT@1#REQ-EXP-002",
+      "status": "active"
+    },
+    {
+      "type": "spec",
+      "group": "active",
+      "ref": "spec:DECISIONS@1#DEC-001",
+      "locator": "specs_history/v1/DECISIONS.md:11",
+      "db_row_id": "DECISIONS@1#DEC-001",
+      "status": "active"
+    },
+    {
+      "type": "code",
+      "group": "primary",
+      "ref": "code:app/orders/export.py",
+      "locator": "app/orders/export.py",
+      "db_row_id": ""
+    },
+    {
+      "type": "code",
+      "group": "symbol",
+      "ref": "code:app/orders/export.py:15:export_orders",
+      "locator": "app/orders/export.py:15",
+      "db_row_id": "app/orders/export.py:15:export_orders"
+    },
+    {
+      "type": "code",
+      "group": "symbol",
+      "ref": "code:app/orders/export.py:44:_values",
+      "locator": "app/orders/export.py:44",
+      "db_row_id": "app/orders/export.py:44:_values"
+    },
+    {
+      "type": "code",
+      "group": "symbol",
+      "ref": "code:app/orders/report.py:15:summarize",
+      "locator": "app/orders/report.py:15",
+      "db_row_id": "app/orders/report.py:15:summarize"
+    },
+    {
+      "type": "code",
+      "group": "symbol",
+      "ref": "code:app/orders/report.py:29:total_amount",
+      "locator": "app/orders/report.py:29",
+      "db_row_id": "app/orders/report.py:29:total_amount"
+    },
+    {
+      "type": "code",
+      "group": "symbol",
+      "ref": "code:app/orders/store.py:30:by_status",
+      "locator": "app/orders/store.py:30",
+      "db_row_id": "app/orders/store.py:30:by_status"
+    },
+    {
+      "type": "code",
+      "group": "symbol",
+      "ref": "code:app/orders/store.py:18:InMemoryOrderStore",
+      "locator": "app/orders/store.py:18",
+      "db_row_id": "app/orders/store.py:18:InMemoryOrderStore"
+    },
+    {
+      "type": "code",
+      "group": "symbol",
+      "ref": "code:app/orders/store.py:21:__init__",
+      "locator": "app/orders/store.py:21",
+      "db_row_id": "app/orders/store.py:21:__init__"
+    },
+    {
+      "type": "code",
+      "group": "symbol",
+      "ref": "code:app/orders/models.py:10:Order",
+      "locator": "app/orders/models.py:10",
+      "db_row_id": "app/orders/models.py:10:Order"
+    },
+    {
+      "type": "test",
+      "group": "regression",
+      "ref": "test:tests/test_export_baseline.py::test_amount_keeps_two_decimals",
+      "nodeid": "tests/test_export_baseline.py::test_amount_keeps_two_decimals",
+      "locator": "tests/test_export_baseline.py:38",
+      "db_row_id": "tests/test_export_baseline.py::test_amount_keeps_two_decimals"
+    },
+    {
+      "type": "test",
+      "group": "regression",
+      "ref": "test:tests/test_export_baseline.py::test_tsv_format_uses_tabs",
+      "nodeid": "tests/test_export_baseline.py::test_tsv_format_uses_tabs",
+      "locator": "tests/test_export_baseline.py:31",
+      "db_row_id": "tests/test_export_baseline.py::test_tsv_format_uses_tabs"
+    },
+    {
+      "type": "test",
+      "group": "regression",
+      "ref": "test:tests/test_export_baseline.py::test_header_column_order",
+      "nodeid": "tests/test_export_baseline.py::test_header_column_order",
+      "locator": "tests/test_export_baseline.py:18",
+      "db_row_id": "tests/test_export_baseline.py::test_header_column_order"
+    },
+    {
+      "type": "test",
+      "group": "regression",
+      "ref": "test:tests/test_export_baseline.py::test_single_status_filter",
+      "nodeid": "tests/test_export_baseline.py::test_single_status_filter",
+      "locator": "tests/test_export_baseline.py:24",
+      "db_row_id": "tests/test_export_baseline.py::test_single_status_filter"
+    },
+    {
+      "type": "test",
+      "group": "regression",
+      "ref": "test:tests/test_report.py::test_status_breakdown_unchanged",
+      "nodeid": "tests/test_report.py::test_status_breakdown_unchanged",
+      "locator": "tests/test_report.py:28",
+      "db_row_id": "tests/test_report.py::test_status_breakdown_unchanged"
+    },
+    {
+      "type": "test",
+      "group": "regression",
+      "ref": "test:tests/test_report.py::test_usd_bucket_unchanged",
+      "nodeid": "tests/test_report.py::test_usd_bucket_unchanged",
+      "locator": "tests/test_report.py:22",
+      "db_row_id": "tests/test_report.py::test_usd_bucket_unchanged"
+    },
+    {
+      "type": "test",
+      "group": "regression",
+      "ref": "test:tests/test_report.py::test_cny_bucket_unchanged",
+      "nodeid": "tests/test_report.py::test_cny_bucket_unchanged",
+      "locator": "tests/test_report.py:16",
+      "db_row_id": "tests/test_report.py::test_cny_bucket_unchanged"
+    },
+    {
+      "type": "test",
+      "group": "regression",
+      "ref": "test:tests/test_report.py::test_total_amount_helper",
+      "nodeid": "tests/test_report.py::test_total_amount_helper",
+      "locator": "tests/test_report.py:35",
+      "db_row_id": "tests/test_report.py::test_total_amount_helper"
+    },
+    {
+      "type": "db",
+      "group": "query_log",
+      "ref": "db:sqlite",
+      "locator": "evidence/db_query_log.jsonl",
+      "db_row_id": ""
+    }
+  ]
+}

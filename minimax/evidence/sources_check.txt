@@ -1,0 +1,4 @@
+# 核对对象：evidence/context_v2.json
+# 有效规格 5 条 / 失效 4 条 / 目标测试 4 条 / 来源 31 条
+
+[PASS] 所有必需来源均存在，且 sources[] 的 locator 全部指向真实文件/行号/测试函数。

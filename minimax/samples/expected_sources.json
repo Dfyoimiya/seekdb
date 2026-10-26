@@ -1,0 +1,27 @@
+{
+  "_comment": "验证样例的硬性要求：这些来源必须出现在 evidence/context_v2.json 中（措辞/顺序不限，题面允许）。",
+  "must_include": {
+    "specs": [
+      "SPEC-EXPORT@2#REQ-EXP-010",
+      "SPEC-EXPORT@2#REQ-EXP-011",
+      "SPEC-EXPORT@2#REQ-EXP-012",
+      "SPEC-EXPORT@2#REQ-EXP-013",
+      "DECISIONS@2#DEC-002"
+    ],
+    "expired": [
+      "SPEC-EXPORT@1#REQ-EXP-001",
+      "SPEC-EXPORT@1#REQ-EXP-002",
+      "SPEC-EXPORT@1#REQ-EXP-003",
+      "DECISIONS@1#DEC-001"
+    ],
+    "tests_target": [
+      "tests/test_export_filters.py::test_status_multi_value_or",
+      "tests/test_export_filters.py::test_amount_min_is_inclusive",
+      "tests/test_export_filters.py::test_empty_result_still_has_header",
+      "tests/test_export_filters.py::test_note_is_rfc4180_quoted"
+    ],
+    "code": [
+      "app/orders/export.py"
+    ]
+  }
+}

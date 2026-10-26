@@ -1,0 +1,12 @@
+# 运行期产物（可由 scripts/reproduce.py 重新生成，不提交）
+build/
+.state/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 证据文件是提交物（evidence/*.json / *.log / *.txt），但查询日志会持续追加，
+# 保留仓库中的快照即可；重跑时会覆盖。
+# evidence/db_query_log.jsonl
+# evidence/powercontext_calls.jsonl
+# evidence/minimax_usage.jsonl
