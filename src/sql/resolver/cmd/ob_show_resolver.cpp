@@ -20,6 +20,8 @@
 #include "sql/resolver/ob_resolver_utils.h"
 #include "sql/resolver/cmd/ob_show_table_status_sql.h"
 #include "sql/printer/ob_schema_printer.h"
+#include "share/inner_table/ob_inner_table_schema.h"
+#include "share/schema/ob_schema_utils.h"
 
 using namespace oceanbase::common;
 using namespace oceanbase::share;
@@ -150,7 +152,8 @@ int ObShowResolver::resolve(const ParseNode &parse_tree)
             && OB_UNLIKELY(parse_tree.type_ != T_SHOW_ENGINE)
             && OB_UNLIKELY(parse_tree.type_ != T_SHOW_OPEN_TABLES)
             && OB_UNLIKELY(parse_tree.type_ != T_SHOW_CREATE_USER)
-            && OB_UNLIKELY(parse_tree.type_ != T_SHOW_CHECK_TABLE)) {
+            && OB_UNLIKELY(parse_tree.type_ != T_SHOW_CHECK_TABLE)
+            && OB_UNLIKELY(parse_tree.type_ != T_SHOW_AI_COLUMNS)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
     real_id = 1;
@@ -650,6 +653,41 @@ int ObShowResolver::resolve(const ParseNode &parse_tree)
                 GEN_SQL_STEP_1(ObShowSqlSet::SHOW_INDEXES);
                 GEN_SQL_STEP_2(ObShowSqlSet::SHOW_INDEXES, OB_SYS_DATABASE_NAME, OB_ALL_VIRTUAL_TABLE_INDEX_TNAME, show_table_id);
               }
+            }
+          }
+        }();
+        break;
+      }
+      case T_SHOW_AI_COLUMNS: {
+        [&] {
+          if (OB_UNLIKELY(parse_tree.num_child_ != 3 || NULL == parse_tree.children_)) {
+            ret = OB_ERR_UNEXPECTED;
+          } else {
+            ObString show_db_name;
+            uint64_t show_db_id = OB_INVALID_ID;
+            ObString show_table_name;
+            uint64_t show_table_id = OB_INVALID_ID;
+            bool is_view = false;
+            show_resv_ctx.condition_node_ = parse_tree.children_[2];
+            show_resv_ctx.stmt_type_ = stmt::T_SHOW_AI_COLUMNS;
+            if (OB_FAIL(resolve_show_from_table(parse_tree.children_[0], parse_tree.children_[1],
+                                                database_name.empty(), T_SHOW_AI_COLUMNS, real_id,
+                                                show_db_name, show_db_id, show_table_name,
+                                                show_table_id, is_view))) {
+            } else {
+              // SHOW AI COLUMNS is read-only metadata (same privilege level as SHOW
+              // COLUMNS: no dedicated privilege check is performed here; the rewritten
+              // SELECT over oceanbase.__all_ai_column is resolved with the normal
+              // session privileges).
+            }
+            if (OB_SUCC(ret)) {
+              // oceanbase.__all_ai_column stores the extracted (tenant-stripped) table id in
+              // order to be joinable with __all_table / __all_column.
+              const uint64_t extracted_table_id =
+                  ObSchemaUtils::get_extract_schema_id(show_table_id);
+              GEN_SQL_STEP_1(ObShowSqlSet::SHOW_AI_COLUMNS);
+              GEN_SQL_STEP_2(ObShowSqlSet::SHOW_AI_COLUMNS, OB_SYS_DATABASE_NAME,
+                             OB_SYS_DATABASE_NAME, OB_ALL_AI_COLUMN_TNAME, extracted_table_id);
             }
           }
         }();
@@ -1506,7 +1544,8 @@ int ObShowResolver::process_select_type(ObSelectStmt *select_stmt,
              //|| stmt_type == stmt::T_SHOW_PRIVILEGES
              || stmt_type == stmt::T_SHOW_PROCESSLIST
              || stmt_type == stmt::T_SHOW_WARNINGS
-             || stmt_type == stmt::T_SHOW_CREATE_USER) {
+             || stmt_type == stmt::T_SHOW_CREATE_USER
+             || stmt_type == stmt::T_SHOW_AI_COLUMNS) {
     select_stmt->set_select_type(NOT_AFFECT_FOUND_ROWS);
   } else {
     select_stmt->set_select_type(AFFECT_FOUND_ROWS);
@@ -1812,6 +1851,7 @@ int ObShowResolver::resolve_like_or_where_clause(ObShowResolverContext &ctx)
                  && parse_tree->type_ != T_SHOW_STATUS
                  && parse_tree->type_ != T_SHOW_PROCEDURE_STATUS
                  && parse_tree->type_ != T_SHOW_FUNCTION_STATUS
+                 && parse_tree->type_ != T_SHOW_AI_COLUMNS
                  && parse_tree->type_ != T_SHOW_TRIGGERS)) {
     // do nothing
   } else {
@@ -2616,6 +2656,21 @@ DEFINE_SHOW_CLAUSE_SET(SHOW_RECYCLEBIN,
                        "SELECT OBJECT_NAME, ORIGINAL_NAME, case TYPE when 1 then 'TABLE' when 2 then 'INDEX' when 3 then 'VIEW' when 4 then 'DATABASE' when 5 then 'AUX_VP' when 6 then 'TRIGGER' else 'INVALID' end as TYPE, gmt_create as CREATETIME FROM %s.%s WHERE TYPE != 7 AND TYPE != 8 AND TYPE != 9",
                        R"(SELECT "OBJECT_NAME", "ORIGINAL_NAME", CASE "TYPE" WHEN 1 THEN 'TABLE' WHEN 2 THEN 'INDEX' WHEN 3 THEN 'VIEW' WHEN 4 THEN 'DATABASE' when 5 then 'AUX_VP' when 6 then 'TRIGGER' ELSE 'INVALID' END AS "TYPE", "GMT_CREATE" AS "CREATETIME" FROM %s.%s WHERE TYPE != 7 AND TYPE != 8 AND TYPE != 9)",
                        NULL);
+DEFINE_SHOW_CLAUSE_SET(SHOW_AI_COLUMNS,
+                       // Outer SELECT must reference the columns exposed by the derived table
+                       // built by GEN_SQL_STEP_2 (gen_from_str wraps the subquery as
+                       // "FROM (<subquery>) subquery_alias"), so use bare column names here.
+                       "SELECT column_name AS `Column_name`, normalized_expr AS `Expression`, "
+                       "sync_mode AS `Sync_mode`, max_retries AS `Max_retries`, "
+                       "pending_tasks AS `Pending_tasks` ",
+                       "SELECT c.column_name AS column_name, "
+                       "c.normalized_expr AS normalized_expr, c.sync_mode AS sync_mode, "
+                       "c.max_retries AS max_retries, "
+                       "(SELECT count(*) FROM %s.__all_ai_column_task t "
+                       " WHERE t.table_id = c.table_id AND t.column_id = c.column_id) AS pending_tasks "
+                       "FROM %s.%s c WHERE c.table_id = %ld ORDER BY c.column_id",
+                       NULL,
+                       "column_name");
 DEFINE_SHOW_CLAUSE_SET(SHOW_CREATE_USER,
                        NULL,
                        "SELECT \"%.*s\" AS `CREATE USER for %.*s@%.*s` FROM DUAL",

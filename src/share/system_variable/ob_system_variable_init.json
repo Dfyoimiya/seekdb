@@ -10988,5 +10988,18 @@
     "info_cn": "控制是否允许使用 FILE_SCAN、FILE_LIST 和 FILE_SCHEMA 访问本地文件",
     "background_cn": "本地文件访问能力默认关闭，启用后仍受 secure_file_priv 限制",
     "ref_url": ""
+  },
+  "ai_column_strict_read": {
+    "id": 10755,
+    "name": "ai_column_strict_read",
+    "default_value": "0",
+    "base_value": "0",
+    "data_type": "bool",
+    "info": "If enabled, any statement referencing an AI column fails when some row of that AI column is not READY.",
+    "flags": "SESSION",
+    "publish_version": "1.0.0.0",
+    "info_cn": "开启后，引用 AI 列的语句在该 AI 列存在未 READY 的行时直接报错",
+    "background_cn": "",
+    "ref_url": ""
   }
 }

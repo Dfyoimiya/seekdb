@@ -22,6 +22,11 @@
 #include "share/ob_truncated_string.h"
 #include "sql/code_generator/ob_static_engine_cg.h"
 #include "sql/monitor/ob_sql_plan.h"
+#include "sql/resolver/dml/ob_dml_stmt.h"
+#include "sql/resolver/dml/ob_select_stmt.h"
+#include "sql/resolver/dml/ob_update_stmt.h"
+#include "sql/resolver/expr/ob_raw_expr_util.h"
+#include "sql/resolver/expr/ob_raw_expr.h"
 
 namespace oceanbase
 {
@@ -132,6 +137,7 @@ void ObPhysicalPlan::reset()
   autoinc_params_.reset();
   stmt_need_privs_.reset();
   vars_.reset();
+  reset_ai_column_refs();
   sql_expression_factory_.destroy();
   expr_op_factory_.destroy();
   literal_stmt_type_ = stmt::T_NONE;
@@ -623,6 +629,8 @@ OB_SERIALIZE_MEMBER(ObPhysicalPlan,
                     location_type_,
                     use_px_,
                     vars_,
+                    ai_column_table_ids_,
+                    ai_column_column_ids_,
                     px_dop_,
                     has_nested_sql_,
                     use_pdml_,
@@ -650,6 +658,213 @@ OB_SERIALIZE_MEMBER(ObPhysicalPlan,
                     data_complement_gen_doc_id_,
                     px_parallel_rule_,
                     px_worker_share_plan_enabled_);
+
+// ======== AI COLUMN strict read (task-11) ========
+int ObPhysicalPlan::add_ai_column_ref(const uint64_t table_id, const uint64_t column_id)
+{
+  int ret = OB_SUCCESS;
+  bool exists = false;
+  if (OB_INVALID_ID == table_id || OB_INVALID_ID == column_id) {
+    // Generated / merged columns may not have a real id; they can never be AI columns.
+  } else {
+    for (int64_t i = 0; !exists && i < ai_column_table_ids_.count(); ++i) {
+      if (ai_column_table_ids_.at(i) == table_id && ai_column_column_ids_.at(i) == column_id) {
+        exists = true;
+      }
+    }
+    if (!exists) {
+      if (OB_FAIL(ai_column_table_ids_.push_back(table_id))) {
+      } else if (OB_FAIL(ai_column_column_ids_.push_back(column_id))) {
+        // keep both arrays consistent
+        ai_column_table_ids_.pop_back();
+      }
+    }
+  }
+  return ret;
+}
+
+int ObPhysicalPlan::get_ai_column_ref(const int64_t idx,
+                                      uint64_t &table_id,
+                                      uint64_t &column_id) const
+{
+  int ret = OB_SUCCESS;
+  if (OB_UNLIKELY(idx < 0 || idx >= ai_column_table_ids_.count()
+                  || ai_column_table_ids_.count() != ai_column_column_ids_.count())) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid ai column ref index", K(ret), K(idx), K(ai_column_table_ids_.count()));
+  } else {
+    table_id = ai_column_table_ids_.at(idx);
+    column_id = ai_column_column_ids_.at(idx);
+  }
+  return ret;
+}
+
+namespace {
+
+// Strict read covers only columns a statement actually READS: filter/join/order/limit
+// expressions and assignment value expressions. Engine-generated invalidation
+// assignments (result = NULL, hidden state/request/spec) are write targets and are
+// intentionally NOT collected, otherwise a plain
+// `UPDATE t SET content = ...` would fail strict read while any AI row is unfinished.
+// SELECT keeps the full column-ref set (it has no generated write targets); UPDATE,
+// DELETE and INSERT are scanned from their explicit read positions only.
+int append_read_positions(const ObDMLStmt &stmt, common::ObIArray<ObRawExpr *> &read_exprs)
+{
+  int ret = OB_SUCCESS;
+  const common::ObIArray<ObRawExpr *> &condition_exprs = stmt.get_condition_exprs();
+  for (int64_t i = 0; OB_SUCC(ret) && i < condition_exprs.count(); ++i) {
+    if (OB_FAIL(read_exprs.push_back(condition_exprs.at(i)))) {
+      LOG_WARN("failed to push condition expr", KR(ret));
+    }
+  }
+  const common::ObIArray<OrderItem> &order_items = stmt.get_order_items();
+  for (int64_t i = 0; OB_SUCC(ret) && i < order_items.count(); ++i) {
+    if (OB_FAIL(read_exprs.push_back(order_items.at(i).expr_))) {
+      LOG_WARN("failed to push order expr", KR(ret));
+    }
+  }
+  if (OB_SUCC(ret) && OB_NOT_NULL(stmt.get_limit_expr())
+      && OB_FAIL(read_exprs.push_back(stmt.get_limit_expr()))) {
+    LOG_WARN("failed to push limit expr", KR(ret));
+  }
+  if (OB_SUCC(ret) && OB_NOT_NULL(stmt.get_offset_expr())
+      && OB_FAIL(read_exprs.push_back(stmt.get_offset_expr()))) {
+    LOG_WARN("failed to push offset expr", KR(ret));
+  }
+  const common::ObIArray<JoinedTable *> &joined_tables = stmt.get_joined_tables();
+  for (int64_t i = 0; OB_SUCC(ret) && i < joined_tables.count(); ++i) {
+    const JoinedTable *joined_table = joined_tables.at(i);
+    if (OB_ISNULL(joined_table)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("null joined table", KR(ret), K(i));
+    } else {
+      const common::ObIArray<ObRawExpr *> &join_conditions = joined_table->get_join_conditions();
+      for (int64_t j = 0; OB_SUCC(ret) && j < join_conditions.count(); ++j) {
+        if (OB_FAIL(read_exprs.push_back(join_conditions.at(j)))) {
+          LOG_WARN("failed to push join condition", KR(ret));
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+}  // namespace
+
+int ObPhysicalPlan::collect_ai_column_refs_recursive_(const ObDMLStmt &stmt)
+{
+  int ret = OB_SUCCESS;
+  common::ObSEArray<ObRawExpr *, 16> read_exprs;
+  bool read_positions_only = false;
+  if (stmt::T_UPDATE == stmt.get_stmt_type() || stmt::T_DELETE == stmt.get_stmt_type()) {
+    read_positions_only = true;
+    if (OB_FAIL(append_read_positions(stmt, read_exprs))) {
+      LOG_WARN("failed to collect read positions", KR(ret));
+    } else if (stmt::T_UPDATE == stmt.get_stmt_type()) {
+      const ObUpdateStmt &update_stmt = static_cast<const ObUpdateStmt &>(stmt);
+      common::ObSEArray<ObRawExpr *, 8> value_exprs;
+      if (OB_FAIL(update_stmt.get_assignments_exprs(value_exprs))) {
+        LOG_WARN("failed to get update assignment value exprs", KR(ret));
+      }
+      for (int64_t i = 0; OB_SUCC(ret) && i < value_exprs.count(); ++i) {
+        if (OB_FAIL(read_exprs.push_back(value_exprs.at(i)))) {
+          LOG_WARN("failed to push assignment value expr", KR(ret));
+        }
+      }
+    }
+  } else if (stmt::T_INSERT == stmt.get_stmt_type()) {
+    // INSERT ... VALUES does not read table columns; INSERT ... SELECT is covered by
+    // the child-statement recursion below.
+    read_positions_only = true;
+  }
+  if (OB_FAIL(ret)) {
+  } else if (!read_positions_only) {
+    common::ObSEArray<ObColumnRefRawExpr *, 8> column_exprs;
+    if (OB_FAIL(stmt.get_column_exprs(column_exprs))) {
+      LOG_WARN("failed to get stmt column exprs", KR(ret));
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < column_exprs.count(); ++i) {
+      const ObColumnRefRawExpr *column_expr = column_exprs.at(i);
+      uint64_t gen_table_id = OB_INVALID_ID;
+      uint64_t column_id = OB_INVALID_ID;
+      if (OB_ISNULL(column_expr)) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("null column expr", KR(ret), K(i));
+      } else if (OB_INVALID_ID == (gen_table_id = column_expr->get_table_id())) {
+        // pseudo / generated expression, cannot be an AI result column
+      } else {
+        column_id = column_expr->get_column_id();
+        const TableItem *table_item = NULL;
+        if (NULL != (table_item = stmt.get_table_item_by_id(gen_table_id))
+            && table_item->is_basic_table()) {
+          const uint64_t schema_table_id = (OB_INVALID_ID != table_item->ref_id_)
+                                               ? table_item->ref_id_
+                                               : gen_table_id;
+          if (OB_FAIL(add_ai_column_ref(schema_table_id, column_id))) {
+            LOG_WARN("failed to add ai column ref", KR(ret));
+          }
+        }
+      }
+    }
+  } else if (read_exprs.count() > 0) {
+    common::ObSEArray<ObRawExpr *, 16> column_exprs;
+    if (OB_FAIL(ObRawExprUtils::extract_column_exprs(read_exprs, column_exprs))) {
+      LOG_WARN("failed to extract read column exprs", KR(ret));
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < column_exprs.count(); ++i) {
+      const ObColumnRefRawExpr *column_expr =
+          static_cast<const ObColumnRefRawExpr *>(column_exprs.at(i));
+      uint64_t gen_table_id = OB_INVALID_ID;
+      uint64_t column_id = OB_INVALID_ID;
+      if (OB_ISNULL(column_expr)) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("null read column expr", KR(ret), K(i));
+      } else if (OB_INVALID_ID == (gen_table_id = column_expr->get_table_id())) {
+        // pseudo / generated expression, cannot be an AI result column
+      } else {
+        column_id = column_expr->get_column_id();
+        const TableItem *table_item = NULL;
+        if (NULL != (table_item = stmt.get_table_item_by_id(gen_table_id))
+            && table_item->is_basic_table()) {
+          const uint64_t schema_table_id = (OB_INVALID_ID != table_item->ref_id_)
+                                               ? table_item->ref_id_
+                                               : gen_table_id;
+          if (OB_FAIL(add_ai_column_ref(schema_table_id, column_id))) {
+            LOG_WARN("failed to add ai column ref", KR(ret));
+          }
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    common::ObSEArray<ObSelectStmt *, 4> child_stmts;
+    if (OB_FAIL(stmt.get_child_stmts(child_stmts))) {
+      LOG_WARN("failed to get child stmts", KR(ret));
+    } else {
+      for (int64_t i = 0; OB_SUCC(ret) && i < child_stmts.count(); ++i) {
+        const ObDMLStmt *child_stmt = child_stmts.at(i);
+        if (OB_ISNULL(child_stmt)) {
+          ret = OB_ERR_UNEXPECTED;
+          LOG_WARN("null child stmt", KR(ret), K(i));
+        } else if (OB_FAIL(collect_ai_column_refs_recursive_(*child_stmt))) {
+          LOG_WARN("failed to collect child stmt ai column refs", KR(ret));
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+int ObPhysicalPlan::collect_ai_column_refs(const ObDMLStmt &stmt)
+{
+  int ret = OB_SUCCESS;
+  reset_ai_column_refs();
+  if (OB_FAIL(collect_ai_column_refs_recursive_(stmt))) {
+    reset_ai_column_refs();
+    LOG_WARN("failed to collect ai column refs", K(ret));
+  }
+  return ret;
+}
 
 int ObPhysicalPlan::set_table_locations(const ObTablePartitionInfoArray &infos,
                                         ObSchemaGetterGuard &schema_guard)

@@ -31,6 +31,11 @@
 #include "query/ddl/ob_dynamic_partition_policy.h"
 #include "share/rc/ob_server_runtime.h"
 #include "share/schema/ob_table_schema.h"
+#include "share/schema/ai_column_schema.h"
+#include "share/schema/ob_ai_model_mgr.h"
+#include "share/ai_service/ob_ai_model_info.h"
+#include "query/api/query/vector/ob_vector_index_util.h"
+#include "sql/printer/ob_raw_expr_printer.h"
 #include "sql/engine/expr/ob_obj_cast_runtime.h"
 
 namespace oceanbase
@@ -1969,6 +1974,368 @@ int ObDDLResolver::resolve_column_definition(ObColumnSchemaV2 &column,
   return ret;
 }
 
+// Flatten the `ai_column_options` parse tree into (name, value) pair nodes.
+// Grammar: list is T_LINK_NODE(left_list, pair); pair is T_LINK_NODE(name, value).
+static int collect_ai_column_option_pairs(ParseNode *node, ObIArray<ParseNode *> &pairs)
+{
+  int ret = OB_SUCCESS;
+  if (OB_ISNULL(node)) {
+    // WITH clause omitted, nothing to do
+  } else if (OB_UNLIKELY(T_LINK_NODE != node->type_ || 2 != node->num_child_
+                         || OB_ISNULL(node->children_))) {
+    ret = OB_ERR_UNEXPECTED;
+    SQL_RESV_LOG(WARN, "invalid ai column option parse tree", KR(ret), K(node->type_));
+  } else if (OB_NOT_NULL(node->children_[0]) && T_LINK_NODE != node->children_[0]->type_) {
+    // leaf pair: (option name, option value)
+    if (OB_FAIL(pairs.push_back(node))) {
+    }
+  } else if (OB_FAIL(collect_ai_column_option_pairs(node->children_[0], pairs))) {
+  } else if (OB_FAIL(collect_ai_column_option_pairs(node->children_[1], pairs))) {
+  }
+  return ret;
+}
+
+// Resolves one `AI COLUMN (expr) [WITH (options)]` column attribute.
+//
+// Responsibilities (task-8 / design §5.2):
+//   - parse the AI expression text with build_generated_column_expr(..., DISABLE_CHECK);
+//   - require a single top-level AI_COMPLETE / AI_EMBED call with legal arg count/types;
+//   - verify the referenced model exists and its type matches the AI function;
+//   - verify AI_EMBED target is VECTOR(n) and the optional 3rd dim argument equals n;
+//   - validate WITH options (sync_mode='async', max_retries) and the target type allowlist;
+//   - reject dependencies on AI result/hidden columns (OB_NOT_SUPPORTED -> 0A000/1235);
+//   - build an ObAiColumnSchema (normalized_expr/type_prompt/content_expr_sql/deps/...) and
+//     attach it to the table schema under construction.
+//
+// The 3 hidden sibling columns and the __all_ai_column catalog rows are generated later on
+// the RS side, once the result column id / table id are final (see ObDDLOperator::create_table
+// and ObDDLService::add_new_column_to_table_schema). Therefore the ids of the temporary
+// ObAiColumnSchema are allowed to be unassigned here (0 instead of OB_INVALID_ID, because
+// ObTableSchema::add_ai_column() validity-checks the definition); the RS side overwrites them.
+int ObDDLResolver::resolve_ai_column_attribute(share::schema::ObColumnSchemaV2 &column,
+                                               ParseNode *attr_node)
+{
+  int ret = OB_SUCCESS;
+  ObTableSchema *ai_schema = NULL;         // the table schema owning the AI column definition
+  const ObTableSchema *dep_schema = NULL;  // schema used to resolve the AI expression
+  const ObAiColumnSchema *old_ai_column = NULL;
+  ObRawExpr *ai_expr = NULL;
+  ObSEArray<ObQualifiedName, 4> column_names;
+  ObSEArray<uint64_t, 4> dependency_column_ids;
+  ObString expr_str;
+  ObString model_name;
+  ObString normalized_expr;
+  ObString content_expr_sql;
+  ObString type_prompt;
+  ObString config_json;
+  int64_t param_num = 0;
+  int64_t max_retries = 0;
+  bool is_complete = false;
+  bool has_sync_mode = false;
+  bool has_max_retries = false;
+  if (OB_ISNULL(attr_node) || OB_ISNULL(allocator_) || OB_ISNULL(session_info_)
+      || OB_ISNULL(schema_checker_) || OB_ISNULL(schema_checker_->get_schema_guard())) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_UNLIKELY(2 != attr_node->num_child_ || OB_ISNULL(attr_node->children_)
+                         || OB_ISNULL(attr_node->children_[0]))) {
+    ret = OB_ERR_UNEXPECTED;
+    SQL_RESV_LOG(WARN, "invalid ai column attribute parse tree", KR(ret), K(attr_node));
+  } else if (stmt::T_CREATE_TABLE == stmt_->get_stmt_type()) {
+    ai_schema = &static_cast<ObCreateTableStmt *>(stmt_)->get_create_table_arg().schema_;
+    dep_schema = ai_schema;
+  } else if (stmt::T_ALTER_TABLE == stmt_->get_stmt_type()) {
+    ObAlterTableStmt *alter_table_stmt = static_cast<ObAlterTableStmt *>(stmt_);
+    ai_schema = &alter_table_stmt->get_alter_table_arg().alter_table_schema_;
+    const uint64_t table_id = ai_schema->get_table_id();
+    if (OB_UNLIKELY(OB_INVALID_ID == table_id)) {
+      ret = OB_ERR_UNEXPECTED;
+      SQL_RESV_LOG(WARN, "alter table id is not resolved before ai column attribute", KR(ret));
+    } else if (OB_FAIL(schema_checker_->get_table_schema(table_id, dep_schema))) {
+    } else if (OB_ISNULL(dep_schema)) {
+      ret = OB_ERR_UNEXPECTED;
+    }
+  } else {
+    ret = OB_ERR_UNEXPECTED;
+  }
+
+  // Reject a second AI COLUMN attribute on the same column and remember the previous
+  // definition (ALTER ... MODIFY) so hidden ids and the definition version are preserved.
+  if (OB_SUCC(ret)) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < ai_schema->get_ai_column_count(); ++i) {
+      if (0 == ai_schema->get_ai_columns().at(i).get_column_name().compare(column.get_column_name_str())) {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "define AI COLUMN on the same column more than once");
+        SQL_RESV_LOG(WARN, "duplicated ai column definition", KR(ret), K(column.get_column_name_str()));
+      }
+    }
+    if (OB_SUCC(ret) && OB_NOT_NULL(dep_schema) && dep_schema != ai_schema) {
+      for (int64_t i = 0; OB_SUCC(ret) && i < dep_schema->get_ai_column_count(); ++i) {
+        if (0 == dep_schema->get_ai_columns().at(i).get_column_name().compare(column.get_column_name_str())) {
+          old_ai_column = &dep_schema->get_ai_columns().at(i);
+          break;
+        }
+      }
+    }
+  }
+
+  // Resolve the AI expression text. AI functions are marked NOT_VALID_FOR_GENERATED_COL,
+  // hence DISABLE_CHECK, and are only legal as the single top-level call of the definition.
+  if (OB_SUCC(ret)) {
+    expr_str.assign_ptr(attr_node->str_value_, static_cast<int32_t>(attr_node->str_len_));
+    if (OB_UNLIKELY(expr_str.empty())) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      ObRawExprFactory expr_factory(*allocator_);
+      if (OB_FAIL(ObRawExprUtils::build_generated_column_expr(expr_str,
+                                                              expr_factory,
+                                                              *session_info_,
+                                                              ai_expr,
+                                                              column_names,
+                                                              dep_schema,
+                                                              NULL,
+                                                              schema_checker_,
+                                                              ObResolverUtils::DISABLE_CHECK))) {
+        SQL_RESV_LOG(WARN, "failed to build ai column expression", KR(ret), K(expr_str));
+      } else if (OB_ISNULL(ai_expr)) {
+        ret = OB_ERR_UNEXPECTED;
+      } else if (T_FUN_SYS_AI_COMPLETE == ai_expr->get_expr_type()) {
+        is_complete = true;
+      } else if (T_FUN_SYS_AI_EMBED == ai_expr->get_expr_type()) {
+        is_complete = false;
+      } else {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "AI COLUMN expression must be AI_COMPLETE or AI_EMBED");
+        SQL_RESV_LOG(WARN, "unsupported ai column expression", KR(ret), KPC(ai_expr));
+      }
+    }
+  }
+
+  // Validate function arity and the model argument.
+  if (OB_SUCC(ret)) {
+    const char *func_name = is_complete ? "AI_COMPLETE" : "AI_EMBED";
+    param_num = ai_expr->get_param_count();
+    if (OB_UNLIKELY(param_num < 2 || param_num > 3)) {
+      ret = OB_ERR_PARAM_SIZE;
+      LOG_USER_ERROR(OB_ERR_PARAM_SIZE, static_cast<int32_t>(strlen(func_name)), func_name);
+    } else {
+      ObRawExpr *model_expr = ai_expr->get_param_expr(0);
+      const ObAiModelSchema *ai_model_schema = NULL;
+      if (OB_ISNULL(model_expr) || !model_expr->is_const_raw_expr()
+          || model_expr->is_param_expr()) {
+        ret = OB_INVALID_ARGUMENT;
+        LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai column model name must be a string constant");
+      } else if (OB_FAIL(static_cast<ObConstRawExpr *>(model_expr)->get_value().get_string(model_name))) {
+      } else if (OB_UNLIKELY(model_name.empty())) {
+        ret = OB_INVALID_ARGUMENT;
+        LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai column model name is empty");
+      } else if (OB_FAIL(schema_checker_->get_schema_guard()->get_ai_model_schema(model_name, ai_model_schema))) {
+      } else if (OB_ISNULL(ai_model_schema)) {
+        ret = OB_INVALID_ARGUMENT;
+        LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_function, ai model not found, please check if the model exists");
+      } else if (is_complete && share::EndpointType::COMPLETION != ai_model_schema->get_type()) {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "AI_COMPLETE requires a completion model");
+      } else if (!is_complete && share::EndpointType::DENSE_EMBEDDING != ai_model_schema->get_type()) {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "AI_EMBED requires a dense_embedding model");
+      }
+    }
+  }
+
+  // Validate WITH options and the target SQL type of the result column.
+  int64_t target_dim = 0;
+  if (OB_SUCC(ret)) {
+    ObSEArray<ParseNode *, 4> option_pairs;
+    if (OB_FAIL(collect_ai_column_option_pairs(attr_node->children_[1], option_pairs))) {
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < option_pairs.count(); ++i) {
+      ParseNode *pair = option_pairs.at(i);
+      ParseNode *name_node = pair->children_[0];
+      ParseNode *value_node = pair->children_[1];
+      if (OB_ISNULL(name_node) || OB_ISNULL(value_node)) {
+        ret = OB_ERR_UNEXPECTED;
+      } else if (0 == ObString(name_node->str_len_, name_node->str_value_).case_compare("sync_mode")) {
+        has_sync_mode = true;
+        if (T_VARCHAR != value_node->type_ && T_IDENT != value_node->type_) {
+          ret = OB_INVALID_ARGUMENT;
+          LOG_USER_ERROR(OB_INVALID_ARGUMENT, "sync_mode of AI COLUMN must be a string");
+        } else if (0 != ObString(value_node->str_len_, value_node->str_value_).case_compare("async")) {
+          ret = OB_NOT_SUPPORTED;
+          LOG_USER_ERROR(OB_NOT_SUPPORTED, "only async sync mode is supported for AI COLUMN");
+        }
+      } else if (0 == ObString(name_node->str_len_, name_node->str_value_).case_compare("max_retries")) {
+        has_max_retries = true;
+        if (T_NUMBER != value_node->type_ && T_INT != value_node->type_) {
+          ret = OB_INVALID_ARGUMENT;
+          LOG_USER_ERROR(OB_INVALID_ARGUMENT, "max_retries of AI COLUMN must be an integer");
+        } else if (value_node->value_ < 0
+                   || value_node->value_ > ObAiColumnSchema::MAX_RETRIES_LIMIT) {
+          ret = OB_INVALID_ARGUMENT;
+          LOG_USER_ERROR(OB_INVALID_ARGUMENT, "max_retries of AI COLUMN is out of range");
+        } else {
+          max_retries = value_node->value_;
+        }
+      } else {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "unknown AI COLUMN option");
+        SQL_RESV_LOG(WARN, "unknown ai column option", KR(ret), K(name_node->str_len_));
+      }
+    }
+    if (OB_SUCC(ret) && !has_sync_mode) {
+      // default sync_mode='async'
+    }
+    if (OB_SUCC(ret) && !has_max_retries) {
+      max_retries = 0;
+    }
+  }
+  if (OB_SUCC(ret)) {
+    const ObObjType target_type = column.get_data_type();
+    if (is_complete) {
+      const bool scalar_target = ob_is_json_tc(target_type)
+                                 || ob_is_integer_type(target_type)
+                                 || ob_is_number_tc(target_type)
+                                 || ob_is_decimal_int(target_type)
+                                 || ob_is_string_type(target_type)
+                                 || ob_is_temporal_type(target_type)
+                                 || ob_is_bit_tc(target_type)
+                                 || ob_is_enum_or_set_type(target_type);
+      if (OB_UNLIKELY(!scalar_target)) {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "AI_COMPLETE target column type is not supported");
+        SQL_RESV_LOG(WARN, "invalid AI_COMPLETE target type", KR(ret), K(target_type));
+      }
+    } else {
+      if (OB_UNLIKELY(!ob_is_collection_sql_type(target_type))) {
+        ret = OB_NOT_SUPPORTED;
+        LOG_USER_ERROR(OB_NOT_SUPPORTED, "AI_EMBED requires a VECTOR(n) target column");
+      } else if (OB_FAIL(ObVectorIndexUtil::get_vector_dim_from_extend_type_info(
+                   column.get_extended_type_info(), target_dim))) {
+        SQL_RESV_LOG(WARN, "failed to get vector dimension of ai embed target column",
+                     KR(ret), K(column));
+      } else if (param_num == 3) {
+        ObRawExpr *dim_expr = ai_expr->get_param_expr(2);
+        int64_t given_dim = 0;
+        if (OB_ISNULL(dim_expr) || !dim_expr->is_const_raw_expr()
+            || dim_expr->is_param_expr()) {
+          ret = OB_INVALID_ARGUMENT;
+          LOG_USER_ERROR(OB_INVALID_ARGUMENT, "AI_EMBED dimension argument must be a constant integer");
+        } else if (OB_FAIL(static_cast<ObConstRawExpr *>(dim_expr)->get_value().get_int(given_dim))) {
+        } else if (OB_UNLIKELY(given_dim != target_dim)) {
+          ret = OB_ERR_INVALID_VECTOR_DIM;
+          LOG_USER_ERROR(OB_ERR_INVALID_VECTOR_DIM,
+                         static_cast<uint32_t>(target_dim),
+                         static_cast<uint32_t>(given_dim));
+        }
+      }
+    }
+  }
+  // Reject dependency on AI result columns / hidden columns (0A000/1235 expected by tests).
+  if (OB_SUCC(ret)) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < column_names.count(); ++i) {
+      const ObString &name = column_names.at(i).col_name_;
+      const ObColumnSchemaV2 *dep_column = dep_schema->get_column_schema(name);
+      if (OB_ISNULL(dep_column)) {
+        ret = OB_ERR_BAD_FIELD_ERROR;
+        LOG_USER_ERROR(OB_ERR_BAD_FIELD_ERROR, name.length(), name.ptr(),
+                       dep_schema->get_table_name_str().length(), dep_schema->get_table_name_str().ptr());
+      } else if (dep_column->is_hidden()
+                 || dep_column->has_column_flag(AI_COLUMN_RESULT_COLUMN_FLAG)) {
+        ret = OB_NOT_SUPPORTED;  // deliberately no user message: client shows 0A000/1235
+        SQL_RESV_LOG(WARN, "ai column must not depend on ai/hidden column", KR(ret), K(name));
+      } else {
+        for (int64_t j = 0; OB_SUCC(ret) && j < ai_schema->get_ai_column_count(); ++j) {
+          if (0 == ai_schema->get_ai_columns().at(j).get_column_name().compare(name)) {
+            ret = OB_NOT_SUPPORTED;  // no user message on purpose
+            SQL_RESV_LOG(WARN, "ai column depends on ai column in the same statement", KR(ret), K(name));
+          }
+        }
+        if (OB_SUCC(ret)
+            && OB_FAIL(dependency_column_ids.push_back(dep_column->get_column_id()))) {
+        }
+      }
+    }
+  }
+
+  // Build normalized_expr (SQL text + type prompt), type_prompt and content_expr_sql.
+  if (OB_SUCC(ret)) {
+    const ObObjType target_type = column.get_data_type();
+    char *print_buf = static_cast<char *>(allocator_->alloc(OB_MAX_DEFAULT_VALUE_LENGTH));
+    if (OB_ISNULL(print_buf)) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    } else if (ob_is_json_tc(target_type)) {
+      type_prompt = ObString::make_string("Return exactly one valid JSON value.");
+    } else if (ob_is_integer_type(target_type)) {
+      type_prompt = ObString::make_string("Return exactly one valid base-10 integer.");
+    }
+    int64_t pos = 0;
+    if (OB_FAIL(ret)) {
+    } else {
+      ObRawExprPrinter printer(print_buf, OB_MAX_DEFAULT_VALUE_LENGTH, &pos,
+                               schema_checker_->get_schema_guard());
+      ObSqlString normalized;
+      if (OB_FAIL(printer.do_print(ai_expr, T_NONE_SCOPE, true))) {
+      } else if (OB_FAIL(normalized.append_fmt("%.*s", static_cast<int32_t>(pos), print_buf))) {
+      } else if (!type_prompt.empty()
+                 && OB_FAIL(normalized.append_fmt("\n%.*s", type_prompt.length(), type_prompt.ptr()))) {
+      } else if (OB_FAIL(ob_write_string(*allocator_, normalized.string(), normalized_expr))) {
+      }
+    }
+    if (OB_SUCC(ret)) {
+      pos = 0;
+      ObRawExprPrinter content_printer(print_buf, OB_MAX_DEFAULT_VALUE_LENGTH, &pos,
+                                       schema_checker_->get_schema_guard());
+      if (OB_FAIL(content_printer.do_print(ai_expr->get_param_expr(1), T_NONE_SCOPE, true))) {
+      } else if (OB_FAIL(ob_write_string(*allocator_, ObString(pos, print_buf), content_expr_sql))) {
+      }
+    }
+    if (OB_SUCC(ret)) {
+      ObSqlString config;
+      if (OB_FAIL(config.append_fmt("{\"sync_mode\":\"async\",\"max_retries\":%ld}",
+                                    max_retries))) {
+      } else if (OB_FAIL(ob_write_string(*allocator_, config.string(), config_json))) {
+      }
+    }
+  }
+
+  // Assemble and attach the definition to the table schema under construction.
+  if (OB_SUCC(ret)) {
+    ObAiColumnSchema ai_column;
+    const uint64_t result_column_id = column.get_column_id();
+    // The RS side fills the final table/column ids. Use 0 (a non-OB_INVALID_ID placeholder)
+    // so that the validity check inside ObTableSchema::add_ai_column() passes.
+    ai_column.set_table_id(OB_INVALID_ID == ai_schema->get_table_id()
+                           ? static_cast<uint64_t>(0) : ai_schema->get_table_id());
+    ai_column.set_column_id(OB_INVALID_ID == result_column_id
+                            ? static_cast<uint64_t>(0) : result_column_id);
+    ai_column.set_column_name(column.get_column_name_str());
+    ai_column.set_ai_func_type(is_complete ? AiColumnFuncType::COMPLETE : AiColumnFuncType::EMBED);
+    ai_column.set_model_name(model_name);
+    ai_column.set_normalized_expr(normalized_expr);
+    ai_column.set_content_expr_sql(content_expr_sql);
+    ai_column.set_config_json(config_json);
+    ai_column.set_sync_mode(AiColumnSyncMode::ASYNC);
+    ai_column.set_max_retries(max_retries);
+    ai_column.set_target_type(column.get_data_type());
+    ai_column.set_target_dim(target_dim);
+    ai_column.set_type_prompt(type_prompt);
+    if (OB_FAIL(ai_column.set_dependency_column_ids(dependency_column_ids))) {
+    }
+    ai_column.set_definition_version(OB_NOT_NULL(old_ai_column)
+                                     ? old_ai_column->get_definition_version() + 1 : 1);
+    if (OB_NOT_NULL(old_ai_column)) {
+      // MODIFY keeps the hidden siblings of the existing AI column.
+      ai_column.set_state_column_id(old_ai_column->get_state_column_id());
+      ai_column.set_request_column_id(old_ai_column->get_request_column_id());
+      ai_column.set_result_spec_column_id(old_ai_column->get_result_spec_column_id());
+    }
+    if (OB_FAIL(ai_schema->add_ai_column(ai_column))) {
+    } else {
+      column.add_column_flag(AI_COLUMN_RESULT_COLUMN_FLAG);
+    }
+  }
+  return ret;
+}
+
 int ObDDLResolver::resolve_normal_column_attribute_constr_not_null(ObColumnSchemaV2 &column,
                                                    ParseNode *attr_node,
                                                    ObColumnResolveStat &resolve_stat)
@@ -2284,6 +2651,11 @@ int ObDDLResolver::resolve_normal_column_attribute(ObColumnSchemaV2 &column,
       case T_VISIBLE:
       case T_INVISIBLE:
       {
+        break;
+      }
+      case T_AI_COLUMN: {
+        if (OB_FAIL(resolve_ai_column_attribute(column, attr_node))) {
+        }
         break;
       }
       default:  // won't be here

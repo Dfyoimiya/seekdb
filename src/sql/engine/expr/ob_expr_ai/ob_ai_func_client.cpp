@@ -31,6 +31,7 @@ ObAIFuncClient::ObAIFuncClient()
   abs_timeout_ts_ = 0;
   max_retry_times_ = 3;  // default retry 3 times
   timeout_sec_ = 60; // default timeout 1 minute
+  connect_timeout_ms_ = 10000;  // keep the historical connect timeout by default
 }
 
 void ObAIFuncClient::reset() 
@@ -385,7 +386,8 @@ int ObAIFuncClient::init_easy_handle(CURL *curl, ObJsonObject *body, ObStringBuf
       LOG_WARN("set no signal failed", K(res), K(no_signal));
     } else if (CURLE_OK !=(res = curl_easy_setopt(curl, CURLOPT_TCP_NODELAY, no_delay))) {
       LOG_WARN("set no delay failed", K(res), K(no_delay));
-    } else if (CURLE_OK !=(res = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 10000))) {
+    } else if (CURLE_OK !=(res = curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
+                                                   connect_timeout_ms_ > 0 ? connect_timeout_ms_ : 10000))) {
       LOG_WARN("set connection timeout ms failed", K(res));
     } else if (CURLE_OK != (res = curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,
         std::max(int64_t(1), std::min(timeout_sec_ * 1000, (abs_timeout_ts_ - ObTimeUtility::current_time()) / 1000))))) {

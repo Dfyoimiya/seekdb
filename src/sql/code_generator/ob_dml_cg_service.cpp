@@ -41,6 +41,26 @@ bool var_exist_in_array(const ObIArray<T> &array, const T &var, int32_t &idx)
   return bret;
 }
 
+int ObDmlCgService::mark_ai_column_table_nested_sql(const IndexDMLInfo &index_dml_info)
+{
+  int ret = OB_SUCCESS;
+  const ObTableSchema *table_schema = NULL;
+  ObSchemaGetterGuard *schema_guard = NULL;
+  if (!index_dml_info.is_primary_index_) {
+    // only the primary table ctdef decides whether nested SQL is needed
+  } else if (OB_ISNULL(cg_.opt_ctx_)
+             || OB_ISNULL(schema_guard = cg_.opt_ctx_->get_schema_guard())) {
+    ret = OB_NOT_INIT;
+    LOG_WARN("ai column: mark_nested no schema guard", K(ret));
+  } else if (OB_FAIL(schema_guard->get_table_schema(index_dml_info.ref_table_id_, table_schema))) {
+    LOG_WARN("ai column: mark_nested get table schema failed", K(ret),
+              K(index_dml_info.ref_table_id_));
+  } else if (OB_NOT_NULL(table_schema) && table_schema->get_ai_column_count() > 0) {
+    cg_.phy_plan_->set_has_nested_sql(true);
+  }
+  return ret;
+}
+
 int ObDmlCgService::generate_insert_ctdef(ObLogDelUpd &op,
                                           const IndexDMLInfo &index_dml_info,
                                           ObInsCtDef *&ins_ctdef)
@@ -65,6 +85,7 @@ int ObDmlCgService::generate_insert_ctdef(ObLogDelUpd &op,
        ObTriggerEvents::get_update_event() : ObTriggerEvents::get_insert_event();
   if (OB_ISNULL(op.get_stmt())) {
     ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(mark_ai_column_table_nested_sql(index_dml_info))) {
   } else if (OB_FAIL(convert_insert_new_row_exprs(index_dml_info, new_row))) {
   } else if (OB_FAIL(generate_dml_base_ctdef(op, index_dml_info,
                                              ins_ctdef,
@@ -168,7 +189,8 @@ int ObDmlCgService::generate_delete_ctdef(ObLogDelUpd &op,
   ObSEArray<ObRawExpr*, 64> new_row;
   uint64_t dml_event = op.is_pdml_update_split() ?
       ObTriggerEvents::get_update_event() : ObTriggerEvents::get_delete_event();
-  if (OB_FAIL(old_row.assign(index_dml_info.column_old_values_exprs_))) {
+  if (OB_FAIL(mark_ai_column_table_nested_sql(index_dml_info))) {
+  } else if (OB_FAIL(old_row.assign(index_dml_info.column_old_values_exprs_))) {
   } else if (OB_FAIL(generate_dml_base_ctdef(op,
                                              index_dml_info,
                                              del_ctdef,
@@ -309,7 +331,8 @@ int ObDmlCgService::generate_update_ctdef(ObLogDelUpd &op,
   bool is_update_uk = false;
   const ObAssignments &assigns = index_dml_info.assignments_;
   bool gen_expand_ctdef = false;
-  if (OB_FAIL(old_row.assign(index_dml_info.column_old_values_exprs_))) {
+  if (OB_FAIL(mark_ai_column_table_nested_sql(index_dml_info))) {
+  } else if (OB_FAIL(old_row.assign(index_dml_info.column_old_values_exprs_))) {
   } else if (OB_FAIL(new_row.assign(old_row))) {
   } else if (OB_FAIL(append(full_row, old_row))) {
   }

@@ -75,6 +75,17 @@ OBSERVER_UNITY_GROUPS = [
         external_srcs = [],
     ),
     struct(
+        name = "ob_server_ai_column_0",
+        language = "c++",
+        srcs = [
+            "src/observer/ai_column/ob_ai_column_worker_service.cpp",
+            "src/observer/ai_column/ob_ai_column_task_operator.cpp",
+            "src/observer/ai_column/ob_ai_column_worker_processor.cpp",
+        ],
+        generated_srcs = [],
+        external_srcs = [],
+    ),
+    struct(
         name = "ob_server_mysql_0",
         language = "c++",
         srcs = [

@@ -104,6 +104,29 @@ public:
     alter_table_arg_.lock_session_create_ts_ = create_ts;
   }
   void set_lock_priority();
+
+  // ======== AI COLUMN RETRY (task-11) ========
+  // ALTER TABLE ... RETRY [FAILED] AI COLUMN c [WHERE p] is bound here by the ALTER
+  // TABLE resolver and executed locally by ObAlterTableExecutor (never forwarded to
+  // the RS DDL service). where_sql_ already has the retry-only pseudo column `status`
+  // rewritten to the AI state hidden column, the FAILED-only condition appended, and
+  // is stored WITHOUT the leading WHERE keyword (empty == retry all rows).
+  bool is_ai_column_retry() const { return ai_column_retry_valid_; }
+  bool is_ai_column_retry_failed_only() const { return ai_column_retry_failed_only_; }
+  uint64_t get_ai_column_retry_table_id() const { return ai_column_retry_table_id_; }
+  uint64_t get_ai_column_retry_column_id() const { return ai_column_retry_column_id_; }
+  const common::ObString &get_ai_column_retry_where_sql() const { return ai_column_retry_where_sql_; }
+  void set_ai_column_retry(const uint64_t table_id,
+                           const uint64_t column_id,
+                           const bool failed_only,
+                           const common::ObString &where_sql)
+  {
+    ai_column_retry_valid_ = true;
+    ai_column_retry_table_id_ = table_id;
+    ai_column_retry_column_id_ = column_id;
+    ai_column_retry_failed_only_ = failed_only;
+    ai_column_retry_where_sql_ = where_sql;
+  }
 private:
   obcall::ObAlterTableArg alter_table_arg_;
   bool is_comment_table_;
@@ -114,6 +137,12 @@ private:
   obcall::ObAlterTriggerArg tg_arg_;
   uint64_t alter_table_action_count_;
   obcall::ObExchangePartitionArg exchange_partition_arg_;
+  // AI COLUMN RETRY resolved state (in-class initializers keep both ctors unchanged).
+  bool ai_column_retry_valid_ = false;
+  bool ai_column_retry_failed_only_ = false;
+  uint64_t ai_column_retry_table_id_ = common::OB_INVALID_ID;
+  uint64_t ai_column_retry_column_id_ = common::OB_INVALID_ID;
+  common::ObString ai_column_retry_where_sql_;
 };
 
 inline int ObAlterTableStmt::set_tz_info_wrap(const common::ObTimeZoneInfoWrap &tz_info_wrap)

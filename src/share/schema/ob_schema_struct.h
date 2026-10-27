@@ -103,8 +103,12 @@ static const uint64_t OB_MIN_ID  = 0;//used for lower_bound
 #define STORED_GENERATED_COLUMN_FLAG (INT64_C(1) << 1)
 #define CTE_GENERATED_COLUMN_FLAG (INT64_C(1) << 2)
 #define DEFAULT_EXPR_V2_COLUMN_FLAG (INT64_C(1) << 3)
-#define RESERVED_COLUMN_FLAG_4 (INT64_C(1) << 4)
-#define RESERVED_COLUMN_FLAG_5 (INT64_C(1) << 5)
+// AI COLUMN role flags. They reuse the former RESERVED_COLUMN_FLAG_4/5 bits plus two
+// unused low-32-bit slots; the lower 32 bits are persisted in __all_column.column_flags.
+#define AI_COLUMN_STATE_COLUMN_FLAG (INT64_C(1) << 4)    // hidden __ai_state_<colid> column
+#define AI_COLUMN_REQUEST_COLUMN_FLAG (INT64_C(1) << 5)  // hidden __ai_request_<colid> column
+#define AI_COLUMN_SPEC_COLUMN_FLAG (INT64_C(1) << 7)     // hidden __ai_spec_<colid> column
+#define AI_COLUMN_RESULT_COLUMN_FLAG (INT64_C(1) << 9)   // user-visible AI result column
 #define INVISIBLE_COLUMN_FLAG (INT64_C(1) << 6)
 // The logic of the new table without a primary key changes the column (partition key) to the primary key
 #define HEAP_ALTER_ROWKEY_FLAG (INT64_C(1) << 8)

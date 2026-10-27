@@ -40,6 +40,9 @@
 #include "sql/resolver/ddl/ob_ddl_resolver.h"
 #include "sql/resolver/expr/ob_raw_expr_modify_column_name.h"
 #include "rootserver/ob_ddl_service_launcher.h" // for ObDDLServiceLauncher
+#include "share/schema/ai_column_schema.h"
+#include "share/schema/ai_column_sql_service.h"
+#include "sql/engine/ob_ai_column_sql_utils.h"
 #include "rootserver/ddl_task/ob_sys_ddl_util.h" // ObSysDDLSchedulerUtil
 #include "rootserver/ddl_task/ob_ddl_task_util.h"
 #include "rootserver/ob_index_builder.h"
@@ -2543,6 +2546,163 @@ int ObDDLService::check_need_table_redifinition_for_ddl_(const ObTableSchema &or
   return ret;
 }
 
+namespace {
+// AI COLUMN: an AI result column carries the persisted AI result flag OR has the deterministic
+// hidden sibling columns. The LOB->INPLACE special case below must ignore AI result columns:
+// their json/lob payload is managed by the AI pipeline, and dropping the last AI json column used
+// to force an offline table redefinition that renumbered columns and corrupted the
+// __all_ai_column / hidden-sibling id mapping (release blocker: json-first two-AI-column drop
+// sequence failed with -4016 on the second drop). AI drops stay on the instant path instead,
+// which is exactly what ObDDLService::drop_ai_column_cascade() cleans up atomically.
+bool is_ai_result_column_in_table(const ObTableSchema &table_schema,
+                                  const ObColumnSchemaV2 &column)
+{
+  bool is_ai = false;
+  if (column.has_column_flag(AI_COLUMN_RESULT_COLUMN_FLAG)) {
+    is_ai = true;
+  } else {
+    const char *prefixes[3] = {"__ai_state_", "__ai_request_", "__ai_spec_"};
+    char name[OB_MAX_COLUMN_NAME_BUF_LENGTH] = {'\0'};
+    for (int64_t i = 0; !is_ai && i < 3; ++i) {
+      if (OB_SUCCESS == databuff_printf(name, sizeof(name), "%s%lu", prefixes[i],
+                                        column.get_column_id())) {
+        if (NULL != table_schema.get_column_schema(name)) {
+          is_ai = true;
+        }
+      }
+    }
+  }
+  return is_ai;
+}
+
+// Replace the catalog-backed AI definition while assembling an offline table schema.
+// Offline MODIFY runs through a new table id, so the replacement schema must carry the
+// parsed expression/dependencies and the next definition version before create_table()
+// persists its __all_ai_column row.
+int replace_ai_column_definition_offline(const ObTableSchema &origin_table_schema,
+                                         const AlterTableSchema &alter_table_schema,
+                                         ObTableSchema &new_table_schema,
+                                         const ObColumnSchemaV2 &modified_column,
+                                         common::ObISQLClient &sql_client)
+{
+  int ret = OB_SUCCESS;
+  const ObAiColumnSchema *alter_def = NULL;
+  const ObAiColumnSchema *old_def = NULL;
+  const ObString &column_name = modified_column.get_column_name_str();
+  for (int64_t i = 0; OB_SUCC(ret) && i < alter_table_schema.get_ai_column_count(); ++i) {
+    if (alter_table_schema.get_ai_columns().at(i).get_column_name() == column_name) {
+      alter_def = &alter_table_schema.get_ai_columns().at(i);
+      break;
+    }
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && OB_ISNULL(old_def)
+       && i < new_table_schema.get_ai_column_count(); ++i) {
+    if (new_table_schema.get_ai_columns().at(i).get_column_name() == column_name) {
+      old_def = &new_table_schema.get_ai_columns().at(i);
+    }
+  }
+  if (OB_SUCC(ret) && OB_ISNULL(alter_def)) {
+    // Ordinary MODIFY: preserve the existing AI metadata untouched.
+  } else if (OB_SUCC(ret)) {
+    bool catalog_row_found = false;
+    uint64_t catalog_state_id = OB_INVALID_ID;
+    uint64_t catalog_request_id = OB_INVALID_ID;
+    uint64_t catalog_spec_id = OB_INVALID_ID;
+    int64_t catalog_version = 0;
+    const ObColumnSchemaV2 *origin_column =
+        origin_table_schema.get_column_schema(column_name);
+    if (OB_ISNULL(origin_column)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_ISNULL(old_def)
+               && OB_FAIL(ObAiColumnSqlService::get_ai_column_hidden_meta(
+                    sql_client, origin_table_schema.get_table_id(),
+                    origin_column->get_column_id(), catalog_row_found,
+                    catalog_state_id, catalog_request_id, catalog_spec_id,
+                    catalog_version))) {
+    }
+    ObAiColumnSchema replacement;
+    ObSEArray<uint64_t, 4> remapped_dependencies;
+    for (int64_t i = 0; OB_SUCC(ret) && i < alter_def->get_dependency_column_ids().count(); ++i) {
+      const ObColumnSchemaV2 *dependency = NULL;
+      const ObColumnSchemaV2 *current_dependency = NULL;
+      const uint64_t dependency_id = alter_def->get_dependency_column_ids().at(i);
+      if (OB_ISNULL(dependency = origin_table_schema.get_column_schema(dependency_id))) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("AI dependency missing in origin schema during offline MODIFY", KR(ret),
+                 K(dependency_id), K(column_name));
+      } else if (OB_ISNULL(current_dependency =
+                               new_table_schema.get_column_schema(dependency->get_column_name_str()))) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("AI dependency missing in replacement schema during offline MODIFY", KR(ret),
+                 K(dependency_id), K(dependency->get_column_name_str()), K(column_name));
+      } else if (OB_FAIL(remapped_dependencies.push_back(current_dependency->get_column_id()))) {
+      }
+    }
+    if (OB_FAIL(ret)) {
+    } else if (OB_FAIL(replacement.assign(*alter_def))) {
+    } else if (OB_FAIL(replacement.set_dependency_column_ids(remapped_dependencies))) {
+    } else {
+      replacement.set_table_id(new_table_schema.get_table_id());
+      replacement.set_column_id(modified_column.get_column_id());
+      const int64_t old_version = OB_NOT_NULL(old_def)
+          ? old_def->get_definition_version()
+          : (catalog_row_found ? catalog_version : 0);
+      replacement.set_definition_version(old_version + 1);
+      if (OB_NOT_NULL(old_def)) {
+        replacement.set_state_column_id(old_def->get_state_column_id());
+        replacement.set_request_column_id(old_def->get_request_column_id());
+        replacement.set_result_spec_column_id(old_def->get_result_spec_column_id());
+      } else if (catalog_row_found) {
+        const uint64_t catalog_hidden_ids[3] = {catalog_state_id,
+                                                catalog_request_id,
+                                                catalog_spec_id};
+        uint64_t remapped_hidden_ids[3] = {OB_INVALID_ID, OB_INVALID_ID, OB_INVALID_ID};
+        for (int64_t i = 0; OB_SUCC(ret) && i < 3; ++i) {
+          const ObColumnSchemaV2 *origin_hidden = NULL;
+          const ObColumnSchemaV2 *current_hidden = NULL;
+          if (OB_ISNULL(origin_hidden = origin_table_schema.get_column_schema(catalog_hidden_ids[i]))) {
+            ret = OB_ERR_UNEXPECTED;
+          } else if (OB_ISNULL(current_hidden = new_table_schema.get_column_schema(
+                               origin_hidden->get_column_name_str()))) {
+            ret = OB_ERR_UNEXPECTED;
+          } else {
+            remapped_hidden_ids[i] = current_hidden->get_column_id();
+          }
+        }
+        if (OB_SUCC(ret)) {
+          replacement.set_state_column_id(remapped_hidden_ids[0]);
+          replacement.set_request_column_id(remapped_hidden_ids[1]);
+          replacement.set_result_spec_column_id(remapped_hidden_ids[2]);
+        }
+      }
+    }
+    if (OB_SUCC(ret)) {
+      ObSEArray<ObAiColumnSchema, 4> saved;
+      bool replaced = false;
+      for (int64_t i = 0; OB_SUCC(ret) && i < new_table_schema.get_ai_column_count(); ++i) {
+        if (OB_FAIL(saved.push_back(new_table_schema.get_ai_columns().at(i)))) {
+        }
+      }
+      if (OB_SUCC(ret)) {
+        new_table_schema.reset_ai_columns();
+        for (int64_t i = 0; OB_SUCC(ret) && i < saved.count(); ++i) {
+          if (saved.at(i).get_column_name() == column_name) {
+            if (OB_FAIL(new_table_schema.add_ai_column(replacement))) {
+            } else {
+              replaced = true;
+            }
+          } else if (OB_FAIL(new_table_schema.add_ai_column(saved.at(i)))) {
+          }
+        }
+        if (OB_SUCC(ret) && !replaced && OB_FAIL(new_table_schema.add_ai_column(replacement))) {
+        }
+      }
+    }
+  }
+  return ret;
+}
+} // namespace
+
 int ObDDLService::handle_drop_all_lob_columns_(const ObTableSchema &orig_table_schema,
                                                const uint64_t drop_lob_cols_cnt,
                                                const ObDDLType ddl_type,
@@ -2565,7 +2725,9 @@ int ObDDLService::handle_drop_all_lob_columns_(const ObTableSchema &orig_table_s
         }
       } else if (OB_ISNULL(col)) {
         ret = OB_ERR_UNEXPECTED;
-      } else if (is_lob_storage(col->get_data_type())) {
+      } else if (is_lob_storage(col->get_data_type())
+                 && !is_ai_result_column_in_table(orig_table_schema, *col)) {
+        // AI result columns do not participate in the all-LOB-columns offline rule.
         lob_cols_cnt_in_table++;
       }
     }
@@ -2673,7 +2835,10 @@ int ObDDLService::check_alter_table_column(obcall::ObAlterTableArg &alter_table_
           } else if (orig_column_schema->is_heap_table_primary_key_column() && orig_table_schema.is_heap_organized_table()) {
             ret = OB_NOT_SUPPORTED;
             LOG_USER_ERROR(OB_NOT_SUPPORTED, "dropping primary key columns in a heap table is");
-          } else if (is_lob_storage(orig_column_schema->get_data_type())) {
+          } else if (is_lob_storage(orig_column_schema->get_data_type())
+                     && !is_ai_result_column_in_table(orig_table_schema, *orig_column_schema)) {
+            // AI result columns are excluded from the "dropped all LOB columns => offline
+            // redefinition" rule; their AI cascade stays on the instant path (see helper).
             drop_lob_cols_cnt++;
           }
           if (OB_SUCC(ret)) {
@@ -7681,6 +7846,7 @@ int ObDDLService::redistribute_column_ids(
   if (OB_FAIL(column_id_map.create(OB_MAX_COLUMN_NUMBER / 2, lib::ObLabel("DDLSrvTmp")))) {
   } else if (OB_FAIL(new_table_schema.generate_new_column_id_map(column_id_map))) {
   } else if (OB_FAIL(new_table_schema.convert_column_ids_for_ddl(column_id_map))) {
+  } else if (OB_FAIL(new_table_schema.remap_ai_column_ids(column_id_map))) {
   } else if (OB_FAIL(new_table_schema.sort_column_array_by_column_id())) {
   }
   return ret;
@@ -7825,7 +7991,16 @@ int ObDDLService::add_new_column_to_table_schema(
     } else {
       alter_column_schema.set_prev_column_id(mem_col->get_prev_column_id());
       if (update_inner_table) {
-        if (OB_FAIL(ddl_operator->insert_single_column(*trans,
+        // AI COLUMN: when the added column is an AI result column, generate its hidden
+        // siblings and upsert the __all_ai_column row before the result column itself is
+        // written, so the hidden column rows carry the correct prev/next column links.
+        if (OB_FAIL(ddl_operator->handle_ai_column_alter(origin_table_schema,
+                                                         alter_table_schema,
+                                                         new_table_schema,
+                                                         alter_column_schema,
+                                                         schema_guard,
+                                                         *trans))) {
+        } else if (OB_FAIL(ddl_operator->insert_single_column(*trans,
                 new_table_schema, alter_column_schema))) {
         }
       }
@@ -7981,6 +8156,9 @@ int ObDDLService::gen_alter_column_new_table_schema_offline(
                                                        is_contain_part_key))) {
               } else if (OB_FAIL(new_table_schema.alter_column(
                            new_column_schema, ObTableSchema::CHECK_MODE_OFFLINE, false))) {
+              } else if (OB_FAIL(replace_ai_column_definition_offline(
+                           origin_table_schema, alter_table_schema, new_table_schema,
+                           new_column_schema, *sql_proxy_))) {
               } else if (alter_column_schema->is_primary_key_) {
                 if (OB_FAIL(new_pk_column.push_back(alter_column_schema->get_column_name_str()))) {
                 }
@@ -8224,6 +8402,174 @@ int ObDDLService::update_prev_id_and_add_column_(
     if (OB_ERR_COLUMN_DUPLICATE == ret) {
       const ObString &column_name = alter_column_schema.get_column_name_str();
       LOG_USER_ERROR(OB_ERR_COLUMN_DUPLICATE, column_name.length(), column_name.ptr());
+    }
+  }
+  return ret;
+}
+
+// Backfill row invalidation and its tasks together. Workers must never observe
+// tasks whose request/spec stamps have not been installed on the source row.
+int ObDDLService::ai_column_backfill_tasks_after_alter(
+    const ObString &database_name,
+    const ObTableSchema &origin_table_schema,
+    const ObTableSchema &alter_table_schema,
+    const ObTableSchema &new_table_schema)
+{
+  int ret = OB_SUCCESS;
+  const int64_t affected_ai_cnt = alter_table_schema.get_ai_column_count();
+  // Use the concrete replacement table name. During an offline redefinition this is the
+  // hidden replacement before swap, and the public table name after take-effect.
+  const ObString &table_name = new_table_schema.get_table_name_str();
+  ObSqlString qualified_table;
+  ObSqlString rowkey_expr;
+  ObSEArray<const ObAiColumnSchema *, 4> definitions;
+  ObSEArray<bool, 4> added_columns;
+  if (affected_ai_cnt <= 0) {
+  } else if (OB_ISNULL(sql_proxy_) || database_name.empty() || table_name.empty()) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (new_table_schema.get_rowkey_column_num() <= 0) {
+    ret = OB_NOT_SUPPORTED;
+  } else if (OB_FAIL(sql::ai_column_append_escaped_identifier(qualified_table, database_name))) {
+  } else if (OB_FAIL(qualified_table.append("."))) {
+  } else if (OB_FAIL(sql::ai_column_append_escaped_identifier(qualified_table, table_name))) {
+  } else if (OB_FAIL(rowkey_expr.append("CONCAT_WS(' and '"))) {
+  } else {
+    const ObRowkeyInfo &rowkey_info = new_table_schema.get_rowkey_info();
+    for (int64_t i = 0; OB_SUCC(ret) && i < rowkey_info.get_size(); ++i) {
+      uint64_t column_id = OB_INVALID_ID;
+      const ObColumnSchemaV2 *column = NULL;
+      ObSqlString identifier;
+      ObSqlString prefix;
+      if (OB_FAIL(rowkey_info.get_column_id(i, column_id))) {
+      } else if (OB_ISNULL(column = new_table_schema.get_column_schema(column_id))) {
+        ret = OB_ERR_UNEXPECTED;
+      } else if (OB_FAIL(sql::ai_column_append_escaped_identifier(
+                             identifier, column->get_column_name_str()))) {
+      } else if (OB_FAIL(prefix.append(identifier.string()))) {
+      } else if (OB_FAIL(prefix.append(" = "))) {
+      } else if (OB_FAIL(rowkey_expr.append(", CONCAT("))) {
+      } else if (OB_FAIL(sql::ai_column_append_sql_string_literal(rowkey_expr, prefix.string()))) {
+      } else if (ob_is_numeric_type(column->get_data_type())) {
+        ret = rowkey_expr.append_fmt(", CAST(%s AS CHAR))", identifier.ptr());
+      } else if (column->is_binary_collation()) {
+        ret = rowkey_expr.append_fmt(
+            ", CONCAT('X', CHAR(39), HEX(%s), CHAR(39)))", identifier.ptr());
+      } else {
+        ret = rowkey_expr.append_fmt(
+            ", CONCAT('CONVERT(X', CHAR(39), HEX(%s), CHAR(39), ' USING utf8mb4)'))",
+            identifier.ptr());
+      }
+    }
+    if (OB_SUCC(ret) && OB_FAIL(rowkey_expr.append(")"))) {
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < affected_ai_cnt; ++i) {
+      const ObString &name = alter_table_schema.get_ai_columns().at(i).get_column_name();
+      const ObAiColumnSchema *definition = NULL;
+      bool added = true;
+      for (int64_t j = 0; j < new_table_schema.get_ai_column_count(); ++j) {
+        if (new_table_schema.get_ai_columns().at(j).get_column_name() == name) {
+          definition = &new_table_schema.get_ai_columns().at(j);
+          break;
+        }
+      }
+      for (int64_t j = 0; j < origin_table_schema.get_ai_column_count(); ++j) {
+        if (origin_table_schema.get_ai_columns().at(j).get_column_name() == name) {
+          added = false;
+          break;
+        }
+      }
+      if (OB_ISNULL(definition)) {
+        ret = OB_ERR_UNEXPECTED;
+      } else if (OB_FAIL(definitions.push_back(definition))) {
+      } else if (OB_FAIL(added_columns.push_back(added))) {
+      }
+    }
+  }
+  // Retry the entire transaction, never an individual write: a failed stamp or
+  // task insertion cannot leave either half visible to the worker.
+  for (int64_t attempt = 0; OB_SUCC(ret) && !definitions.empty() && attempt < 3; ++attempt) {
+    ObMySQLTransaction trans;
+    ObSqlString first_request;
+    int64_t affected_rows = 0;
+    if (OB_FAIL(trans.start(sql_proxy_))) {
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < definitions.count(); ++i) {
+      const ObAiColumnSchema &definition = *definitions.at(i);
+      const ObColumnSchemaV2 *state_col = new_table_schema.get_column_schema(definition.get_state_column_id());
+      const ObColumnSchemaV2 *request_col = new_table_schema.get_column_schema(definition.get_request_column_id());
+      const ObColumnSchemaV2 *spec_col = new_table_schema.get_column_schema(definition.get_result_spec_column_id());
+      const ObColumnSchemaV2 *result_col = new_table_schema.get_column_schema(definition.get_column_id());
+      ObSqlString state_name, request_name, spec_name, result_name, statement;
+      if (OB_ISNULL(state_col) || OB_ISNULL(request_col) || OB_ISNULL(spec_col) || OB_ISNULL(result_col)) {
+        ret = OB_ERR_UNEXPECTED;
+      } else if (OB_FAIL(sql::ai_column_append_escaped_identifier(state_name, state_col->get_column_name_str()))) {
+      } else if (OB_FAIL(sql::ai_column_append_escaped_identifier(request_name, request_col->get_column_name_str()))) {
+      } else if (OB_FAIL(sql::ai_column_append_escaped_identifier(spec_name, spec_col->get_column_name_str()))) {
+      } else if (OB_FAIL(sql::ai_column_append_escaped_identifier(result_name, result_col->get_column_name_str()))) {
+      } else if (OB_FAIL(statement.append_fmt(
+                     "UPDATE /*+ NO_PARALLEL */ %s SET %s=NULL, %s=1, %s=%s, %s=%ld WHERE %s",
+                     qualified_table.ptr(), result_name.ptr(), state_name.ptr(), request_name.ptr(),
+                     first_request.empty() ? "UUID_SHORT()" : first_request.ptr(),
+                     spec_name.ptr(), definition.get_definition_version()))) {
+      } else if (added_columns.at(i)
+                 && OB_FAIL(statement.append_fmt("%s IS NULL", state_name.ptr()))) {
+      } else if (!added_columns.at(i)
+                 && OB_FAIL(statement.append_fmt("NOT (%s <=> %ld)", spec_name.ptr(),
+                                                  definition.get_definition_version()))) {
+      } else if (OB_FAIL(trans.write(statement.ptr(), affected_rows))) {
+        RS_LOG(WARN, "failed to invalidate AI column backfill rows", KR(ret), K(statement));
+      } else if (first_request.empty() && OB_FAIL(first_request.append(request_name.string()))) {
+      }
+    }
+    // All affected columns now share one unique request per row. UUID_SHORT()
+    // is evaluated per source row; a 32-bit hash of the PK cannot provide this.
+    // NO_PARALLEL keeps request generation on one SQL executor even with remote DAS.
+    for (int64_t i = 0; OB_SUCC(ret) && i < definitions.count(); ++i) {
+      const ObAiColumnSchema &definition = *definitions.at(i);
+      const ObColumnSchemaV2 *state_col = new_table_schema.get_column_schema(definition.get_state_column_id());
+      const ObColumnSchemaV2 *request_col = new_table_schema.get_column_schema(definition.get_request_column_id());
+      const ObColumnSchemaV2 *spec_col = new_table_schema.get_column_schema(definition.get_result_spec_column_id());
+      ObSqlString state_name, request_name, spec_name, statement;
+      if (OB_FAIL(sql::ai_column_append_escaped_identifier(state_name, state_col->get_column_name_str()))) {
+      } else if (OB_FAIL(sql::ai_column_append_escaped_identifier(request_name, request_col->get_column_name_str()))) {
+      } else if (OB_FAIL(sql::ai_column_append_escaped_identifier(spec_name, spec_col->get_column_name_str()))) {
+      } else if (!added_columns.at(i) && OB_FAIL(statement.append_fmt(
+                     "DELETE FROM oceanbase.__all_ai_column_task WHERE table_id=%lu "
+                     "AND column_id=%lu AND definition_version<>%ld",
+                     new_table_schema.get_table_id(), definition.get_column_id(),
+                     definition.get_definition_version()))) {
+      } else if (!added_columns.at(i) && OB_FAIL(trans.write(statement.ptr(), affected_rows))) {
+      } else if (FALSE_IT(statement.reuse())) {
+      } else if (OB_FAIL(statement.append_fmt(
+                     "INSERT IGNORE INTO oceanbase.__all_ai_column_task (table_id,column_id,"
+                     "rowkey_predicate,request_id,state,retry_count,eligible_ts,definition_version,database_name) "
+                     "SELECT %lu,%lu,%s,%s,1,0,now(6),%ld,",
+                     new_table_schema.get_table_id(), definition.get_column_id(),
+                     rowkey_expr.ptr(), request_name.ptr(), definition.get_definition_version()))) {
+      } else if (OB_FAIL(sql::ai_column_append_sql_string_literal(statement, database_name))) {
+      } else if (OB_FAIL(statement.append_fmt(
+                     " FROM %s AS ai_backfill_source WHERE %s=1 AND %s=%ld "
+                     "AND NOT EXISTS (SELECT 1 FROM oceanbase.__all_ai_column_task AS existing "
+                     "WHERE existing.table_id=%lu AND existing.column_id=%lu "
+                     "AND existing.request_id=ai_backfill_source.%s)",
+                     qualified_table.ptr(), state_name.ptr(), spec_name.ptr(),
+                     definition.get_definition_version(), new_table_schema.get_table_id(),
+                     definition.get_column_id(), request_name.ptr()))) {
+      } else if (OB_FAIL(trans.write(statement.ptr(), affected_rows))) {
+        RS_LOG(WARN, "failed to enqueue AI column backfill tasks", KR(ret), K(statement));
+      }
+    }
+    if (trans.is_started()) {
+      const int end_ret = trans.end(OB_SUCC(ret));
+      if (OB_SUCC(ret)) {
+        ret = end_ret;
+      }
+    }
+    if (OB_SUCC(ret)) {
+      break;
+    } else if (attempt < 2) {
+      RS_LOG(WARN, "retrying atomic AI column backfill", KR(ret), K(attempt));
+      ret = OB_SUCCESS;
     }
   }
   return ret;
@@ -8479,6 +8825,12 @@ int ObDDLService::alter_table_column(const ObTableSchema &origin_table_schema,
                                                                           new_column_schema,
                                                                           ddl_operator,
                                                                           trans))) {
+              } else if (OB_FAIL(ddl_operator.handle_ai_column_modify(origin_table_schema,
+                                                                     alter_table_schema,
+                                                                     new_table_schema,
+                                                                     new_column_schema,
+                                                                     alter_table_schema.get_origin_database_name(),
+                                                                     trans))) {
               } else {
                 if (OB_HASH_EXIST == update_column_name_set.exist_refactored(orig_column_key)) {
                   ret = OB_HASH_EXIST;
@@ -10950,6 +11302,17 @@ int ObDDLService::alter_table_in_trans(obcall::ObAlterTableArg &alter_table_arg,
           if (OB_FAIL(ret)) {
           } else if (OB_FAIL(delete_auto_increment_attribute(orig_table_schema, new_table_schema, alter_table_schema))) {
           }
+          // AI COLUMN: best-effort backfill of task rows for AI columns affected by
+          // ADD/MODIFY COLUMN (runs after the DDL commit; failure never fails the DDL).
+          if (OB_SUCC(ret) && alter_table_arg.is_alter_columns_
+              && alter_table_schema.get_ai_column_count() > 0 && OB_NOT_NULL(orig_table_schema)) {
+            int tmp_backfill_ret = ai_column_backfill_tasks_after_alter(
+                alter_table_schema.get_origin_database_name(),
+                *orig_table_schema, alter_table_schema, new_table_schema);
+            if (OB_SUCCESS != tmp_backfill_ret) {
+              RS_LOG(WARN, "ai column task backfill failed after alter table", K(tmp_backfill_ret));
+            }
+          }
         }
       }
     }
@@ -11444,6 +11807,12 @@ int ObDDLService::do_offline_ddl_in_trans(obcall::ObAlterTableArg &alter_table_a
                               alter_table_arg,
                               schema_guard,
                               need_redistribute_column_id))) {
+          } else if (OB_FAIL(drop_ai_column_cascade_offline(
+                              *orig_table_schema,
+                              alter_table_schema,
+                              new_table_schema,
+                              ddl_operator,
+                              trans))) {
           }
           if (FAILEDx(create_user_hidden_table(*orig_table_schema,
                                                       new_table_schema,
@@ -17038,6 +17407,10 @@ int ObDDLService::drop_table_in_trans(
         if (OB_SUCC(ret) && OB_FAIL(ddl_operator.drop_table(
                                     table_schema, trans, ddl_stmt_str,
                                     false/*is_truncate_table*/, drop_table_set, false, delete_priv))) {
+        } else if (OB_SUCC(ret) && OB_FAIL(ObAiColumnSqlService::delete_ai_columns_by_table(
+                     trans, table_schema.get_table_id()))) {
+          RS_LOG(WARN, "failed to delete ai column catalog rows on drop table",
+                 KR(ret), K(table_schema.get_table_id()));
         }
       }
     }
@@ -19082,6 +19455,20 @@ int ObDDLService::drop_database(const ObDropDatabaseArg &arg,
       if (OB_FAIL(ret)) {
       } else if (arg.task_id_ > 0 && OB_FAIL(ObDDLRetryTask::update_task_status_wait_child_task_finish(
                  actual_trans, arg.task_id_))) {
+      }
+      // AI COLUMN: remove the oceanbase.__all_ai_column rows of every table in the dropped
+      // database in the same DDL transaction (there is no history table; the catalog is a
+      // mutable mirror of the table-scoped definitions). table_ids was collected above from
+      // the schema guard; delete_ai_columns_by_table applies the tenant-id extraction used
+      // by __all_table. Same recyclebin-restore limitation as DROP TABLE.
+      if (OB_SUCC(ret)) {
+        for (int64_t i = 0; OB_SUCC(ret) && i < table_ids.count(); ++i) {
+          if (OB_FAIL(ObAiColumnSqlService::delete_ai_columns_by_table(actual_trans,
+                                                                       table_ids.at(i)))) {
+            RS_LOG(WARN, "failed to delete ai column catalog rows on drop database",
+                   KR(ret), K(database_id), "table_id", table_ids.at(i));
+          }
+        }
       }
       if (OB_SUCC(ret)) {
         int tmp_ret = OB_SUCCESS;
@@ -22546,6 +22933,236 @@ int ObDDLService::drop_column_online(
     } else if (OB_FAIL(ddl_operator.update_single_column(trans, origin_table_schema, new_table_schema,
                                                                    *new_column_schema, true/*need_del_stats*/))) {
     } else if (OB_FAIL(alter_table_update_index_and_view_column(new_table_schema, *new_column_schema, ddl_operator, trans))) {
+    } else if (OB_FAIL(drop_ai_column_cascade(origin_table_schema, col_id,
+                                              ddl_operator, trans, new_table_schema))) {
+    }
+  }
+  return ret;
+}
+
+// AI COLUMN: DROP COLUMN on an AI result column must also logically drop its 3 hidden
+// sibling columns and delete the oceanbase.__all_ai_column row, all in the same DDL
+// transaction (otherwise the catalog keeps a row pointing at a dropped column and the
+// hidden state/request/spec columns stay behind as orphans).
+int ObDDLService::drop_ai_column_cascade(
+    const ObTableSchema &origin_table_schema,
+    const uint64_t column_id,
+    ObDDLOperator &ddl_operator,
+    common::ObMySQLTransaction &trans,
+    ObTableSchema &new_table_schema)
+{
+  int ret = OB_SUCCESS;
+  const ObColumnSchemaV2 *result_column = origin_table_schema.get_column_schema(column_id);
+  // Detection is loader-independent and covers every way an AI column can be created
+  // (CREATE / ADD / MODIFY): the persisted AI result-column flag OR the deterministic hidden
+  // sibling names __ai_state_/__ai_request_/__ai_spec_<colid> in the origin schema.
+  bool is_ai_result_column = false;
+  if (OB_ISNULL(result_column)) {
+    // ordinary (non AI) column: nothing to do
+  } else if (result_column->has_column_flag(AI_COLUMN_RESULT_COLUMN_FLAG)) {
+    is_ai_result_column = true;
+  } else {
+    const char *detect_prefixes[3] = {"__ai_state_", "__ai_request_", "__ai_spec_"};
+    char sibling_name[OB_MAX_COLUMN_NAME_BUF_LENGTH] = {'\0'};
+    for (int64_t i = 0; !is_ai_result_column && i < 3; ++i) {
+      if (OB_FAIL(databuff_printf(sibling_name, sizeof(sibling_name), "%s%lu",
+                                  detect_prefixes[i], column_id))) {
+      } else if (NULL != origin_table_schema.get_column_schema(sibling_name)) {
+        is_ai_result_column = true;
+      }
+    }
+  }
+  if (OB_FAIL(ret)) {
+  } else if (!is_ai_result_column) {
+    // ordinary (non AI) column: nothing to do
+  } else {
+    // The 3 hidden sibling columns follow the deterministic naming of
+    // generate_ai_column_hidden_columns(): <prefix><result_column_id>.
+    const char *hidden_prefixes[3] = {"__ai_state_", "__ai_request_", "__ai_spec_"};
+    for (int64_t i = 0; OB_SUCC(ret) && i < 3; ++i) {
+      char hidden_name[OB_MAX_COLUMN_NAME_BUF_LENGTH] = {'\0'};
+      int64_t name_pos = 0;
+      const ObColumnSchemaV2 *orig_hidden = NULL;
+      ObColumnSchemaV2 *new_hidden = NULL;
+      if (OB_FAIL(databuff_printf(hidden_name, sizeof(hidden_name), name_pos, "%s%lu",
+                                  hidden_prefixes[i], column_id))) {
+      } else if (OB_ISNULL(orig_hidden = origin_table_schema.get_column_schema(hidden_name))
+                 || OB_ISNULL(new_hidden = new_table_schema.get_column_schema(hidden_name))) {
+        // The hidden sibling set is incomplete (crash/legacy definition). The catalog row is
+        // deleted below anyway; skip the missing sibling instead of failing the DROP.
+        RS_LOG(WARN, "ai column hidden sibling not found, skip", KR(ret),
+               K(column_id), KCSTRING(hidden_name));
+        ret = OB_SUCCESS;
+      } else if (new_hidden->is_unused()) {
+        // already logically dropped by an earlier action in the same statement
+      } else if (OB_FAIL(ddl_operator.update_prev_id_for_delete_column(
+                   origin_table_schema, new_table_schema, *orig_hidden, trans))) {
+      } else {
+        char new_col_name[OB_MAX_COLUMN_NAME_BUF_LENGTH] = {'\0'};
+        ObObj default_value;
+        default_value.set_null();
+        struct timeval t;
+        gettimeofday(&t, nullptr);
+        struct tm tm;
+        ::localtime_r(&t.tv_sec, &tm);
+        new_hidden->set_unused();
+        new_hidden->set_prev_column_id(new_hidden->get_column_id());
+        new_hidden->set_next_column_id(new_hidden->get_column_id());
+        new_hidden->drop_not_null_cst();
+        new_hidden->set_nullable(true);
+        if (OB_FAIL(databuff_printf(new_col_name, OB_MAX_COLUMN_NAME_BUF_LENGTH,
+                                    "SYS_C%05lu_%02d%02d%02d%02d:%02d:%02d$",
+                                    orig_hidden->get_column_id(),
+                                    (tm.tm_year + 1900) % 100, (tm.tm_mon + 1), tm.tm_mday,
+                                    tm.tm_hour, tm.tm_min, tm.tm_sec))) {
+        } else if (OB_UNLIKELY(nullptr != new_table_schema.get_column_schema(new_col_name))) {
+          ret = OB_ERR_COLUMN_DUPLICATE;
+        } else if (OB_FAIL(new_hidden->set_column_name(new_col_name))) {
+        } else if (OB_FAIL(new_hidden->set_cur_default_value(
+                     default_value, new_hidden->is_default_expr_v2_column()))) {
+        } else if (OB_FAIL(ddl_operator.update_single_column(
+                     trans, origin_table_schema, new_table_schema, *new_hidden,
+                     true/*need_del_stats*/))) {
+        }
+      }
+    }
+    // Remove the definition from the in-memory new table schema (best effort: it is only
+    // needed by code that inspects ai_columns_ before the schema is re-loaded from the
+    // catalog after this DDL).
+    if (OB_SUCC(ret) && new_table_schema.get_ai_column_count() > 0) {
+      ObSEArray<ObAiColumnSchema, 2> remaining_ai_columns;
+      for (int64_t i = 0; OB_SUCC(ret) && i < new_table_schema.get_ai_column_count(); ++i) {
+        const ObAiColumnSchema &def = new_table_schema.get_ai_columns().at(i);
+        if (def.get_column_id() != column_id) {
+          if (OB_FAIL(remaining_ai_columns.push_back(def))) {
+          }
+        }
+      }
+      if (OB_SUCC(ret) && OB_FAIL(new_table_schema.set_ai_columns(remaining_ai_columns))) {
+      }
+    }
+    if (OB_SUCC(ret) && OB_FAIL(ObAiColumnSqlService::delete_ai_column(
+                 trans, origin_table_schema.get_table_id(), column_id))) {
+      RS_LOG(WARN, "failed to delete ai column catalog row on drop column",
+             KR(ret), K(origin_table_schema.get_table_id()), K(column_id));
+    }
+  }
+  return ret;
+}
+
+// AI COLUMN: DROP COLUMN on an AI result column executed through the OFFLINE table
+// redefinition path (e.g. dropping the last LOB/JSON column of a table forces
+// DDL_TABLE_REDEFINITION instead of DDL_DROP_COLUMN_INSTANT). ObDDLService::drop_column_offline()
+// only removes the visible result column from the new table schema, so the 3 hidden sibling
+// columns and the oceanbase.__all_ai_column row would stay behind. Delete them here, inside the
+// redefinition transaction, before the new table schema is written.
+// Detection is intentionally loader-independent: the persisted AI result-column flag OR the
+// deterministic hidden sibling names in the ORIGIN schema (CREATE/ADD/MODIFY-created AI columns
+// all have them).
+int ObDDLService::drop_ai_column_cascade_offline(
+    const ObTableSchema &origin_table_schema,
+    const AlterTableSchema &alter_table_schema,
+    ObTableSchema &new_table_schema,
+    ObDDLOperator &ddl_operator,
+    common::ObMySQLTransaction &trans)
+{
+  int ret = OB_SUCCESS;
+  UNUSED(ddl_operator);
+  const char *hidden_prefixes[3] = {"__ai_state_", "__ai_request_", "__ai_spec_"};
+  for (ObTableSchema::const_column_iterator it = alter_table_schema.column_begin();
+       OB_SUCC(ret) && it != alter_table_schema.column_end(); ++it) {
+    const AlterColumnSchema *alter_column = static_cast<AlterColumnSchema *>(*it);
+    const ObColumnSchemaV2 *orig_column = NULL;
+    char sibling_name[OB_MAX_COLUMN_NAME_BUF_LENGTH] = {'\0'};
+    bool is_ai_result_column = false;
+    if (OB_ISNULL(alter_column)
+        || OB_DDL_DROP_COLUMN != alter_column->alter_type_) {
+      // only DROP COLUMN actions need the AI cascade
+    } else if (OB_ISNULL(orig_column = origin_table_schema.get_column_schema(
+                 alter_column->get_origin_column_name()))) {
+      // column already gone from the origin schema: nothing to cascade
+    } else if (orig_column->has_column_flag(AI_COLUMN_RESULT_COLUMN_FLAG)) {
+      is_ai_result_column = true;
+    } else {
+      for (int64_t i = 0; !is_ai_result_column && i < 3; ++i) {
+        if (OB_FAIL(databuff_printf(sibling_name, sizeof(sibling_name), "%s%lu",
+                                    hidden_prefixes[i], orig_column->get_column_id()))) {
+        } else if (NULL != origin_table_schema.get_column_schema(sibling_name)) {
+          is_ai_result_column = true;
+        }
+      }
+    }
+    if (OB_FAIL(ret)) {
+    } else if (!is_ai_result_column) {
+      // ordinary (non AI) column
+    } else {
+      const uint64_t column_id = orig_column->get_column_id();
+      // Guard: only proceed when all 3 hidden siblings can be located in the origin schema.
+      // If the id mapping is already stale (e.g. a previous offline redefinition renumbered
+      // columns), fail this DDL so the transaction rolls back WITHOUT any catalog/ai-def
+      // mutation; otherwise a failed publish would leave catalog and columns inconsistent.
+      for (int64_t i = 0; OB_SUCC(ret) && i < 3; ++i) {
+        if (OB_FAIL(databuff_printf(sibling_name, sizeof(sibling_name), "%s%lu",
+                                    hidden_prefixes[i], column_id))) {
+        } else if (NULL == origin_table_schema.get_column_schema(sibling_name)) {
+          ret = OB_ERR_UNEXPECTED;
+          RS_LOG(WARN, "ai column hidden sibling missing on offline drop column, refuse to "
+                       "cascade so catalog stays atomic",
+                 KR(ret), K(column_id), KCSTRING(sibling_name));
+        }
+      }
+      if (OB_FAIL(ret)) {
+        break;
+      }
+      // IMPORTANT: do NOT physically delete the hidden siblings from new_table_schema here.
+      // This code runs while the table-redefinition new schema is being assembled; deleting
+      // columns at this stage makes the redefinition data copy column-count mapping invalid
+      // and the DDL task fails with OB_ERR_UNEXPECTED (-4016) after the catalog row has already
+      // been removed. Mirror the instant path instead: keep the columns, mark them unused and
+      // rename them to SYS_C... so the redefinition copy stays consistent (their values are
+      // NULL by construction and they become invisible orphan "unused" columns).
+      // Keep the columns present (column-count mapping must stay consistent for the
+      // redefinition copy plan) and only mark them unused; the redefinition machinery purges
+      // unused columns when the new table schema takes effect (verified with plain columns),
+      // so the final published schema no longer exposes the AI hidden siblings.
+      for (int64_t i = 0; OB_SUCC(ret) && i < 3; ++i) {
+        ObColumnSchemaV2 *new_hidden = NULL;
+        if (OB_FAIL(databuff_printf(sibling_name, sizeof(sibling_name), "%s%lu",
+                                    hidden_prefixes[i], column_id))) {
+        } else if (OB_ISNULL(new_hidden = new_table_schema.get_column_schema(sibling_name))) {
+          // legacy definition without this sibling: nothing to drop
+        } else if (new_hidden->is_unused()) {
+          // already logically dropped
+        } else {
+          ObObj default_value;
+          default_value.set_null();
+          new_hidden->set_unused();
+          new_hidden->set_prev_column_id(new_hidden->get_column_id());
+          new_hidden->set_next_column_id(new_hidden->get_column_id());
+          new_hidden->drop_not_null_cst();
+          new_hidden->set_nullable(true);
+          if (OB_FAIL(new_hidden->set_cur_default_value(
+                       default_value, new_hidden->is_default_expr_v2_column()))) {
+          }
+        }
+      }
+      if (OB_SUCC(ret) && new_table_schema.get_ai_column_count() > 0) {
+        ObSEArray<ObAiColumnSchema, 2> remaining_ai_columns;
+        for (int64_t i = 0; OB_SUCC(ret) && i < new_table_schema.get_ai_column_count(); ++i) {
+          const ObAiColumnSchema &def = new_table_schema.get_ai_columns().at(i);
+          if (def.get_column_id() != column_id) {
+            if (OB_FAIL(remaining_ai_columns.push_back(def))) {
+            }
+          }
+        }
+        if (OB_SUCC(ret) && OB_FAIL(new_table_schema.set_ai_columns(remaining_ai_columns))) {
+        }
+      }
+      if (OB_SUCC(ret) && OB_FAIL(ObAiColumnSqlService::delete_ai_column(
+                   trans, origin_table_schema.get_table_id(), column_id))) {
+        RS_LOG(WARN, "failed to delete ai column catalog row in offline drop column",
+               KR(ret), K(origin_table_schema.get_table_id()), K(column_id));
+      }
     }
   }
   return ret;

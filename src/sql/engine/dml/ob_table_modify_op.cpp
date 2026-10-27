@@ -19,6 +19,15 @@
 #include "ob_table_modify_op.h"
 #include "share/ob_autoincrement_service.h"
 #include "query/session/ob_inner_sql_connection_access.h"
+#include "query/engine/ob_exec_context_access.h"
+#include "share/schema/ob_schema_getter_guard.h"
+#include "share/schema/ob_table_schema.h"
+#include "lib/string/ob_sql_string.h"
+#include "lib/time/ob_time_utility.h"
+#include "share/schema/ob_schema_struct.h"
+#include "sql/engine/dml/ob_ai_column_dml_helper.h"
+#include "sql/engine/ob_ai_column_sql_utils.h"
+#include "sql/session/ob_sql_session_info.h"
 #include "sql/engine/ob_physical_plan.h"
 #include "sql/engine/dml/ob_dml_service.h"
 
@@ -623,6 +632,11 @@ ObTableModifyOp::ObTableModifyOp(ObExecContext &ctx,
     execute_single_row_(false),
     dml_modify_rows_(ctx.get_allocator()),
     last_store_row_(),
+    ai_task_del_table_id_(OB_INVALID_ID),
+    ai_task_ins_buf_started_(false),
+    ai_column_cached_table_id_(OB_INVALID_ID),
+    ai_column_cached_guard_(nullptr),
+    ai_column_cached_table_schema_(nullptr),
     saved_session_(NULL)
 {
   obj_print_params_ = CREATE_OBJ_PRINT_PARAM(ctx_.get_my_session());
@@ -1012,6 +1026,628 @@ int ObTableModifyOp::execute_read(const char *sql, ObMySQLProxy::MySQLResult &re
  return ret;
 }
 
+// ================== AI COLUMN DML linkage (task-9) ==================
+// Task rows are buffered per statement and written/removed through the
+// FK-cascade-style extern-session inner connection in ai_column_flush_tasks(),
+// which is called from submit_all_dml_task() after the outer DAS tasks have
+// been executed. Everything stays inside the user transaction, so ROLLBACK /
+// statement abort removes both the hidden-column invalidation and the tasks.
+namespace
+{
+const char * const AI_TASK_INSERT_SQL_PREFIX =
+    "insert into oceanbase.__all_ai_column_task"
+    "(table_id, column_id, rowkey_predicate, request_id, state, retry_count,"
+    " eligible_ts, definition_version, database_name) values ";
+// At most one in-flight task per (row, AI result column): a repeated row change must
+// REPLACE the pending task instead of violating the task-table primary key. The upsert
+// keeps the rowkey predicate as the PK and refreshes the request/id/state/version so the
+// worker's stale-result guard drops any old attempt and the newest request wins.
+const char * const AI_TASK_INSERT_SQL_SUFFIX =
+    " on duplicate key update request_id = values(request_id), state = values(state),"
+    " retry_count = values(retry_count), eligible_ts = values(eligible_ts),"
+    " definition_version = values(definition_version),"
+    " database_name = values(database_name), last_error = NULL,"
+    " claim_token = 0, result_state = 0, result_value = NULL";
+const char * const AI_TASK_DELETE_SQL_PREFIX =
+    "delete from oceanbase.__all_ai_column_task where table_id = ";
+} // namespace
+
+int ObTableModifyOp::ai_column_find_column_idx(const UIntFixedArray &column_ids,
+                                               const uint64_t column_id,
+                                               int64_t &idx)
+{
+  int ret = OB_SUCCESS;
+  idx = -1;
+  for (int64_t i = 0; OB_SUCC(ret) && i < column_ids.count(); ++i) {
+    if (column_ids.at(i) == column_id) {
+      idx = i;
+      break;
+    }
+  }
+  if (OB_SUCC(ret) && OB_UNLIKELY(idx < 0)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai column: find_column_idx failed", K(ret), K(column_id),
+              K(column_ids.count()));
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_get_table(const uint64_t ref_table_id,
+                                         share::schema::ObSchemaGetterGuard *&schema_guard,
+                                         const share::schema::ObTableSchema *&table_schema)
+{
+  int ret = OB_SUCCESS;
+  schema_guard = nullptr;
+  table_schema = nullptr;
+  if (OB_NOT_NULL(ai_column_cached_table_schema_)
+      && ai_column_cached_table_id_ == ref_table_id) {
+    schema_guard = ai_column_cached_guard_;
+    table_schema = ai_column_cached_table_schema_;
+  } else if (OB_ISNULL(schema_guard = query::ObExecContextAccess::get_schema_guard(ctx_))) {
+    // Nested/inner execution (e.g. the task-table INSERT executed from the flush
+    // helper) may run without a usable schema guard. This is not an error for the
+    // AI-column hook: there is simply nothing to invalidate/queue here.
+    LOG_WARN("ai column: no schema guard, skip ai column hook", K(ref_table_id),
+              K(ctx_.get_my_session()->is_inner()),
+              K(ctx_.get_my_session()->is_user_session()));
+  } else if (OB_FAIL(schema_guard->get_table_schema(ref_table_id, table_schema))) {
+    LOG_WARN("ai column: get table schema failed, skip ai column hook", K(ret),
+              K(ref_table_id));
+    ret = OB_SUCCESS;
+    table_schema = nullptr;
+  } else if (OB_ISNULL(table_schema)) {
+    LOG_WARN("ai column: null table schema, skip ai column hook", K(ref_table_id));
+  } else {
+    ai_column_cached_table_id_ = ref_table_id;
+    ai_column_cached_guard_ = schema_guard;
+    ai_column_cached_table_schema_ = table_schema;
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_get_database_name(
+    share::schema::ObSchemaGetterGuard &schema_guard,
+    const share::schema::ObTableSchema &table_schema,
+    common::ObSqlString &db_name)
+{
+  int ret = OB_SUCCESS;
+  const share::schema::ObDatabaseSchema *db_schema = nullptr;
+  if (OB_FAIL(schema_guard.get_database_schema(table_schema.get_database_id(), db_schema))) {
+    LOG_WARN("ai column: get database schema failed", K(ret), K(table_schema.get_database_id()));
+  } else if (OB_ISNULL(db_schema)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(db_name.assign(db_schema->get_database_name_str()))) {
+    LOG_WARN("ai column: assign db name failed", K(ret));
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_write_datum_int(const UIntFixedArray &column_ids,
+                                               const ExprFixedArray &row,
+                                               const uint64_t column_id,
+                                               const int64_t value)
+{
+  int ret = OB_SUCCESS;
+  int64_t idx = -1;
+  if (OB_FAIL(ai_column_find_column_idx(column_ids, column_id, idx))) {
+  } else if (OB_UNLIKELY(idx >= row.count()) || OB_ISNULL(row.at(idx))) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai column: write_int bad row slot", K(ret), K(column_id), K(idx),
+              K(row.count()));
+  } else {
+    ObEvalCtx &eval_ctx = get_eval_ctx();
+    ObExpr *expr = row.at(idx);
+    expr->locate_datum_for_write(eval_ctx).set_int(value);
+    expr->set_evaluated_flag(eval_ctx);
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_write_datum_uint(const UIntFixedArray &column_ids,
+                                                const ExprFixedArray &row,
+                                                const uint64_t column_id,
+                                                const uint64_t value)
+{
+  int ret = OB_SUCCESS;
+  int64_t idx = -1;
+  if (OB_FAIL(ai_column_find_column_idx(column_ids, column_id, idx))) {
+  } else if (OB_UNLIKELY(idx >= row.count()) || OB_ISNULL(row.at(idx))) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai column: write_uint bad row slot", K(ret), K(column_id), K(idx),
+              K(row.count()));
+  } else {
+    ObEvalCtx &eval_ctx = get_eval_ctx();
+    ObExpr *expr = row.at(idx);
+    expr->locate_datum_for_write(eval_ctx).set_uint(value);
+    expr->set_evaluated_flag(eval_ctx);
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_write_datum_null(const UIntFixedArray &column_ids,
+                                                const ExprFixedArray &row,
+                                                const uint64_t column_id)
+{
+  int ret = OB_SUCCESS;
+  int64_t idx = -1;
+  if (OB_FAIL(ai_column_find_column_idx(column_ids, column_id, idx))) {
+  } else if (OB_UNLIKELY(idx >= row.count()) || OB_ISNULL(row.at(idx))) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai column: write_null bad row slot", K(ret), K(column_id), K(idx),
+              K(row.count()));
+  } else {
+    ObEvalCtx &eval_ctx = get_eval_ctx();
+    ObExpr *expr = row.at(idx);
+    expr->locate_datum_for_write(eval_ctx).set_null();
+    expr->set_evaluated_flag(eval_ctx);
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_read_datum_uint(const UIntFixedArray &column_ids,
+                                               const ExprFixedArray &row,
+                                               const uint64_t column_id,
+                                               uint64_t &value)
+{
+  int ret = OB_SUCCESS;
+  int64_t idx = -1;
+  ObDatum *datum = nullptr;
+  value = 0;
+  if (OB_FAIL(ai_column_find_column_idx(column_ids, column_id, idx))) {
+  } else if (OB_UNLIKELY(idx >= row.count()) || OB_ISNULL(row.at(idx))) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(row.at(idx)->eval(get_eval_ctx(), datum))) {
+    LOG_WARN("ai column: evaluate request datum failed", K(ret));
+  } else if (OB_ISNULL(datum) || datum->is_null()) {
+    // explicit internal sql did not provide the request id; treat as 0
+  } else {
+    ObObj obj;
+    if (OB_FAIL(datum->to_obj(obj, row.at(idx)->obj_meta_))) {
+      LOG_WARN("ai column: datum to obj failed", K(ret));
+    } else {
+      value = static_cast<uint64_t>(obj.get_uint64());
+    }
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_build_rowkey_predicate(
+    const share::schema::ObTableSchema &table_schema,
+    const UIntFixedArray &column_ids,
+    const ExprFixedArray &row,
+    common::ObSqlString &predicate)
+{
+  int ret = OB_SUCCESS;
+  common::ObSEArray<uint64_t, 4> rowkey_column_ids;
+  predicate.reuse();
+  if (OB_FAIL(table_schema.get_rowkey_column_ids(rowkey_column_ids))) {
+    LOG_WARN("ai column: get rowkey ids failed", K(ret));
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < rowkey_column_ids.count(); ++i) {
+    int64_t idx = -1;
+    ObDatum *datum = nullptr;
+    const share::schema::ObColumnSchemaV2 *column_schema = nullptr;
+    const uint64_t column_id = rowkey_column_ids.at(i);
+    ObArenaAllocator alloc(ObModIds::OB_MODULE_PAGE_ALLOCATOR, OB_MALLOC_NORMAL_BLOCK_SIZE);
+    char *buf = nullptr;
+    int64_t len = 0;
+    int64_t pos = 0;
+    if (OB_FAIL(ai_column_find_column_idx(column_ids, column_id, idx))) {
+    } else if (OB_UNLIKELY(idx >= row.count()) || OB_ISNULL(row.at(idx))) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_ISNULL(column_schema = table_schema.get_column_schema(column_id))) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("ai column: null rowkey column schema", K(ret), K(column_id));
+    } else if (OB_FAIL(row.at(idx)->eval(get_eval_ctx(), datum))) {
+      LOG_WARN("ai column: eval rowkey datum failed", K(ret));
+    } else if (OB_ISNULL(datum) || datum->is_null()) {
+      ret = OB_ERR_NULL_VALUE;
+      LOG_WARN("ai column: null rowkey datum", K(ret), K(column_id));
+    } else {
+      ObObj obj;
+      const ObString &column_name = column_schema->get_column_name_str();
+      if (OB_FAIL(datum->to_obj(obj, row.at(idx)->obj_meta_))) {
+        LOG_WARN("ai column: rowkey datum to obj failed", K(ret));
+      } else if (predicate.length() > 0 && OB_FAIL(predicate.append(" and "))) {
+        LOG_WARN("ai column: append predicate connector failed", K(ret));
+      } else if (OB_FAIL(ai_column_append_escaped_identifier(predicate, column_name))) {
+        LOG_WARN("ai column: append escaped rowkey column name failed", K(ret));
+      } else if (OB_FAIL(predicate.append(" = "))) {
+        LOG_WARN("ai column: append column name failed", K(ret));
+      } else if (ob_is_string_type(obj.get_type())) {
+        if (OB_FAIL(ai_column_append_rowkey_string_value(
+                predicate, obj.get_string(), obj.is_binary() || obj.is_varbinary()))) {
+          LOG_WARN("ai column: append encoded rowkey string failed", K(ret));
+        }
+      } else if (OB_FAIL(obj.print_sql_literal(buf, len, pos, alloc, obj_print_params_))) {
+        LOG_WARN("ai column: print rowkey literal failed", K(ret));
+      } else if (OB_FAIL(predicate.append(buf, pos))) {
+        LOG_WARN("ai column: append rowkey predicate failed", K(ret));
+      }
+    }
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_append_task_insert(const uint64_t table_id,
+                                                  const uint64_t column_id,
+                                                  const common::ObString &rowkey_predicate,
+                                                  const uint64_t request_id,
+                                                  const int64_t definition_version,
+                                                  const common::ObString &database_name)
+{
+  int ret = OB_SUCCESS;
+  if (ai_task_ins_buf_started_ && OB_FAIL(ai_task_ins_buf_.append(", "))) {
+    LOG_WARN("ai column: append values separator failed", K(ret));
+  } else if (OB_FAIL(ai_task_ins_buf_.append_fmt("(%lu, %lu, ", table_id, column_id))) {
+    LOG_WARN("ai column: append task values head failed", K(ret));
+  } else if (OB_FAIL(ai_column_append_sql_string_literal(ai_task_ins_buf_, rowkey_predicate))) {
+  } else if (OB_FAIL(ai_task_ins_buf_.append_fmt(
+                 ", %lu, %ld, 0, now(6), %ld, ",
+                 request_id,
+                 static_cast<int64_t>(AiColumnTaskRowState::PENDING),
+                 definition_version))) {
+    LOG_WARN("ai column: append task values body failed", K(ret));
+  } else if (OB_FAIL(ai_column_append_sql_string_literal(ai_task_ins_buf_, database_name))) {
+  } else if (OB_FAIL(ai_task_ins_buf_.append(")"))) {
+    LOG_WARN("ai column: append task values tail failed", K(ret));
+  } else {
+    ai_task_ins_buf_started_ = true;
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_append_task_delete(const uint64_t table_id,
+                                                  const common::ObString &rowkey_predicate)
+{
+  int ret = OB_SUCCESS;
+  if (OB_UNLIKELY(OB_INVALID_ID != ai_task_del_table_id_
+                  && ai_task_del_table_id_ != table_id)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("ai column: delete tasks of two tables unsupported",
+             K(ret), K(table_id), K(ai_task_del_table_id_));
+  } else {
+    ai_task_del_table_id_ = table_id;
+    if (!ai_task_del_buf_.empty() && OB_FAIL(ai_task_del_buf_.append(", "))) {
+      LOG_WARN("ai column: append delete separator failed", K(ret));
+    } else if (OB_FAIL(ai_column_append_sql_string_literal(ai_task_del_buf_, rowkey_predicate))) {
+      LOG_WARN("ai column: append encoded delete key failed", K(ret));
+    }
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_flush_tasks()
+{
+  int ret = OB_SUCCESS;
+  const bool has_insert = ai_task_ins_buf_started_;
+  const bool has_delete = OB_INVALID_ID != ai_task_del_table_id_;
+  if (!has_insert && !has_delete) {
+    // nothing to do
+  } else {
+    ObSQLSessionInfo *session = ctx_.get_my_session();
+    common::sqlclient::ObISQLConnectionGuard spi_guard;
+    common::sqlclient::ObISQLConnection *spi_conn = NULL;
+    common::sqlclient::ObISQLConnection *flush_conn = NULL;
+    void *saved_buf = NULL;
+    ObSQLSessionInfo::StmtSavedValue *saved_value = NULL;
+    bool session_saved = false;
+    int64_t saved_nested_count = 0;
+    int64_t affected_rows = 0;
+    if (OB_ISNULL(session)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_FAIL(query::ObInnerSQLConnectionAccess::
+                           create_spi_connection_with_external_session(session, spi_guard))) {
+      LOG_WARN("ai column: flush create spi conn failed", K(ret));
+    } else if (OB_ISNULL(spi_conn = spi_guard.get_ptr())) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_ISNULL(flush_conn = spi_conn)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_ISNULL(saved_buf = ob_malloc(sizeof(ObSQLSessionInfo::StmtSavedValue),
+                                               ObModIds::OB_SQL_SESSION))) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    } else if (FALSE_IT(saved_value = new (saved_buf) ObSQLSessionInfo::StmtSavedValue())) {
+    } else if (OB_FAIL(session->save_session(*saved_value))) {
+      LOG_WARN("ai column: flush save session failed", K(ret));
+    } else {
+      session_saved = true;
+      saved_nested_count = session->get_nested_count();
+      session->set_inner_session();
+      session->set_query_start_time(ObTimeUtility::current_time());
+      session->set_nested_count(-1);
+    }
+    if (OB_SUCC(ret) && has_delete) {
+      ObSqlString sql;
+      if (OB_FAIL(sql.append_fmt("%s%lu and rowkey_predicate in (",
+                                 AI_TASK_DELETE_SQL_PREFIX,
+                                 ai_task_del_table_id_))) {
+        LOG_WARN("ai column: flush build delete sql failed", K(ret));
+      }
+      if (OB_SUCC(ret) && OB_FAIL(sql.append(ai_task_del_buf_.string()))) {
+        LOG_WARN("ai column: append delete keys failed", K(ret));
+      }
+      if (OB_SUCC(ret) && OB_FAIL(sql.append(")"))) {
+      } else if (OB_SUCC(ret) && OB_FAIL(flush_conn->execute_write(
+                     ObString(sql.length(), sql.ptr()), affected_rows))) {
+        LOG_WARN("ai column: flush execute delete failed", K(ret), K(sql.string()));
+      } else {
+      }
+    }
+    if (OB_SUCC(ret) && has_insert) {
+      ObSqlString sql;
+      if (OB_FAIL(sql.append(AI_TASK_INSERT_SQL_PREFIX))
+          || OB_FAIL(sql.append(ai_task_ins_buf_.string()))
+          || OB_FAIL(sql.append(AI_TASK_INSERT_SQL_SUFFIX))) {
+        LOG_WARN("ai column: flush build insert sql failed", K(ret));
+      } else if (OB_FAIL(flush_conn->execute_write(
+                     ObString(sql.length(), sql.ptr()), affected_rows))) {
+        LOG_WARN("ai column: flush execute insert failed", K(ret), K(sql.string()));
+      } else {
+      }
+    }
+    if (session_saved) {
+      session->set_nested_count(saved_nested_count);
+      int tmp_ret = session->restore_session(*saved_value);
+      if (OB_SUCCESS != tmp_ret) {
+        LOG_WARN("ai column: flush restore session failed", K(tmp_ret));
+        if (OB_SUCCESS == ret) {
+          ret = tmp_ret;
+        }
+      }
+      saved_value->~StmtSavedValue();
+      ob_free(saved_buf);
+      saved_buf = NULL;
+      saved_value = NULL;
+    } else if (OB_NOT_NULL(saved_buf)) {
+      saved_value->~StmtSavedValue();
+      ob_free(saved_buf);
+      saved_buf = NULL;
+    }
+  }
+  if (OB_SUCC(ret)) {
+    ai_task_ins_buf_.reuse();
+    ai_task_del_buf_.reuse();
+    ai_task_ins_buf_started_ = false;
+    ai_task_del_table_id_ = OB_INVALID_ID;
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_handle_insert(const ObDMLBaseCtDef &dml_ctdef,
+                                             const ExprFixedArray &new_row)
+{
+  int ret = OB_SUCCESS;
+  ObSQLSessionInfo *session = ctx_.get_my_session();
+  ObSchemaGetterGuard *schema_guard = nullptr;
+  const ObTableSchema *table_schema = nullptr;
+  const uint64_t ref_table_id = dml_ctdef.das_base_ctdef_.index_tid_;
+  if (OB_UNLIKELY(!dml_ctdef.is_primary_index_)) {
+    // only the primary table ctdef carries all columns
+  } else if (OB_ISNULL(session)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (session->is_inner() && !session->is_user_session()
+             && ObSQLSessionInfo::AI_COLUMN_MODE_NORMAL == session->get_ai_column_internal_mode()) {
+    // bootstrap / metadata inner SQL must never touch AI task rows
+  } else if (session->is_ai_column_publish_mode()) {
+    // worker publish: result columns are written directly, no invalidation
+  } else if (OB_FAIL(ai_column_get_table(ref_table_id, schema_guard, table_schema))) {
+  } else if (OB_ISNULL(table_schema)
+             || table_schema->is_sys_table()
+             || table_schema->get_ai_column_count() <= 0) {
+    // recursion guard: the task-table INSERT issued by ai_column_flush_tasks() is a
+    // system-table write and must never trigger the AI-column hook again; tables
+    // without AI columns are no-ops as before.
+    if (OB_NOT_NULL(table_schema) && table_schema->is_sys_table()) {
+    }
+  } else {
+    const ObTableSchema::AiColumnArray &ai_columns = table_schema->get_ai_columns();
+    const uint64_t request_id = generate_ai_column_request_id();
+    ObSqlString db_name;
+    ObSqlString rowkey_predicate;
+    if (OB_FAIL(ai_column_get_database_name(*schema_guard, *table_schema, db_name))) {
+    } else if (OB_FAIL(ai_column_build_rowkey_predicate(
+                   *table_schema, dml_ctdef.column_ids_, new_row, rowkey_predicate))) {
+    } else {
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < ai_columns.count(); ++i) {
+      const ObAiColumnSchema &ai_column = ai_columns.at(i);
+      uint64_t hidden_state_column_id = 0;
+      uint64_t hidden_request_column_id = 0;
+      uint64_t hidden_spec_column_id = 0;
+      if (OB_FAIL(resolve_ai_hidden_column_ids(*table_schema, ai_column,
+                                               hidden_state_column_id,
+                                               hidden_request_column_id,
+                                               hidden_spec_column_id))) {
+        LOG_WARN("ai column: insert resolve hidden ids failed", K(ret), K(i));
+      } else if (OB_FAIL(ai_column_write_datum_null(dml_ctdef.column_ids_, new_row,
+                                             ai_column.get_column_id()))) {
+      } else if (OB_FAIL(ai_column_write_datum_int(dml_ctdef.column_ids_, new_row,
+                                                   hidden_state_column_id,
+                                                   static_cast<int64_t>(AiColumnHiddenState::PENDING)))) {
+      } else if (OB_FAIL(ai_column_write_datum_uint(dml_ctdef.column_ids_, new_row,
+                                                    hidden_request_column_id,
+                                                    request_id))) {
+      } else if (OB_FAIL(ai_column_write_datum_int(dml_ctdef.column_ids_, new_row,
+                                                   hidden_spec_column_id,
+                                                   ai_column.get_definition_version()))) {
+      } else if (OB_FAIL(ai_column_append_task_insert(ref_table_id,
+                                                      ai_column.get_column_id(),
+                                                      rowkey_predicate.string(),
+                                                      request_id,
+                                                      ai_column.get_definition_version(),
+                                                      db_name.string()))) {
+        LOG_WARN("ai column: insert append task failed", K(ret), K(i),
+                  K(ai_column.get_column_id()));
+      } else {
+      }
+    }
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_handle_update(const ObUpdCtDef &upd_ctdef,
+                                             const ExprFixedArray &old_row,
+                                             const ExprFixedArray &new_row)
+{
+  int ret = OB_SUCCESS;
+  ObSQLSessionInfo *session = ctx_.get_my_session();
+  ObSchemaGetterGuard *schema_guard = nullptr;
+  const ObTableSchema *table_schema = nullptr;
+  const uint64_t ref_table_id = upd_ctdef.das_base_ctdef_.index_tid_;
+  if (OB_UNLIKELY(!upd_ctdef.is_primary_index_)) {
+  } else if (OB_ISNULL(session)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (session->is_inner() && !session->is_user_session()
+             && ObSQLSessionInfo::AI_COLUMN_MODE_NORMAL == session->get_ai_column_internal_mode()) {
+    // bootstrap / metadata inner SQL must never touch AI task rows
+  } else if (session->is_ai_column_publish_mode()) {
+    // worker publish
+  } else if (OB_FAIL(ai_column_get_table(ref_table_id, schema_guard, table_schema))) {
+  } else if (OB_ISNULL(table_schema)
+             || table_schema->is_sys_table()
+             || table_schema->get_ai_column_count() <= 0) {
+    if (OB_NOT_NULL(table_schema) && table_schema->is_sys_table()) {
+    }
+  } else {
+    const ObTableSchema::AiColumnArray &ai_columns = table_schema->get_ai_columns();
+    const UIntFixedArray &column_ids = upd_ctdef.column_ids_;
+    const ColContentFixedArray &assign_columns = upd_ctdef.assign_columns_;
+    const int64_t full_row_base = upd_ctdef.full_row_.count() - assign_columns.count();
+    // Find affected AI columns: the resolver adds implicit assignments to the
+    // hidden request column of every invalidated AI column. Internal SQL in
+    // RETRY mode assigns the same hidden columns explicitly.
+    ObSEArray<int64_t, 2> affected_ai_columns;
+    ObSEArray<int64_t, 2> affected_assign_idxs;
+    bool has_implicit_request = false;
+    if (OB_UNLIKELY(full_row_base < 0)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("ai column: bad full row layout", K(ret), K(upd_ctdef.full_row_.count()),
+               K(assign_columns.count()));
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < ai_columns.count(); ++i) {
+      const ObAiColumnSchema &ai_column = ai_columns.at(i);
+      uint64_t hidden_state_column_id = 0;
+      uint64_t hidden_request_column_id = 0;
+      uint64_t hidden_spec_column_id = 0;
+      bool found = false;
+      if (OB_FAIL(resolve_ai_hidden_column_ids(*table_schema, ai_column,
+                                               hidden_state_column_id,
+                                               hidden_request_column_id,
+                                               hidden_spec_column_id))) {
+        LOG_WARN("ai column: update resolve hidden ids failed", K(ret), K(i));
+      }
+      for (int64_t j = 0; OB_SUCC(ret) && !found && j < assign_columns.count(); ++j) {
+        const uint64_t projector_idx = assign_columns.at(j).projector_index_;
+        if (OB_UNLIKELY(projector_idx >= static_cast<uint64_t>(column_ids.count()))) {
+          ret = OB_ERR_UNEXPECTED;
+        } else if (column_ids.at(projector_idx) == hidden_request_column_id) {
+          found = true;
+          if (OB_FAIL(affected_ai_columns.push_back(i))
+              || OB_FAIL(affected_assign_idxs.push_back(j))) {
+            LOG_WARN("ai column: push affected column failed", K(ret));
+          } else if (assign_columns.at(j).is_implicit_) {
+            has_implicit_request = true;
+          }
+        }
+      }
+    }
+    if (OB_SUCC(ret) && !affected_ai_columns.empty()) {
+      const uint64_t new_request_id = has_implicit_request ? generate_ai_column_request_id() : 0;
+      ObSqlString db_name;
+      ObSqlString new_predicate;
+      if (OB_FAIL(ai_column_get_database_name(*schema_guard, *table_schema, db_name))) {
+      } else if (OB_FAIL(ai_column_build_rowkey_predicate(
+                     *table_schema, column_ids, new_row, new_predicate))) {
+      }
+      // PK change: the task of the old row must be removed as well; the new row gets
+      // a new task whose rowkey_predicate references the NEW primary key.
+      if (OB_SUCC(ret) && upd_ctdef.das_base_ctdef_.is_update_pk_) {
+        ObSqlString old_predicate;
+        if (OB_FAIL(ai_column_build_rowkey_predicate(
+                *table_schema, column_ids, old_row, old_predicate))) {
+        } else if (OB_FAIL(ai_column_append_task_delete(ref_table_id,
+                                                        old_predicate.string()))) {
+        }
+      }
+      for (int64_t k = 0; OB_SUCC(ret) && k < affected_ai_columns.count(); ++k) {
+        const ObAiColumnSchema &ai_column = ai_columns.at(affected_ai_columns.at(k));
+        const int64_t assign_idx = affected_assign_idxs.at(k);
+        uint64_t column_request_id = 0;
+        uint64_t hidden_state_column_id = 0;
+        uint64_t hidden_request_column_id = 0;
+        uint64_t hidden_spec_column_id = 0;
+        if (OB_FAIL(resolve_ai_hidden_column_ids(*table_schema, ai_column,
+                                                 hidden_state_column_id,
+                                                 hidden_request_column_id,
+                                                 hidden_spec_column_id))) {
+          LOG_WARN("ai column: update resolve hidden ids(2) failed", K(ret), K(k));
+        } else if (has_implicit_request && assign_columns.at(assign_idx).is_implicit_) {
+          column_request_id = new_request_id;
+          // Placeholder assignment (0) from the resolver: rewrite the runtime
+          // datum in both the row image and the assignment slot that storage
+          // writes for in-place updates.
+          if (OB_FAIL(ai_column_write_datum_uint(column_ids, new_row,
+                                                hidden_request_column_id,
+                                                column_request_id))) {
+          } else if (OB_UNLIKELY(full_row_base + assign_idx >= upd_ctdef.full_row_.count())
+                     || OB_ISNULL(upd_ctdef.full_row_.at(full_row_base + assign_idx))) {
+            ret = OB_ERR_UNEXPECTED;
+          } else {
+            ObEvalCtx &eval_ctx = get_eval_ctx();
+            ObExpr *expr = upd_ctdef.full_row_.at(full_row_base + assign_idx);
+            expr->locate_datum_for_write(eval_ctx).set_uint(column_request_id);
+            expr->set_evaluated_flag(eval_ctx);
+          }
+        } else if (OB_FAIL(ai_column_read_datum_uint(column_ids, new_row,
+                                                     hidden_request_column_id,
+                                                     column_request_id))) {
+        }
+        if (OB_FAIL(ret)) {
+        } else if (OB_FAIL(ai_column_append_task_insert(ref_table_id,
+                                                        ai_column.get_column_id(),
+                                                        new_predicate.string(),
+                                                        column_request_id,
+                                                        ai_column.get_definition_version(),
+                                                        db_name.string()))) {
+        }
+      }
+    }
+  }
+  return ret;
+}
+
+int ObTableModifyOp::ai_column_handle_delete(const ObDMLBaseCtDef &dml_ctdef,
+                                             const ExprFixedArray &old_row)
+{
+  int ret = OB_SUCCESS;
+  ObSQLSessionInfo *session = ctx_.get_my_session();
+  ObSchemaGetterGuard *schema_guard = nullptr;
+  const ObTableSchema *table_schema = nullptr;
+  const uint64_t ref_table_id = dml_ctdef.das_base_ctdef_.index_tid_;
+  if (OB_UNLIKELY(!dml_ctdef.is_primary_index_)) {
+  } else if (OB_ISNULL(session)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (session->is_inner() && !session->is_user_session()
+             && ObSQLSessionInfo::AI_COLUMN_MODE_NORMAL == session->get_ai_column_internal_mode()) {
+    // bootstrap / metadata inner SQL must never touch AI task rows
+  } else if (session->is_ai_column_publish_mode()) {
+  } else if (OB_FAIL(ai_column_get_table(ref_table_id, schema_guard, table_schema))) {
+  } else if (OB_ISNULL(table_schema)
+             || table_schema->is_sys_table()
+             || table_schema->get_ai_column_count() <= 0) {
+    if (OB_NOT_NULL(table_schema) && table_schema->is_sys_table()) {
+    }
+  } else {
+    ObSqlString old_predicate;
+    if (OB_FAIL(ai_column_build_rowkey_predicate(
+            *table_schema, dml_ctdef.column_ids_, old_row, old_predicate))) {
+    } else if (OB_FAIL(ai_column_append_task_delete(ref_table_id,
+                                                    old_predicate.string()))) {
+    }
+  }
+  return ret;
+}
+
 int ObTableModifyOp::check_stack()
 {
   int ret = OB_SUCCESS;
@@ -1051,6 +1687,8 @@ OperatorOpenOrder ObTableModifyOp::get_operator_open_order() const
 int ObTableModifyOp::submit_all_dml_task()
 {
   int ret = OB_SUCCESS;
+  // AI COLUMN: task rows are flushed from the row-processing phase (inside the handlers),
+  // which is the FK-cascade-like timing where nested extern-session writes are legal.
   if (dml_rtctx_.das_ref_.has_task()) {
     if (dml_rtctx_.need_pick_del_task_first() &&
                 OB_FAIL(dml_rtctx_.das_ref_.pick_del_task_to_first())) {

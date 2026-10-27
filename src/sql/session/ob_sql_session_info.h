@@ -626,6 +626,23 @@ public:
   {
     return inner_flag_;
   }
+  // AI COLUMN internal execution mode (task-3/task-8/task-9/task-11 shared contract):
+  // NORMAL = user SQL; RETRY = ALTER TABLE ... RETRY inner update; PUBLISH = worker
+  // publish update; STRICT_PROBE = ai_column_strict_read whole-column probe.
+  // Internal modes let the resolver see hidden AI columns (state/request/spec) and let
+  // DML hooks distinguish engine writes from user writes.
+  enum AiColumnInternalMode
+  {
+    AI_COLUMN_MODE_NORMAL = 0,
+    AI_COLUMN_MODE_RETRY = 1,
+    AI_COLUMN_MODE_PUBLISH = 2,
+    AI_COLUMN_MODE_STRICT_PROBE = 3,
+  };
+  inline void set_ai_column_internal_mode(const int64_t mode) { ai_column_internal_mode_ = mode; }
+  inline int64_t get_ai_column_internal_mode() const { return ai_column_internal_mode_; }
+  inline bool is_ai_column_internal() const { return AI_COLUMN_MODE_NORMAL != ai_column_internal_mode_; }
+  inline bool is_ai_column_publish_mode() const { return AI_COLUMN_MODE_PUBLISH == ai_column_internal_mode_; }
+  inline bool is_ai_column_retry_mode() const { return AI_COLUMN_MODE_RETRY == ai_column_internal_mode_; }
   void reset_audit_record(bool need_retry = false)
   {
     if (!need_retry) {
@@ -986,6 +1003,7 @@ private:
   bool is_ignore_stmt_;
   ObSessionDDLInfo ddl_info_;
   bool is_table_name_hidden_;
+  int64_t ai_column_internal_mode_;
   ObPieceCache* piece_cache_;
   bool is_load_data_exec_session_;
   ObSqlString pl_exact_err_msg_;

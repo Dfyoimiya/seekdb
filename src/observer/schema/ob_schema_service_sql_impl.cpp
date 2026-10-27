@@ -726,6 +726,13 @@ int ObSchemaServiceSQLImpl::get_not_core_table_schemas(
       }
       begin = end;
     }
+    // Attach the persisted async AI COLUMN definitions (oceanbase.__all_ai_column).
+    // The catalog is tiny, so a single full scan per batch is cheaper than an IN list.
+    if (OB_SUCC(ret) && !GCTX.in_bootstrap_ && not_core_schemas.count() > 0
+        && OB_FAIL(fetch_all_ai_column_info(schema_status, schema_version, sql_client,
+                                            not_core_schemas))) {
+      LOG_WARN("failed to fetch all ai column info", KR(ret), "table_count", not_core_schemas.count());
+    }
     for (int64_t i = 0; OB_SUCC(ret) && i < not_core_schemas.count(); ++i) {
       if (OB_ISNULL(not_core_schemas.at(i))) {
         ret = OB_ERR_UNEXPECTED;
@@ -2339,6 +2346,133 @@ int ObSchemaServiceSQLImpl::fetch_all_table_info(const ObRefreshSchemaStatus &sc
     }
   }
 
+  return ret;
+}
+
+int ObSchemaServiceSQLImpl::fetch_ai_column_info(
+    const ObRefreshSchemaStatus &schema_status,
+    const uint64_t table_id,
+    const int64_t schema_version,
+    common::ObISQLClient &sql_client,
+    ObTableSchema &table_schema)
+{
+  int ret = OB_SUCCESS;
+  ObMySQLResult *result = NULL;
+  ObSqlString sql;
+  const int64_t snapshot_timestamp = schema_status.snapshot_timestamp_;
+  DEFINE_SQL_CLIENT_RETRY_WEAK_WITH_SNAPSHOT(sql_client, snapshot_timestamp);
+  int64_t fetched_count = 0;
+  // Only user tables may have AI columns; skipping system/inner tables also prevents
+  // recursion while the __all_ai_column schema itself is being loaded during bootstrap.
+  if (GCTX.in_bootstrap_ || !table_schema.is_user_table()) {
+  } else {
+    const uint64_t extract_table_id = ObSchemaUtils::get_extract_schema_id(table_id);
+    SMART_VAR(ObMySQLProxy::MySQLResult, res) {
+      if (OB_FAIL(sql.append_fmt("SELECT * FROM %s WHERE table_id = %lu",
+                                 OB_ALL_AI_COLUMN_TNAME, extract_table_id))) {
+        LOG_WARN("failed to build fetch ai column sql", KR(ret), K(extract_table_id));
+      } else if (OB_FAIL(sql_client_retry_weak.read(res, sql.ptr()))) {
+        LOG_WARN("failed to read ai column catalog", KR(ret), K(sql));
+      } else if (OB_ISNULL(result = res.get_result())) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("ai column catalog result is null", KR(ret), K(sql));
+      } else {
+        ObAiColumnSchema ai_column;
+        int64_t catalog_schema_version = 0;
+        while (OB_SUCC(ret) && OB_SUCC(result->next())) {
+          if (OB_FAIL(ObSchemaRetrieveUtils::retrieve_ai_column_schema(
+                  *result, ai_column, catalog_schema_version))) {
+            LOG_WARN("failed to retrieve ai column schema", KR(ret), K(table_id));
+          } else if (catalog_schema_version > 0
+                     && catalog_schema_version > table_schema.get_schema_version()) {
+            // Catalog row belongs to a newer DDL version than the loaded table row.
+            LOG_INFO("skip newer ai column catalog row", K(extract_table_id),
+                     K(catalog_schema_version), K(table_schema.get_schema_version()));
+          } else if (OB_FAIL(table_schema.add_ai_column(ai_column))) {
+            LOG_WARN("failed to attach ai column schema", KR(ret), K(ai_column));
+          } else {
+            ++fetched_count;
+          }
+        }
+        if (OB_ITER_END == ret) {
+          ret = OB_SUCCESS;
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    LOG_INFO("fetch ai column info", K(table_id), K(fetched_count),
+             K(table_schema.get_ai_column_count()));
+  }
+  return ret;
+}
+
+int ObSchemaServiceSQLImpl::fetch_all_ai_column_info(
+    const ObRefreshSchemaStatus &schema_status,
+    const int64_t schema_version,
+    common::ObISQLClient &sql_client,
+    common::ObArray<ObTableSchema *> &table_schema_array)
+{
+  int ret = OB_SUCCESS;
+  ObMySQLResult *result = NULL;
+  ObSqlString sql;
+  const int64_t snapshot_timestamp = schema_status.snapshot_timestamp_;
+  DEFINE_SQL_CLIENT_RETRY_WEAK_WITH_SNAPSHOT(sql_client, snapshot_timestamp);
+  int64_t fetched_count = 0;
+  UNUSED(schema_version);
+  bool has_user_table = false;
+  for (int64_t i = 0; !has_user_table && i < table_schema_array.count(); ++i) {
+    has_user_table = (NULL != table_schema_array.at(i) && table_schema_array.at(i)->is_user_table());
+  }
+  if (GCTX.in_bootstrap_ || !has_user_table) {
+  } else {
+    SMART_VAR(ObMySQLProxy::MySQLResult, res) {
+      if (OB_FAIL(sql.append_fmt("SELECT * FROM %s", OB_ALL_AI_COLUMN_TNAME))) {
+        LOG_WARN("failed to build fetch all ai column sql", KR(ret));
+      } else if (OB_FAIL(sql_client_retry_weak.read(res, sql.ptr()))) {
+        LOG_WARN("failed to read ai column catalog", KR(ret), K(sql));
+      } else if (OB_ISNULL(result = res.get_result())) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("ai column catalog result is null", KR(ret), K(sql));
+      } else {
+        while (OB_SUCC(ret) && OB_SUCC(result->next())) {
+          ObAiColumnSchema ai_column;
+          int64_t catalog_schema_version = 0;
+          if (OB_FAIL(ObSchemaRetrieveUtils::retrieve_ai_column_schema(
+                  *result, ai_column, catalog_schema_version))) {
+            LOG_WARN("failed to retrieve ai column schema", KR(ret));
+          } else {
+            bool matched = false;
+            for (int64_t i = 0; OB_SUCC(ret) && !matched && i < table_schema_array.count(); ++i) {
+              ObTableSchema *table_schema = table_schema_array.at(i);
+              if (OB_ISNULL(table_schema) || !table_schema->is_user_table()
+                  || ObSchemaUtils::get_extract_schema_id(table_schema->get_table_id())
+                         != ai_column.get_table_id()) {
+                // not this table
+              } else if (catalog_schema_version > 0
+                         && catalog_schema_version > table_schema->get_schema_version()) {
+                LOG_INFO("skip newer ai column catalog row",
+                         K(catalog_schema_version), K(table_schema->get_schema_version()),
+                         K(ai_column));
+              } else if (OB_FAIL(table_schema->add_ai_column(ai_column))) {
+                LOG_WARN("failed to attach ai column schema", KR(ret), K(ai_column));
+              } else {
+                matched = true;
+                ++fetched_count;
+              }
+            }
+          }
+        }
+        if (OB_ITER_END == ret) {
+          ret = OB_SUCCESS;
+        }
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    LOG_INFO("fetch all ai column info", K(fetched_count),
+             "table_count", table_schema_array.count());
+  }
   return ret;
 }
 
@@ -4082,6 +4216,9 @@ int ObSchemaServiceSQLImpl::get_not_core_table_schema(
                                       sql_client, allocator, table_schema))) {
   } else if (OB_FAIL(fetch_column_info(schema_status, table_id, schema_version,
                                        sql_client, table_schema))) {
+  } else if (!is_schema_fetch_dependency
+             && OB_FAIL(fetch_ai_column_info(schema_status, table_id, schema_version,
+                                             sql_client, *table_schema))) {
   } else if (!is_schema_fetch_dependency
              && OB_FAIL(fetch_partition_info(schema_status, table_id, schema_version,
                                              sql_client, table_schema))) {

@@ -25,6 +25,7 @@
 #include "share/rc/ob_server_runtime.h"
 #include "share/schema/ob_schema_service.h"
 #include "share/schema/ob_table_sql_service.h"
+#include "share/schema/ai_column_sql_service.h"
 #include "storage/tablelock/ob_lock_inner_connection_util.h"
 
 using namespace oceanbase::rootserver;
@@ -425,6 +426,17 @@ int ObDropTableHelper::operate_schemas_()
           if (OB_FAIL(drop_table_(*table_schema, &ddl_stmt_str))) {
           }
         }
+      }
+
+      // AI COLUMN: remove the oceanbase.__all_ai_column rows of the dropped table in the same
+      // DDL transaction (no history table is kept). Note: for DROP ... TO RECYCLEBIN the rows
+      // are deleted as well; restoring a recycled table therefore loses its AI COLUMN
+      // definitions (documented limitation, restore is not part of the AI COLUMN spec).
+      if (OB_SUCC(ret)
+          && OB_FAIL(ObAiColumnSqlService::delete_ai_columns_by_table(
+                     get_trans_(), table_schema->get_table_id()))) {
+        LOG_WARN("failed to delete ai column catalog rows on drop table", KR(ret),
+                 K(table_schema->get_table_id()));
       }
 
       if (FAILEDx(deal_with_mock_fk_parent_tables_(i))) {

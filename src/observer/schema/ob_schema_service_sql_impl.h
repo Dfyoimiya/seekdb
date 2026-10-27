@@ -613,6 +613,18 @@ private:
                             common::ObArray<ObTableSchema *> &table_schema_array,
                             const uint64_t *table_ids = NULL,
                             const int64_t table_ids_size = 0);
+  // Loads oceanbase.__all_ai_column rows for one table into table_schema.ai_columns_.
+  int fetch_ai_column_info(const ObRefreshSchemaStatus &schema_status,
+                           const uint64_t table_id,
+                           const int64_t schema_version,
+                           common::ObISQLClient &sql_client,
+                           ObTableSchema &table_schema);
+  // Batch variant: reads the (tiny) oceanbase.__all_ai_column catalog once and attaches
+  // every row to the matching user table schema in table_schema_array.
+  int fetch_all_ai_column_info(const ObRefreshSchemaStatus &schema_status,
+                               const int64_t schema_version,
+                               common::ObISQLClient &sql_client,
+                               common::ObArray<ObTableSchema *> &table_schema_array);
   int fetch_all_constraint_info_ignore_inner_table(const ObRefreshSchemaStatus &schema_status,
                                                    const int64_t schema_version,
                                                    common::ObISQLClient &sql_client,

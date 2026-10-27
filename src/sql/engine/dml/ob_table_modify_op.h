@@ -17,6 +17,7 @@
 #ifndef OCEANBASE_SQL_ENGINE_DML_OB_TABLE_MODIFY_OP_
 #define OCEANBASE_SQL_ENGINE_DML_OB_TABLE_MODIFY_OP_
 
+#include "lib/string/ob_sql_string.h"
 #include "sql/engine/ob_operator.h"
 #include "sql/engine/dml/ob_dml_ctx_define.h"
 #include "sql/session/ob_inner_sql_connection.h"
@@ -25,6 +26,14 @@
 
 namespace oceanbase
 {
+namespace share
+{
+namespace schema
+{
+class ObSchemaGetterGuard;
+class ObTableSchema;
+} // namespace schema
+} // namespace share
 namespace sql
 {
 
@@ -232,6 +241,25 @@ public:
   int execute_write(const char *sql);
   int execute_read(const char *sql, common::ObMySQLProxy::MySQLResult &res);
   int check_stack();
+  // ---- AI COLUMN DML linkage (task-9) ----
+  // Called once per affected primary-table row from ObDMLService::process_*_row.
+  // Writes the hidden state/request/spec datums of the affected AI columns into
+  // the new row image and queues the task rows (buffered; flushed by
+  // ai_column_flush_tasks() before the statement ends, same transaction).
+  // Session mode: NORMAL (user DML) invalidates + queues; PUBLISH (worker
+  // publish) returns immediately; RETRY (internal retry/backfill UPDATE) keeps
+  // the explicit hidden-column assignments of the internal SQL and queues tasks.
+  int ai_column_handle_insert(const ObDMLBaseCtDef &dml_ctdef,
+                              const ExprFixedArray &new_row);
+  int ai_column_handle_update(const ObUpdCtDef &upd_ctdef,
+                              const ExprFixedArray &old_row,
+                              const ExprFixedArray &new_row);
+  int ai_column_handle_delete(const ObDMLBaseCtDef &dml_ctdef,
+                              const ExprFixedArray &old_row);
+  // Flush buffered task-row INSERT/DELETE SQL in the user transaction. Called
+  // from submit_all_dml_task(), after the outer DAS tasks were executed (the
+  // same point where FK cascade executes its inner SQL).
+  int ai_column_flush_tasks();
   bool is_nested_session() { return ObSQLUtils::is_nested_sql(&ctx_); }
   bool is_fk_nested_session() { return ObSQLUtils::is_fk_nested_sql(&ctx_); }
   bool need_foreign_key_checks() { return need_foreign_key_check_; }
@@ -259,6 +287,43 @@ protected:
   virtual int inner_close();
 
   int get_gi_task();
+  // ---- AI COLUMN DML helper routines (task-9) ----
+  int ai_column_get_table(const uint64_t ref_table_id,
+                          share::schema::ObSchemaGetterGuard *&schema_guard,
+                          const share::schema::ObTableSchema *&table_schema);
+  int ai_column_get_database_name(share::schema::ObSchemaGetterGuard &schema_guard,
+                                  const share::schema::ObTableSchema &table_schema,
+                                  common::ObSqlString &db_name);
+  static int ai_column_find_column_idx(const UIntFixedArray &column_ids,
+                                       const uint64_t column_id,
+                                       int64_t &idx);
+  int ai_column_write_datum_int(const UIntFixedArray &column_ids,
+                                const ExprFixedArray &row,
+                                const uint64_t column_id,
+                                const int64_t value);
+  int ai_column_write_datum_uint(const UIntFixedArray &column_ids,
+                                 const ExprFixedArray &row,
+                                 const uint64_t column_id,
+                                 const uint64_t value);
+  int ai_column_write_datum_null(const UIntFixedArray &column_ids,
+                                 const ExprFixedArray &row,
+                                 const uint64_t column_id);
+  int ai_column_read_datum_uint(const UIntFixedArray &column_ids,
+                                const ExprFixedArray &row,
+                                const uint64_t column_id,
+                                uint64_t &value);
+  int ai_column_build_rowkey_predicate(const share::schema::ObTableSchema &table_schema,
+                                       const UIntFixedArray &column_ids,
+                                       const ExprFixedArray &row,
+                                       common::ObSqlString &predicate);
+  int ai_column_append_task_insert(const uint64_t table_id,
+                                   const uint64_t column_id,
+                                   const common::ObString &rowkey_predicate,
+                                   const uint64_t request_id,
+                                   const int64_t definition_version,
+                                   const common::ObString &database_name);
+  int ai_column_append_task_delete(const uint64_t table_id,
+                                   const common::ObString &rowkey_predicate);
   //It is used for the execution without routing through DAS.
   //In this case, the DML operator only allows to modify a single table,
   //and the table location is specified by the scheduling framework.
@@ -313,6 +378,16 @@ public:
   ObDMLModifyRowsList dml_modify_rows_;
   ObSEArray<ObForeignKeyChecker *, 4> fk_checkers_;
   ObChunkDatumStore::ShadowStoredRow last_store_row_;
+  // AI COLUMN DML: buffered task-row SQL, flushed by ai_column_flush_tasks().
+  common::ObSqlString ai_task_ins_buf_;
+  common::ObSqlString ai_task_del_buf_;
+  uint64_t ai_task_del_table_id_;
+  bool ai_task_ins_buf_started_;
+  // per-statement cache of the target table schema (avoids a schema lookup on
+  // every DML row for tables that have no AI column)
+  uint64_t ai_column_cached_table_id_;
+  share::schema::ObSchemaGetterGuard *ai_column_cached_guard_;
+  const share::schema::ObTableSchema *ai_column_cached_table_schema_;
 private:
   ObSQLSessionInfo::StmtSavedValue *saved_session_;
   char saved_session_buf_[sizeof(ObSQLSessionInfo::StmtSavedValue)] __attribute__((aligned (16)));;

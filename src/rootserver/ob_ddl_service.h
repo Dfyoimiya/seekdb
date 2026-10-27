@@ -211,6 +211,13 @@ public:
   int generate_tables_tablet_id(ObIArray<ObTableSchema> &table_schemas);
   int generate_tablet_id(ObTableSchema &schema,
                          share::ObIDGenerator *batch_id_generator = NULL);
+  // AI COLUMN: best-effort post-DDL backfill of the task rows for AI columns affected by
+  // ALTER TABLE ADD/MODIFY COLUMN (existing business rows have no hidden state yet). Runs
+  // after the DDL transaction commits; failures are logged and never fail the DDL.
+  int ai_column_backfill_tasks_after_alter(const common::ObString &database_name,
+                                           const share::schema::ObTableSchema &origin_table_schema,
+                                           const share::schema::ObTableSchema &alter_table_schema,
+                                           const share::schema::ObTableSchema &new_table_schema);
   int alter_table_column(
       const share::schema::ObTableSchema &origin_table_schema,
       const share::schema::AlterTableSchema & alter_table_schema,
@@ -1977,6 +1984,24 @@ private:
       common::ObMySQLTransaction &trans,
       ObTableSchema &new_table_schema,
       common::hash::ObHashSet<ObColumnNameHashWrapper> &update_column_name_set);
+  // AI COLUMN: when the dropped column is an AI result column, logically drop its 3 hidden
+  // sibling columns (__ai_state_/__ai_request_/__ai_spec_<colid>) in the same DDL transaction,
+  // remove the definition from new_table_schema and delete the oceanbase.__all_ai_column row.
+  int drop_ai_column_cascade(
+      const ObTableSchema &origin_table_schema,
+      const uint64_t column_id,
+      ObDDLOperator &ddl_operator,
+      common::ObMySQLTransaction &trans,
+      ObTableSchema &new_table_schema);
+  // AI COLUMN: same cascade for DROP COLUMN executed through the offline table-redefinition
+  // path (drop_column_offline only removes the result column; hidden siblings + catalog row
+  // must be removed from the new table schema / catalog in the same transaction).
+  int drop_ai_column_cascade_offline(
+      const ObTableSchema &origin_table_schema,
+      const AlterTableSchema &alter_table_schema,
+      ObTableSchema &new_table_schema,
+      ObDDLOperator &ddl_operator,
+      common::ObMySQLTransaction &trans);
   int drop_column_offline(const ObTableSchema &origin_table_schema,
                           ObTableSchema &new_table_schema,
                           ObSchemaGetterGuard &schema_guard, const ObString &orig_column_name,

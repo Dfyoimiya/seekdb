@@ -2447,6 +2447,80 @@ all_ai_model_endpoint_def = dict(
 def_table_schema(**all_ai_model_endpoint_def)
 
 
+# 1131: __all_ai_column
+# Persisted catalog of async AI COLUMN definitions (table-scoped). One row per AI column;
+# rowkey = (table_id, column_id) where column_id is the user-visible AI result column id.
+# Written/updated/deleted inside the DDL transaction together with __all_table/__all_column
+# (see share/schema/ai_column_sql_service.h). No history table is kept.
+all_ai_column_def = dict(
+    owner = 'aicol',
+    table_name = '__all_ai_column',
+    table_id = '1131',
+    table_type = 'SYSTEM_TABLE',
+    gm_columns = ['gmt_create', 'gmt_modified'],
+    rowkey_columns = [
+      ('table_id', 'int'),
+      ('column_id', 'int')
+    ],
+
+    is_cluster_private = False,
+    meta_record_in_sys = False,
+    normal_columns = [
+        ('column_name', 'varchar:128', 'false'),
+        ('ai_func_type', 'int', 'false', 0),
+        ('model_name', 'varchar:128', 'false'),
+        ('normalized_expr', 'longtext', 'true'),
+        ('content_expr_sql', 'longtext', 'true'),
+        ('config_json', 'longtext', 'true'),
+        ('sync_mode', 'int', 'false', 0),
+        ('max_retries', 'int', 'false', 0),
+        ('target_type', 'int', 'false', 0),
+        ('target_dim', 'int', 'false', 0),
+        ('type_prompt', 'varchar:512', 'true'),
+        ('state_column_id', 'int', 'false', 0),
+        ('request_column_id', 'int', 'false', 0),
+        ('result_spec_column_id', 'int', 'false', 0),
+        ('definition_version', 'int', 'false', 0),
+        ('schema_version', 'int', 'false', 0),
+        ('dependency_column_ids', 'varchar:2048', 'true'),
+        ('database_name', 'varchar:128', 'true')
+    ]
+)
+def_table_schema(**all_ai_column_def)
+
+
+# SPIKE-ONLY (AICOL-P0-A): tentative AI-column task table, table_id 1132 reserved
+# by design 03-ai-column-design.md §4.4. Phase 2 keeps/replaces this definition.
+all_ai_column_task_def = dict(
+    owner = 'aicol',
+    table_name = '__all_ai_column_task',
+    table_id = '1132',
+    table_type = 'SYSTEM_TABLE',
+    gm_columns = ['gmt_create', 'gmt_modified'],
+    rowkey_columns = [
+      ('table_id', 'int'),
+      ('column_id', 'int'),
+      ('rowkey_predicate', 'varchar:1024')
+    ],
+
+    is_cluster_private = False,
+    meta_record_in_sys = False,
+    normal_columns = [
+        ('request_id', 'uint', 'false', 0),
+        ('state', 'int', 'false', 0),
+        ('retry_count', 'int', 'false', 0),
+        ('eligible_ts', 'timestamp:6', 'true'),
+        ('definition_version', 'int', 'false', 0),
+        ('database_name', 'varchar:128', 'true'),
+        ('last_error', 'varchar:512', 'true'),
+        ('claim_token', 'int', 'false', 0),
+        ('result_state', 'int', 'false', 0),
+        ('result_value', 'longtext', 'true')
+    ]
+)
+def_table_schema(**all_ai_column_task_def)
+
+
 all_objauth_mysql_def = dict(
     owner = 'cjl476581',
     table_name     = '__all_objauth_mysql',
