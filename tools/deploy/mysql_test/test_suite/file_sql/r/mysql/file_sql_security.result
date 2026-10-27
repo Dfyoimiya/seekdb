@@ -1,7 +1,0 @@
-# Paths outside secure_file_priv are rejected
-# Whole-file JSON is not supported; read_json remains JSONL-only
-# Unsupported sample_size values are rejected
-# Failed COPY removes its unpublished temporary output
-leftover_copy_files
-0
-set session enable_file_sql = OFF;

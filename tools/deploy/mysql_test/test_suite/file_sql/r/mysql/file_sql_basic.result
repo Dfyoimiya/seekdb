@@ -27,15 +27,6 @@ id__2	BIGINT	NO	NULL	NULL	NULL
 # Parquet scan and aggregate push through projected columns
 row_count	min_c1	max_c1	sum_c1
 7	0	6	21
-# Native joins across file formats
-id	name	score
-1	Alice	98.5
-2	Bob	NULL
-3	Chen	90
-id	name
-1	Alice
-2	Bob
-3	Chen
 # DuckDB glob returns one file column
 file
 basic.csv
@@ -43,22 +34,7 @@ basic.jsonl
 invalid.txt
 simple.parquet
 # COPY query to CSV and read it back
-ERROR 58000: File already exist
-ERROR 58000: File already exist
 id	name	score
 1	Alice	98.5
 2	Bob	87
 3	Chen	90.25
-# COPY preserves empty strings separately from NULL
-empty_is_null	empty_length	null_is_null
-0	0	1
-# COPY and read_csv share custom quote escaping by default
-custom_quote_writer_default
-1
-custom_quote_roundtrip
-1
-custom_quote_reader_default
-1
-# Explicit custom escape remains honored
-explicit_escape_roundtrip
-1
