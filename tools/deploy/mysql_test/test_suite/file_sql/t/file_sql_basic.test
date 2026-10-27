@@ -48,6 +48,18 @@ eval select count(*) AS row_count, min(c1) AS min_c1,
             max(c1) AS max_c1, sum(c1) AS sum_c1
        from read_parquet('$FILE_SQL_DATA_DIR/simple.parquet') p;
 
+--echo # Native joins across file formats
+eval select c.id, c.name, j.score
+       from read_csv('$FILE_SQL_DATA_DIR/basic.csv') c
+       inner join read_json('$FILE_SQL_DATA_DIR/basic.jsonl', format = 'newline_delimited') j
+         on c.id = j.id
+      order by c.id;
+eval select c.id, j.name
+       from read_csv('$FILE_SQL_DATA_DIR/basic.csv') c
+       left join read_json('$FILE_SQL_DATA_DIR/basic.jsonl', format = 'newline_delimited') j
+         on c.id = j.id
+      order by c.id;
+
 --echo # DuckDB glob returns one file column
 eval select substring_index(file, '/', -1) AS file
        from glob('$FILE_SQL_DATA_DIR/*')
@@ -59,9 +71,45 @@ eval copy (select id, name, score
             order by id)
        to '$FILE_SQL_DATA_DIR/export.csv'
        (format csv, header, nullstr 'NULL');
+--error 1086
+eval copy (select 1) to '$FILE_SQL_DATA_DIR/export.csv' (format csv);
+let $FILE_SQL_DANGLING_LINK_CMD = ssh $FILE_SQL_HOST 'ln -s missing-target "$FILE_SQL_DATA_DIR/export_dangling.csv"';
+exec $FILE_SQL_DANGLING_LINK_CMD;
+--error 1086
+eval copy (select 1) to '$FILE_SQL_DATA_DIR/export_dangling.csv' (format csv);
+let $FILE_SQL_CHECK_DANGLING_LINK_CMD = ssh $FILE_SQL_HOST 'test -L "$FILE_SQL_DATA_DIR/export_dangling.csv"';
+exec $FILE_SQL_CHECK_DANGLING_LINK_CMD;
 eval select id, name, score
        from read_csv('$FILE_SQL_DATA_DIR/export.csv')
       order by id;
+
+--echo # COPY preserves empty strings separately from NULL
+eval copy (select '' AS empty_value, cast(NULL AS char) AS null_value)
+       to '$FILE_SQL_DATA_DIR/empty_null.csv' (format csv, header);
+eval select empty_value IS NULL AS empty_is_null, length(empty_value) AS empty_length,
+            null_value IS NULL AS null_is_null
+       from read_csv('$FILE_SQL_DATA_DIR/empty_null.csv');
+
+--echo # COPY and read_csv share custom quote escaping by default
+eval copy (select 'say ''hi''' AS value)
+       to '$FILE_SQL_DATA_DIR/custom_quote.csv' (format csv, quote '''', header);
+eval select value = 'say ''hi''' AS custom_quote_writer_default
+       from read_csv('$FILE_SQL_DATA_DIR/custom_quote.csv', header = true,
+                     quote = '''', escape = '''');
+eval select value = 'say ''hi''' AS custom_quote_roundtrip
+       from read_csv('$FILE_SQL_DATA_DIR/custom_quote.csv', header = true, quote = '''');
+
+eval copy (select 'say ''hi''' AS value)
+       to '$FILE_SQL_DATA_DIR/custom_quote_rfc.csv'
+       (format csv, header, quote '''', escape '''');
+eval select value = 'say ''hi''' AS custom_quote_reader_default
+       from read_csv('$FILE_SQL_DATA_DIR/custom_quote_rfc.csv', header = true, quote = '''');
+
+--echo # Explicit custom escape remains honored
+eval copy (select 'say ''hi''' AS value)
+       to '$FILE_SQL_DATA_DIR/custom_escape.csv' (format csv, header, quote '''', escape '!');
+eval select value = 'say ''hi''' AS explicit_escape_roundtrip
+       from read_csv('$FILE_SQL_DATA_DIR/custom_escape.csv', header = true, quote = '''', escape = '!');
 
 set session enable_file_sql = OFF;
 --enable_query_log
