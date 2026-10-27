@@ -324,8 +324,6 @@ protected:
                                    const common::ObString &database_name);
   int ai_column_append_task_delete(const uint64_t table_id,
                                    const common::ObString &rowkey_predicate);
-  static int ai_column_append_sql_escaped(common::ObSqlString &sql,
-                                          const common::ObString &str);
   //It is used for the execution without routing through DAS.
   //In this case, the DML operator only allows to modify a single table,
   //and the table location is specified by the scheduling framework.

@@ -6536,9 +6536,51 @@ int ObTableSchema::remap_ai_column_ids(
     const common::hash::ObHashMap<uint64_t, uint64_t> &column_id_map)
 {
   int ret = OB_SUCCESS;
+  struct AiHiddenColumnRename
+  {
+    ObColumnSchemaV2 *column_;
+    char target_name_[OB_MAX_COLUMN_NAME_BUF_LENGTH];
+  };
+  ObSEArray<AiHiddenColumnRename, 12> hidden_column_renames;
+  const char *hidden_prefixes[3] = {"__ai_state_", "__ai_request_", "__ai_spec_"};
   for (int64_t i = 0; OB_SUCC(ret) && i < ai_columns_.count(); ++i) {
-    if (OB_FAIL(ai_columns_.at(i).remap_column_ids(column_id_map))) {
+    ObAiColumnSchema &ai_column = ai_columns_.at(i);
+    if (OB_FAIL(ai_column.remap_column_ids(column_id_map))) {
       LOG_WARN("failed to remap ai column ids", KR(ret), "index", i, K(ai_columns_.at(i)));
+    } else {
+      const uint64_t hidden_ids[3] = {ai_column.get_state_column_id(),
+                                      ai_column.get_request_column_id(),
+                                      ai_column.get_result_spec_column_id()};
+      for (int64_t j = 0; OB_SUCC(ret) && j < 3; ++j) {
+        ObColumnSchemaV2 *hidden_column = NULL;
+        AiHiddenColumnRename rename_info;
+        MEMSET(&rename_info, 0, sizeof(rename_info));
+        if (OB_ISNULL(hidden_column = get_column_schema(hidden_ids[j]))) {
+          ret = OB_ERR_UNEXPECTED;
+          LOG_WARN("AI hidden sibling missing after column ID remap", KR(ret),
+                   K(hidden_ids[j]), K(ai_column));
+        } else if (OB_FAIL(databuff_printf(rename_info.target_name_,
+                                           sizeof(rename_info.target_name_),
+                                           "%s%lu", hidden_prefixes[j],
+                                           ai_column.get_column_id()))) {
+        } else if (hidden_column->get_column_name_str() != rename_info.target_name_) {
+          // Renumbering can make one result column's final hidden name equal another
+          // sibling's old name. Remove all changing siblings from the name hash first,
+          // then install the final names in a second pass.
+          if (OB_FAIL(remove_col_from_name_hash_array(hidden_column))) {
+          } else {
+            rename_info.column_ = hidden_column;
+            if (OB_FAIL(hidden_column_renames.push_back(rename_info))) {
+            }
+          }
+        }
+      }
+    }
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < hidden_column_renames.count(); ++i) {
+    AiHiddenColumnRename &rename_info = hidden_column_renames.at(i);
+    if (OB_FAIL(rename_info.column_->set_column_name(rename_info.target_name_))) {
+    } else if (OB_FAIL(add_col_to_name_hash_array(rename_info.column_))) {
     }
   }
   return ret;

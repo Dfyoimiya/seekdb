@@ -22,6 +22,7 @@
 #include "rpc/obmysql/ob_mysql_field.h"
 #include "sql/engine/px/ob_px_admission.h"
 #include "sql/engine/ob_physical_plan.h"
+#include "sql/engine/ob_ai_column_sql_utils.h"
 #include "src/sql/plan_cache/ob_plan_cache.h"
 #include "sql/resolver/dml/ob_select_stmt.h"
 #include "sql/monitor/show_trace/ob_show_trace.h"
@@ -111,11 +112,13 @@ int probe_ai_column_not_ready(ObSQLSessionInfo &session,
     const ObString &table_name = table_schema.get_table_name_str();
     const ObString &state_name = state_column->get_column_name_str();
     // NULL state also means "not finished yet": use null-safe inequality (NOT a <=> b).
-    if (OB_FAIL(sql.append_fmt("SELECT 1 FROM `%.*s`.`%.*s` WHERE NOT `%.*s` <=> %ld LIMIT 1",
-                               db_name.length(), db_name.ptr(),
-                               table_name.length(), table_name.ptr(),
-                               state_name.length(), state_name.ptr(),
-                               AI_COLUMN_HIDDEN_STATE_READY))) {
+    if (OB_FAIL(sql.append("SELECT 1 FROM "))
+        || OB_FAIL(ai_column_append_escaped_identifier(sql, db_name))
+        || OB_FAIL(sql.append("."))
+        || OB_FAIL(ai_column_append_escaped_identifier(sql, table_name))
+        || OB_FAIL(sql.append(" WHERE NOT "))
+        || OB_FAIL(ai_column_append_escaped_identifier(sql, state_name))
+        || OB_FAIL(sql.append_fmt(" <=> %ld LIMIT 1", AI_COLUMN_HIDDEN_STATE_READY))) {
       LOG_WARN("failed to build ai column strict read probe sql", K(ret));
     } else if (OB_FAIL(query::ObInnerSQLConnectionAccess::
                            create_spi_connection_with_external_session(&session, conn_guard))) {

@@ -2372,6 +2372,12 @@ int ObSql::generate_plan(ParseResult &parse_result,
       phy_plan->set_fetch_cur_time(stmt->get_fetch_cur_time());
       phy_plan->set_stmt_type(stmt->get_stmt_type());
       phy_plan->set_literal_stmt_type(stmt->get_query_ctx()->get_literal_stmt_type());
+      // Capture user references before rewriting can eliminate a false predicate
+      // or an unused expression. Strict reads enforce the referenced whole column,
+      // including when optimization proves that the statement returns no rows.
+      if (!stmt->is_explain_stmt() && OB_FAIL(phy_plan->collect_ai_column_refs(*stmt))) {
+        LOG_WARN("failed to capture original AI column references", K(ret));
+      }
       if (phy_plan->get_fetch_cur_time() && !pctx->has_cur_time()) {
         pctx->set_cur_time(ObTimeUtility::current_time(), *(sql_ctx.session_info_));
       }

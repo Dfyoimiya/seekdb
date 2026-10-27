@@ -17,6 +17,7 @@
 #define USING_LOG_PREFIX SERVER
 
 #include "observer/ai_column/ob_ai_column_task_operator.h"
+#include "sql/engine/ob_ai_column_sql_utils.h"
 
 #include "lib/atomic/ob_atomic.h"
 #include "lib/time/ob_time_utility.h"
@@ -137,27 +138,7 @@ int ObAiColumnTaskOperator::append_usec_timestamp(ObSqlString &sql, const int64_
 
 int ObAiColumnTaskOperator::append_string_literal(ObSqlString &sql, const ObString &value)
 {
-  int ret = OB_SUCCESS;
-  if (OB_FAIL(sql.append("'"))) {
-  } else {
-    for (int64_t i = 0; OB_SUCC(ret) && i < value.length(); ++i) {
-      const char c = value.ptr()[i];
-      switch (c) {
-        case '\0': ret = sql.append("\\0"); break;
-        case '\n': ret = sql.append("\\n"); break;
-        case '\r': ret = sql.append("\\r"); break;
-        case '\\': ret = sql.append("\\\\"); break;
-        case '\'': ret = sql.append("\\'"); break;
-        case '"': ret = sql.append("\\\""); break;
-        case 0x1a: ret = sql.append("\\Z"); break;
-        default: ret = sql.append(&c, 1); break;
-      }
-    }
-    if (OB_SUCC(ret)) {
-      ret = sql.append("'");
-    }
-  }
-  return ret;
+  return sql::ai_column_append_sql_string_literal(sql, value);
 }
 
 int ObAiColumnTaskOperator::claim_group(const int64_t table_id,

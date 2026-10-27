@@ -27,6 +27,7 @@
 #include "sql/session/ob_inner_sql_connection.h"
 #include "sql/session/ob_sql_session_info.h"
 #include "sql/engine/dml/ob_ai_column_dml_helper.h"
+#include "sql/engine/ob_ai_column_sql_utils.h"
 #include "share/schema/ai_column_schema.h"
 #include "share/schema/ob_schema_getter_guard.h"
 #include "share/schema/ob_multi_version_schema_service.h"
@@ -919,34 +920,48 @@ int build_ai_column_rowkey_predicate_expr(const share::schema::ObTableSchema &ta
       LOG_WARN("rowkey column schema not found", K(ret), K(pk_column_id));
     } else {
       const common::ObString &pk_name = pk_column->get_column_name_str();
+      ObSqlString quoted_pk_name;
+      if (OB_FAIL(ai_column_append_escaped_identifier(quoted_pk_name, pk_name))) {
+        LOG_WARN("failed to quote ai column rowkey identifier", K(ret), K(pk_name));
+      }
       // Numeric keys must render unquoted (`id` = 1, not `id` = '1') to match the
-      // task-table rowkey_predicate contract; other key types use QUOTE().
-      const bool numeric_key = ObIntType == pk_column->get_data_type()
-                               || ObNumberType == pk_column->get_data_type()
-                               || ObUNumberType == pk_column->get_data_type()
-                               || ObFloatType == pk_column->get_data_type()
-                               || ObUFloatType == pk_column->get_data_type()
-                               || ObDoubleType == pk_column->get_data_type()
-                               || ObUDoubleType == pk_column->get_data_type();
-      if (0 == i) {
-        if (numeric_key) {
-          ret = expr.append_fmt("CONCAT('`%.*s` = ', CAST(`%.*s` AS CHAR)",
-                                pk_name.length(), pk_name.ptr(),
-                                pk_name.length(), pk_name.ptr());
+      // task-table rowkey_predicate contract. String values use the same hex-based
+      // expression as DML and DDL backfill, independent of SQL mode.
+      const bool numeric_key = ob_is_numeric_type(pk_column->get_data_type())
+                               || ob_is_decimal_int(pk_column->get_data_type());
+      const bool binary_key = pk_column->is_binary_collation();
+      if (OB_SUCC(ret) && 0 == i) {
+        ret = expr.append("CONCAT(");
+      } else if (OB_SUCC(ret)) {
+        ret = expr.append(", ' and ', ");
+      }
+      // Rebuild the text part (`<escaped name> = `) as bytes so embedded
+      // backticks and apostrophes never enter a SQL string literal unescaped.
+      ObSqlString predicate_prefix;
+      if (OB_SUCC(ret)) {
+        if (OB_FAIL(predicate_prefix.append(quoted_pk_name.string()))
+            || OB_FAIL(predicate_prefix.append(" = "))) {
         } else {
-          ret = expr.append_fmt("CONCAT('`%.*s` = ', QUOTE(`%.*s`))",
-                                pk_name.length(), pk_name.ptr(),
-                                pk_name.length(), pk_name.ptr());
+          ret = ai_column_append_sql_string_literal(expr, predicate_prefix.string());
         }
-      } else {
+      }
+      if (OB_SUCC(ret)) {
+        ret = expr.append(", ");
+      }
+      if (OB_SUCC(ret)) {
         if (numeric_key) {
-          ret = expr.append_fmt(", ' and `%.*s` = ', CAST(`%.*s` AS CHAR)",
-                                pk_name.length(), pk_name.ptr(),
-                                pk_name.length(), pk_name.ptr());
-        } else {
-          ret = expr.append_fmt(", ' and `%.*s` = ', QUOTE(`%.*s`)",
-                                pk_name.length(), pk_name.ptr(),
-                                pk_name.length(), pk_name.ptr());
+          if (OB_FAIL(expr.append("CAST("))
+              || OB_FAIL(ai_column_append_escaped_identifier(expr, pk_name))
+              || OB_FAIL(expr.append(" AS CHAR)"))) {
+          }
+        } else if (binary_key) {
+          if (OB_FAIL(expr.append("CONCAT('X', CHAR(39), HEX("))
+              || OB_FAIL(ai_column_append_escaped_identifier(expr, pk_name))
+              || OB_FAIL(expr.append("), CHAR(39))"))) {
+          }
+        } else if (OB_FAIL(expr.append("CONCAT('CONVERT(X', CHAR(39), HEX("))
+                   || OB_FAIL(ai_column_append_escaped_identifier(expr, pk_name))
+                   || OB_FAIL(expr.append("), CHAR(39), ' USING utf8mb4)')"))) {
         }
       }
     }
@@ -1008,8 +1023,8 @@ int build_ai_column_rowkey_column_list(const share::schema::ObTableSchema &table
       LOG_WARN("rowkey column schema not found", K(ret), K(pk_column_id));
     } else {
       const common::ObString &pk_name = pk_column->get_column_name_str();
-      if (OB_FAIL(column_list.append_fmt("%s`%.*s`", 0 == i ? "" : ", ",
-                                         pk_name.length(), pk_name.ptr()))) {
+      if (0 != i && OB_FAIL(column_list.append(", "))) {
+      } else if (OB_FAIL(ai_column_append_escaped_identifier(column_list, pk_name))) {
         LOG_WARN("failed to append rowkey column name", K(ret));
       }
     }
@@ -1018,24 +1033,10 @@ int build_ai_column_rowkey_column_list(const share::schema::ObTableSchema &table
 }
 
 int append_ai_column_sql_quoted_string(common::ObSqlString &sql,
-                                       const common::ObString &value)
+                                       const common::ObString &value,
+                                       const bool is_binary)
 {
-  int ret = OB_SUCCESS;
-  if (OB_FAIL(sql.append("'"))) {
-  }
-  for (int64_t i = 0; OB_SUCC(ret) && i < value.length(); ++i) {
-    const char c = value.ptr()[i];
-    if ('\'' == c) {
-      if (OB_FAIL(sql.append("''"))) {
-        LOG_WARN("failed to escape quote", K(ret));
-      }
-    } else if (OB_FAIL(sql.append(&c, 1))) {
-      LOG_WARN("failed to append quoted char", K(ret));
-    }
-  }
-  if (OB_SUCC(ret) && OB_FAIL(sql.append("'"))) {
-  }
-  return ret;
+  return ai_column_append_rowkey_string_value(sql, value, is_binary);
 }
 
 // Build the rowkey predicate of one row from the raw primary-key columns, using the same
@@ -1067,9 +1068,17 @@ int build_ai_column_rowkey_predicate_from_result(
       const common::ObObjType type = pk_column->get_data_type();
       if (predicate.length() > 0 && OB_FAIL(predicate.append(" and "))) {
         LOG_WARN("failed to append rowkey connector", K(ret));
-      } else if (OB_FAIL(predicate.append_fmt("`%.*s` = ",
-                                              pk_name.length(), pk_name.ptr()))) {
+      } else if (OB_FAIL(ai_column_append_escaped_identifier(predicate, pk_name))) {
+        LOG_WARN("failed to escape partitioned rowkey identifier", K(ret));
+      } else if (OB_FAIL(predicate.append(" = "))) {
         LOG_WARN("failed to append rowkey column name", K(ret));
+      } else if (ob_is_uint_tc(type)) {
+        uint64_t uint_value = 0;
+        if (OB_FAIL(result->get_uint(i, uint_value))) {
+          LOG_WARN("failed to get unsigned integer rowkey value", K(ret), K(i), K(pk_name));
+        } else if (OB_FAIL(predicate.append_fmt("%lu", uint_value))) {
+          LOG_WARN("failed to append unsigned integer rowkey value", K(ret));
+        }
       } else if (ob_is_integer_type(type)) {
         int64_t int_value = 0;
         if (OB_FAIL(result->get_int(i, int_value))) {
@@ -1088,7 +1097,8 @@ int build_ai_column_rowkey_predicate_from_result(
         common::ObString string_value;
         if (OB_FAIL(result->get_varchar(i, string_value))) {
           LOG_WARN("failed to get string rowkey value", K(ret), K(i), K(pk_name));
-        } else if (OB_FAIL(append_ai_column_sql_quoted_string(predicate, string_value))) {
+        } else if (OB_FAIL(append_ai_column_sql_quoted_string(
+                       predicate, string_value, pk_column->is_binary_collation()))) {
           LOG_WARN("failed to append quoted rowkey value", K(ret));
         }
       }
@@ -1184,23 +1194,32 @@ int ObAlterTableExecutor::execute_ai_column_retry(ObExecContext &ctx, ObAlterTab
     if (!partitioned
         && OB_FAIL(build_ai_column_rowkey_predicate_expr(*table_schema, rowkey_expr))) {
       LOG_WARN("failed to build ai column rowkey expression", K(ret));
-    } else if (partitioned
-               && OB_FAIL(select_sql.append_fmt("SELECT /*+NO_USE_PX*/ %.*s FROM `%.*s`.`%.*s`",
-                                                rowkey_columns.length(), rowkey_columns.ptr(),
-                                                db_name.length(), db_name.ptr(),
-                                                table_name.length(), table_name.ptr()))) {
-      LOG_WARN("failed to build partitioned ai column retry rowkey select sql", K(ret));
-    } else if (!partitioned
-               && OB_FAIL(select_sql.append_fmt("SELECT %.*s AS rowkey_predicate FROM `%.*s`.`%.*s`",
-                                                rowkey_expr.length(), rowkey_expr.ptr(),
-                                                db_name.length(), db_name.ptr(),
-                                                table_name.length(), table_name.ptr()))) {
-      LOG_WARN("failed to build ai column retry rowkey select sql", K(ret));
-    } else if (!where_sql.empty()
+    }
+    if (OB_SUCC(ret) && partitioned) {
+      if (OB_FAIL(select_sql.append("SELECT /*+NO_USE_PX*/ "))
+          || OB_FAIL(select_sql.append(rowkey_columns.string()))
+          || OB_FAIL(select_sql.append(" FROM "))
+          || OB_FAIL(ai_column_append_escaped_identifier(select_sql, db_name))
+          || OB_FAIL(select_sql.append("."))
+          || OB_FAIL(ai_column_append_escaped_identifier(select_sql, table_name))) {
+        LOG_WARN("failed to build partitioned ai column retry rowkey select sql", K(ret));
+      }
+    } else if (OB_SUCC(ret)) {
+      if (OB_FAIL(select_sql.append("SELECT "))
+          || OB_FAIL(select_sql.append(rowkey_expr.string()))
+          || OB_FAIL(select_sql.append(" AS rowkey_predicate FROM "))
+          || OB_FAIL(ai_column_append_escaped_identifier(select_sql, db_name))
+          || OB_FAIL(select_sql.append("."))
+          || OB_FAIL(ai_column_append_escaped_identifier(select_sql, table_name))) {
+        LOG_WARN("failed to build ai column retry rowkey select sql", K(ret));
+      }
+    }
+    if (OB_SUCC(ret) && !where_sql.empty()
                && OB_FAIL(select_sql.append_fmt(" WHERE %.*s",
                                                 where_sql.length(), where_sql.ptr()))) {
       LOG_WARN("failed to append ai column retry predicate", K(ret));
-    } else {
+    }
+    if (OB_SUCC(ret)) {
       saved_mode = session->get_ai_column_internal_mode();
       session->set_ai_column_internal_mode(ObSQLSessionInfo::AI_COLUMN_MODE_RETRY);
       mode_changed = true;
@@ -1260,18 +1279,23 @@ int ObAlterTableExecutor::execute_ai_column_retry(ObExecContext &ctx, ObAlterTab
                                          ? 1
                                          : static_cast<int64_t>(raw_request_id);
           update_sql.reuse();
-          const char *update_sql_fmt = partitioned
-              ? "UPDATE /*+NO_USE_PX*/ `%.*s`.`%.*s` SET `%.*s` = NULL, `%.*s` = %ld, `%.*s` = %ld, `%.*s` = %ld WHERE %.*s"
-              : "UPDATE `%.*s`.`%.*s` SET `%.*s` = NULL, `%.*s` = %ld, `%.*s` = %ld, `%.*s` = %ld WHERE %.*s";
-          if (OB_FAIL(update_sql.append_fmt(
-                  update_sql_fmt,
-                  db_name.length(), db_name.ptr(), table_name.length(), table_name.ptr(),
-                  result_name.length(), result_name.ptr(),
-                  state_name.length(), state_name.ptr(),
-                  static_cast<int64_t>(AiColumnHiddenState::PENDING),
-                  request_name.length(), request_name.ptr(), request_id,
-                  spec_name.length(), spec_name.ptr(), ai_column->get_definition_version(),
-                  rowkey_predicate.length(), rowkey_predicate.ptr()))) {
+          if ((partitioned && OB_FAIL(update_sql.append("UPDATE /*+NO_USE_PX*/ ")))
+              || (!partitioned && OB_FAIL(update_sql.append("UPDATE ")))
+              || OB_FAIL(ai_column_append_escaped_identifier(update_sql, db_name))
+              || OB_FAIL(update_sql.append("."))
+              || OB_FAIL(ai_column_append_escaped_identifier(update_sql, table_name))
+              || OB_FAIL(update_sql.append(" SET "))
+              || OB_FAIL(ai_column_append_escaped_identifier(update_sql, result_name))
+              || OB_FAIL(update_sql.append(" = NULL, "))
+              || OB_FAIL(ai_column_append_escaped_identifier(update_sql, state_name))
+              || OB_FAIL(update_sql.append_fmt(" = %ld, ",
+                    static_cast<int64_t>(AiColumnHiddenState::PENDING)))
+              || OB_FAIL(ai_column_append_escaped_identifier(update_sql, request_name))
+              || OB_FAIL(update_sql.append_fmt(" = %ld, ", request_id))
+              || OB_FAIL(ai_column_append_escaped_identifier(update_sql, spec_name))
+              || OB_FAIL(update_sql.append_fmt(" = %ld WHERE ",
+                    ai_column->get_definition_version()))
+              || OB_FAIL(update_sql.append(rowkey_predicate))) {
           } else if (OB_FAIL(conn->execute_write(update_sql.ptr(), one_row_affected))) {
           } else {
             affected_rows += one_row_affected;

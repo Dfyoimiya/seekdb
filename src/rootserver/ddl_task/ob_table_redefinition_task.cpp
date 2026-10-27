@@ -704,10 +704,14 @@ int ObTableRedefinitionTask::take_effect(const ObDDLTaskStatus next_task_status)
   alter_table_arg_.task_id_ = task_id_;
   ObSchemaGetterGuard schema_guard;
   const ObTableSchema *table_schema = nullptr;
+  ObLocalManagementService *local_management_service =
+      ::oceanbase::share::server_service<::oceanbase::rootserver::ObLocalManagementService>();
   ObDDLTaskStatus new_status = next_task_status;
   if (OB_UNLIKELY(!is_inited_)) {
     ret = OB_NOT_INIT;
     ret = OB_INVALID_ARGUMENT;
+  } else if (OB_ISNULL(local_management_service)) {
+    ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(DDL_SIM(task_id_, DDL_TASK_TAKE_EFFECT_FAILED))) {
   } else if (OB_FAIL(ObMultiVersionSchemaService::get_instance().get_runtime_schema_guard(schema_guard))) {
   } else if (OB_FAIL(schema_guard.get_table_schema( target_object_id_, table_schema))) {
@@ -749,6 +753,35 @@ int ObTableRedefinitionTask::take_effect(const ObDDLTaskStatus next_task_status)
       ret = OB_SUCCESS;
     }
     LOG_WARN("swap orig and hidden table state failed", K(ret), K(tmp_ret), K(has_took_effect_succ), K(target_object_id_));
+  }
+  // AI COLUMN rows are copied with the source table's READY values during table
+  // redefinition. Once the replacement has taken effect, atomically invalidate every
+  // row whose result-spec stamp is stale and enqueue work against the now-public table.
+  // The backfill is idempotent by definition version, so task recovery after swap cannot
+  // invalidate a successful sibling or issue the same row again.
+  if (OB_SUCC(ret) && new_status == next_task_status
+      && alter_table_arg_.alter_table_schema_.get_ai_column_count() > 0) {
+    ObSchemaGetterGuard published_schema_guard;
+    const ObTableSchema *published_table_schema = nullptr;
+    if (OB_FAIL(local_management_service->get_ddl_service().get_runtime_schema_guard_with_version_in_inner_table(
+                    published_schema_guard))) {
+    } else if (OB_FAIL(published_schema_guard.get_table_schema(target_object_id_,
+                                                               published_table_schema))) {
+    } else if (OB_ISNULL(published_table_schema)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (published_table_schema->is_user_hidden_table()) {
+      // A timeout/not-master while synchronizing sequence metadata can defer TAKE_EFFECT
+      // without executing the swap. Keep the DDL task pending and let a later attempt
+      // backfill only after the replacement is publicly visible.
+      new_status = ObDDLTaskStatus::TAKE_EFFECT;
+    } else if (OB_FAIL(local_management_service->get_ddl_service().ai_column_backfill_tasks_after_alter(
+                         alter_table_arg_.alter_table_schema_.get_origin_database_name(),
+                         *published_table_schema,
+                         alter_table_arg_.alter_table_schema_,
+                         *published_table_schema))) {
+      LOG_WARN("AI COLUMN backfill failed after table redefinition take-effect", KR(ret),
+               K(target_object_id_), K(task_id_));
+    }
   }
   DEBUG_SYNC(TABLE_REDEFINITION_TAKE_EFFECT);
   if (new_status == next_task_status || OB_FAIL(ret)) {

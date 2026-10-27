@@ -218,19 +218,6 @@ public:
                                            const share::schema::ObTableSchema &origin_table_schema,
                                            const share::schema::ObTableSchema &alter_table_schema,
                                            const share::schema::ObTableSchema &new_table_schema);
-  // AI COLUMN: stamp hidden state/request/result-spec columns (and clear the old result for
-  // MODIFY) of the rows that got a backfilled task, so the worker can verify request/spec and
-  // the publish guard can match. Best-effort raw SQL, same retry helper as the task backfill.
-  int backfill_stamp_ai_column_rows(const common::ObString &database_name,
-                                    const common::ObString &table_name,
-                                    const share::schema::ObColumnSchemaV2 *state_column,
-                                    const share::schema::ObColumnSchemaV2 *request_column,
-                                    const share::schema::ObColumnSchemaV2 *spec_column,
-                                    const share::schema::ObColumnSchemaV2 *result_column,
-                                    const common::ObString &request_expr,
-                                    const int64_t definition_version,
-                                    const bool only_null_state,
-                                    const share::schema::ObAiColumnSchema *old_def);
   int alter_table_column(
       const share::schema::ObTableSchema &origin_table_schema,
       const share::schema::AlterTableSchema & alter_table_schema,

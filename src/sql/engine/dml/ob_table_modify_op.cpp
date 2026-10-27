@@ -26,6 +26,7 @@
 #include "lib/time/ob_time_utility.h"
 #include "share/schema/ob_schema_struct.h"
 #include "sql/engine/dml/ob_ai_column_dml_helper.h"
+#include "sql/engine/ob_ai_column_sql_utils.h"
 #include "sql/session/ob_sql_session_info.h"
 #include "sql/engine/ob_physical_plan.h"
 #include "sql/engine/dml/ob_dml_service.h"
@@ -1249,31 +1250,20 @@ int ObTableModifyOp::ai_column_build_rowkey_predicate(
         LOG_WARN("ai column: rowkey datum to obj failed", K(ret));
       } else if (predicate.length() > 0 && OB_FAIL(predicate.append(" and "))) {
         LOG_WARN("ai column: append predicate connector failed", K(ret));
-      } else if (OB_FAIL(databuff_printf(buf, len, pos, alloc, "`%.*s` = ",
-                                         column_name.length(), column_name.ptr()))) {
+      } else if (OB_FAIL(ai_column_append_escaped_identifier(predicate, column_name))) {
+        LOG_WARN("ai column: append escaped rowkey column name failed", K(ret));
+      } else if (OB_FAIL(predicate.append(" = "))) {
         LOG_WARN("ai column: append column name failed", K(ret));
+      } else if (ob_is_string_type(obj.get_type())) {
+        if (OB_FAIL(ai_column_append_rowkey_string_value(
+                predicate, obj.get_string(), obj.is_binary() || obj.is_varbinary()))) {
+          LOG_WARN("ai column: append encoded rowkey string failed", K(ret));
+        }
       } else if (OB_FAIL(obj.print_sql_literal(buf, len, pos, alloc, obj_print_params_))) {
         LOG_WARN("ai column: print rowkey literal failed", K(ret));
       } else if (OB_FAIL(predicate.append(buf, pos))) {
         LOG_WARN("ai column: append rowkey predicate failed", K(ret));
       }
-    }
-  }
-  return ret;
-}
-
-int ObTableModifyOp::ai_column_append_sql_escaped(common::ObSqlString &sql,
-                                                  const common::ObString &str)
-{
-  int ret = OB_SUCCESS;
-  for (int64_t i = 0; OB_SUCC(ret) && i < str.length(); ++i) {
-    const char c = str.ptr()[i];
-    if ('\'' == c) {
-      if (OB_FAIL(sql.append("''"))) {
-        LOG_WARN("ai column: append escaped quote failed", K(ret));
-      }
-    } else if (OB_FAIL(sql.append(&c, 1))) {
-      LOG_WARN("ai column: append escaped char failed", K(ret));
     }
   }
   return ret;
@@ -1289,17 +1279,17 @@ int ObTableModifyOp::ai_column_append_task_insert(const uint64_t table_id,
   int ret = OB_SUCCESS;
   if (ai_task_ins_buf_started_ && OB_FAIL(ai_task_ins_buf_.append(", "))) {
     LOG_WARN("ai column: append values separator failed", K(ret));
-  } else if (OB_FAIL(ai_task_ins_buf_.append_fmt("(%lu, %lu, '", table_id, column_id))) {
+  } else if (OB_FAIL(ai_task_ins_buf_.append_fmt("(%lu, %lu, ", table_id, column_id))) {
     LOG_WARN("ai column: append task values head failed", K(ret));
-  } else if (OB_FAIL(ai_column_append_sql_escaped(ai_task_ins_buf_, rowkey_predicate))) {
+  } else if (OB_FAIL(ai_column_append_sql_string_literal(ai_task_ins_buf_, rowkey_predicate))) {
   } else if (OB_FAIL(ai_task_ins_buf_.append_fmt(
-                 "', %lu, %ld, 0, now(6), %ld, '",
+                 ", %lu, %ld, 0, now(6), %ld, ",
                  request_id,
                  static_cast<int64_t>(AiColumnTaskRowState::PENDING),
                  definition_version))) {
     LOG_WARN("ai column: append task values body failed", K(ret));
-  } else if (OB_FAIL(ai_column_append_sql_escaped(ai_task_ins_buf_, database_name))) {
-  } else if (OB_FAIL(ai_task_ins_buf_.append("')"))) {
+  } else if (OB_FAIL(ai_column_append_sql_string_literal(ai_task_ins_buf_, database_name))) {
+  } else if (OB_FAIL(ai_task_ins_buf_.append(")"))) {
     LOG_WARN("ai column: append task values tail failed", K(ret));
   } else {
     ai_task_ins_buf_started_ = true;
@@ -1320,11 +1310,8 @@ int ObTableModifyOp::ai_column_append_task_delete(const uint64_t table_id,
     ai_task_del_table_id_ = table_id;
     if (!ai_task_del_buf_.empty() && OB_FAIL(ai_task_del_buf_.append(", "))) {
       LOG_WARN("ai column: append delete separator failed", K(ret));
-    } else if (OB_FAIL(ai_task_del_buf_.append("'"))) {
-      LOG_WARN("ai column: append delete quote failed", K(ret));
-    } else if (OB_FAIL(ai_column_append_sql_escaped(ai_task_del_buf_, rowkey_predicate))) {
-    } else if (OB_FAIL(ai_task_del_buf_.append("'"))) {
-      LOG_WARN("ai column: append delete quote failed", K(ret));
+    } else if (OB_FAIL(ai_column_append_sql_string_literal(ai_task_del_buf_, rowkey_predicate))) {
+      LOG_WARN("ai column: append encoded delete key failed", K(ret));
     }
   }
   return ret;
@@ -1371,12 +1358,16 @@ int ObTableModifyOp::ai_column_flush_tasks()
     }
     if (OB_SUCC(ret) && has_delete) {
       ObSqlString sql;
-      if (OB_FAIL(sql.append_fmt("%s%lu and rowkey_predicate in (%s)",
+      if (OB_FAIL(sql.append_fmt("%s%lu and rowkey_predicate in (",
                                  AI_TASK_DELETE_SQL_PREFIX,
-                                 ai_task_del_table_id_,
-                                 ai_task_del_buf_.ptr()))) {
+                                 ai_task_del_table_id_))) {
         LOG_WARN("ai column: flush build delete sql failed", K(ret));
-      } else if (OB_FAIL(flush_conn->execute_write(
+      }
+      if (OB_SUCC(ret) && OB_FAIL(sql.append(ai_task_del_buf_.string()))) {
+        LOG_WARN("ai column: append delete keys failed", K(ret));
+      }
+      if (OB_SUCC(ret) && OB_FAIL(sql.append(")"))) {
+      } else if (OB_SUCC(ret) && OB_FAIL(flush_conn->execute_write(
                      ObString(sql.length(), sql.ptr()), affected_rows))) {
         LOG_WARN("ai column: flush execute delete failed", K(ret), K(sql.string()));
       } else {

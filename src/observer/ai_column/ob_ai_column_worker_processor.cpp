@@ -31,6 +31,7 @@
 #include "share/schema/ob_multi_version_schema_service.h"
 #include "share/schema/ob_schema_getter_guard.h"
 #include "share/schema/ob_table_schema.h"
+#include "sql/engine/ob_ai_column_sql_utils.h"
 #include "sql/engine/expr/ob_expr_ai/ob_ai_func_utils.h"
 
 namespace oceanbase
@@ -257,6 +258,10 @@ int ObAiColumnWorkerProcessor::init(ObMySQLProxy *sql_proxy,
 namespace
 {
 
+int append_qualified_table(ObSqlString &sql, const ObString &database_name,
+                           const ObString &table_name);
+int append_identifier(ObSqlString &sql, const ObString &name);
+
 // Reads `SELECT <expr` FROM db.table WHERE <rowkey_predicate>` and copies the
 // first column of the first row into `input`.
 int eval_group_inputs(ObMySQLProxy &sql_proxy,
@@ -278,12 +283,10 @@ int eval_group_inputs(ObMySQLProxy &sql_proxy,
   int64_t expr_count = 0;
   for (int64_t i = 0; OB_SUCC(ret) && i < plans.count(); ++i) {
     const ColumnPlan &plan = plans.at(i);
-    if (OB_FAIL(sql.append_fmt("%s`%.*s`, `%.*s`",
-                               expr_count > 0 ? ", " : "",
-                               plan.request_column_->get_column_name_str().length(),
-                               plan.request_column_->get_column_name_str().ptr(),
-                               plan.spec_column_->get_column_name_str().length(),
-                               plan.spec_column_->get_column_name_str().ptr()))) {
+    if (expr_count > 0 && OB_FAIL(sql.append(", "))) {
+    } else if (OB_FAIL(append_identifier(sql, plan.request_column_->get_column_name_str()))
+               || OB_FAIL(sql.append(", "))
+               || OB_FAIL(append_identifier(sql, plan.spec_column_->get_column_name_str()))) {
     } else {
       ++expr_count;
     }
@@ -295,10 +298,13 @@ int eval_group_inputs(ObMySQLProxy &sql_proxy,
     }
   }
   if (OB_SUCC(ret)) {
-    ret = sql.append_fmt(" FROM `%.*s`.`%.*s` WHERE %.*s",
-                         group.get_database_name().length(), group.get_database_name().ptr(),
-                         table_name.length(), table_name.ptr(),
-                         group.get_rowkey_predicate().length(),
+    ret = sql.append(" FROM ");
+  }
+  if (OB_SUCC(ret)) {
+    ret = append_qualified_table(sql, group.get_database_name(), table_name);
+  }
+  if (OB_SUCC(ret)) {
+    ret = sql.append_fmt(" WHERE %.*s", group.get_rowkey_predicate().length(),
                          group.get_rowkey_predicate().ptr());
   }
   if (OB_SUCC(ret)) {
@@ -532,14 +538,19 @@ int call_model(ObArenaAllocator &allocator,
 int append_qualified_table(ObSqlString &sql, const ObString &database_name,
                            const ObString &table_name)
 {
-  return sql.append_fmt("`%.*s`.`%.*s`",
-                        database_name.length(), database_name.ptr(),
-                        table_name.length(), table_name.ptr());
+  int ret = sql::ai_column_append_escaped_identifier(sql, database_name);
+  if (OB_SUCC(ret)) {
+    ret = sql.append(".");
+  }
+  if (OB_SUCC(ret)) {
+    ret = sql::ai_column_append_escaped_identifier(sql, table_name);
+  }
+  return ret;
 }
 
 int append_identifier(ObSqlString &sql, const ObString &name)
 {
-  return sql.append_fmt("`%.*s`", name.length(), name.ptr());
+  return sql::ai_column_append_escaped_identifier(sql, name);
 }
 
 // Appends the value of one terminal column to the publish UPDATE SET list.
