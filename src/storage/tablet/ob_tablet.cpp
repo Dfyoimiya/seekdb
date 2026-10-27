@@ -315,7 +315,7 @@ int ObTablet::init_for_first_time_creation(
   } else if (OB_FAIL(inner_inc_macro_ref_cnt())) {
   } else {
     is_inited_ = true;
-    LOG_INFO("succeeded to init tablet for first time creation", K(ret), K(*this));
+    LOG_DEBUG("succeeded to init tablet for first time creation", K(ret));
   }
 
   if (OB_UNLIKELY(!is_inited_)) {
@@ -479,7 +479,7 @@ int ObTablet::init_for_merge(
     }
 
     is_inited_ = true;
-    LOG_INFO("succeeded to init tablet for mini/minor/major merge", K(ret));
+    LOG_DEBUG("succeeded to init tablet for mini/minor/major merge", K(ret));
   }
 
   if (OB_UNLIKELY(!is_inited_)) {
@@ -544,7 +544,7 @@ int ObTablet::init_for_defragment(
       set_next_tablet_guard(old_tablet.next_tablet_guard_);
     }
     is_inited_ = true;
-    LOG_INFO("succeeded to init tablet for sstable defragmentation", K(ret), K(old_tablet), KPC(this));
+    LOG_DEBUG("succeeded to init tablet for sstable defragmentation", K(ret));
   }
 
   if (OB_UNLIKELY(!is_inited_)) {
@@ -615,7 +615,7 @@ int ObTablet::init_for_sstable_replace(
       set_next_tablet_guard(old_tablet.next_tablet_guard_);
     }
     is_inited_ = true;
-    LOG_INFO("succeeded to init tablet with local batch tables", K(ret), K(param), K(old_tablet), KPC(this));
+    LOG_DEBUG("succeeded to init tablet with local batch tables", K(ret));
   }
 
   if (OB_SUCC(ret)) {
@@ -1029,7 +1029,7 @@ int ObTablet::init_with_update_medium_info(
       if (old_tablet.get_tablet_meta().has_next_tablet_) {
         set_next_tablet_guard(old_tablet.next_tablet_guard_);
       }
-      LOG_INFO("succeeded to init tablet with update medium info", K(ret), KPC(this));
+      LOG_DEBUG("succeeded to init tablet with update medium info", K(ret));
       is_inited_ = true;
     }
   }
@@ -1141,7 +1141,7 @@ int ObTablet::init_with_updated_members(
     if (old_tablet.get_tablet_meta().has_next_tablet_) {
       set_next_tablet_guard(old_tablet.next_tablet_guard_);
     }
-    LOG_INFO("succeeded to init tablet with updated members", K(ret), K(snapshot_version), KPC(this), K(old_tablet));
+    LOG_DEBUG("succeeded to init tablet with updated members", K(ret), K(snapshot_version));
     is_inited_ = true;
   }
 
@@ -1245,7 +1245,7 @@ int ObTablet::init_empty_shell(
     tablet_meta_.mds_checkpoint_scn_ = user_data.delete_commit_scn_;
     tablet_meta_.is_empty_shell_ = true;
     is_inited_ = true;
-    LOG_INFO("init empty shell", K(ret), K(old_tablet), KPC(this));
+    LOG_DEBUG("init empty shell", K(ret));
   }
 
   if (OB_UNLIKELY(!is_inited_)) {
@@ -1463,7 +1463,7 @@ int ObTablet::deserialize_for_replay(
      * otherwise replay failure would leak those references. */
     pos = new_pos;
     is_inited_ = true;
-    LOG_INFO("succeed to deserialize tablet for replay", K(ret), KPC(this));
+    LOG_DEBUG("succeed to deserialize tablet for replay", K(ret));
   }
   if (OB_FAIL(ret) && OB_UNLIKELY(!is_inited_)) {
     reset();

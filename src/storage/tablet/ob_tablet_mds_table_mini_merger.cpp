@@ -241,7 +241,7 @@ int ObTabletDumpMds2MiniOperator::operator()(const mds::MdsDumpKV &kv)
     if (OB_FAIL(adapter.convert_to_mds_row(cur_allocator_, cur_row_))) {
     } else if (OB_FAIL(row_store_.put_row_into_queue(cur_row_))) {
     } else {
-      LOG_INFO("mds op succeed to add row", K(ret), K(adapter), K(cur_row_), K(kv));
+      LOG_DEBUG("mds op succeed to add row", K(ret), KP(&adapter));
     }
   }
 
@@ -262,7 +262,7 @@ int ObTabletDumpMediumMds2MiniOperator::operator()(const mds::MdsDumpKV &kv)
     if (OB_FAIL(adapter.convert_to_mds_row(cur_allocator_, cur_row_))) {
     } else if (OB_FAIL(row_store_.put_row_into_queue(cur_row_))) {
     } else {
-      LOG_INFO("mds op succeed to add medium mds row", K(ret), K(adapter), K(cur_row_));
+      LOG_DEBUG("mds op succeed to add medium mds row", K(ret));
     }
   }
   return ret;

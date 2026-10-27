@@ -853,7 +853,7 @@ int ObFtsIndexBuildTask::wait_aux_table_complement()
                                                       unused_user_msg_len))) {
             if (OB_ENTRY_NOT_EXIST == ret) {
               ret = OB_SUCCESS;
-              LOG_INFO("ddl task not finish", K(task_key),
+              LOG_DEBUG("ddl task not finish", K(task_key),
                   K(child_task_id), K(target_object_id));
             } else {
             }
@@ -1281,7 +1281,7 @@ int ObFtsIndexBuildTask::get_task_status(int64_t task_id, uint64_t aux_table_id,
                                                   unused_user_msg_len))) {
         if (OB_ENTRY_NOT_EXIST == ret) {
           ret = OB_SUCCESS;
-          LOG_INFO("ddl task not finish", K(ret), K(aux_table_id), K(task_id), K(task_id_));
+          LOG_DEBUG("ddl task not finish", K(ret), K(aux_table_id), K(task_id), K(task_id_));
         } else {
         }
       } else {

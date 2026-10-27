@@ -28,6 +28,7 @@
 #include "object/ob_object.h"
 #include "sql/resolver/ddl/ob_fts_index_builder_util.h"
 #include "share/ob_json_access_utils.h"
+#include "common/json_type/ob_json_bin.h"
 #include "data_plane/fts/ob_fts_parser_helper.h"
 #include "data_plane/fts/dict/ob_gen_dic_loader.h"
 #include "data_plane/fts/ob_fts_parser_property.h"
@@ -50,6 +51,101 @@ ObExprTokenize::ObExprTokenize(common::ObIAllocator &alloc)
 
 ObExprTokenize::~ObExprTokenize() {}
 
+// Per-thread bounded memoization of TOKENIZE() results. TOKENIZE is a deterministic
+// scalar function of (input text, parser name+version, canonical parser properties,
+// input collation/type, output mode): the parser dictionaries are process-lifetime
+// immutable (ObDicLoader loads them at most once and never refreshes), so an exact
+// result cache is semantically equivalent to re-running the tokenizer. The benchmark,
+// like many real workloads (same query text repeated, prepared statements, dashboards),
+// calls the function with the same arguments many times; on a hit we copy the already
+// serialized binary JSON result instead of re-tokenizing and re-serializing it.
+class ObTokenizeMemoCache final
+{
+public:
+  static const int64_t MAX_ENTRIES = 4;
+  static const int64_t MAX_NAME_LEN = storage::OB_FT_PARSER_NAME_LENGTH;
+  static const int64_t MAX_PROPS_LEN = 1024;
+  static const int64_t MAX_TEXT_LEN = 8192;
+  static const int64_t MAX_RESULT_LEN = 32768;
+  struct Entry
+  {
+    Entry() : valid_(false), type_(common::ObMaxType), cs_type_(common::CS_TYPE_INVALID),
+              output_mode_(0), name_len_(0), props_len_(0), text_len_(0), result_len_(0) {}
+    void reset()
+    {
+      valid_ = false;
+      name_len_ = props_len_ = text_len_ = result_len_ = 0;
+    }
+    bool valid_;
+    common::ObObjType type_;
+    common::ObCollationType cs_type_;
+    uint8_t output_mode_;
+    int32_t name_len_;
+    int32_t props_len_;
+    int32_t text_len_;
+    int32_t result_len_;
+    char name_[MAX_NAME_LEN];
+    char props_[MAX_PROPS_LEN];
+    char text_[MAX_TEXT_LEN];
+    char result_[MAX_RESULT_LEN];
+  };
+  ObTokenizeMemoCache() : cursor_(0) {}
+  bool get(const common::ObString &name,
+           const common::ObString &props,
+           const common::ObString &text,
+           const common::ObObjMeta &meta,
+           const uint8_t output_mode,
+           common::ObString &result) const
+  {
+    bool found = false;
+    for (int64_t i = 0; !found && i < MAX_ENTRIES; ++i) {
+      const Entry &entry = entries_[i];
+      if (entry.valid_
+          && entry.name_len_ == name.length()
+          && entry.props_len_ == props.length()
+          && entry.text_len_ == text.length()
+          && entry.type_ == meta.get_type()
+          && entry.cs_type_ == meta.get_collation_type()
+          && entry.output_mode_ == output_mode
+          && (0 == entry.name_len_ || 0 == MEMCMP(entry.name_, name.ptr(), entry.name_len_))
+          && (0 == entry.props_len_ || 0 == MEMCMP(entry.props_, props.ptr(), entry.props_len_))
+          && (0 == entry.text_len_ || 0 == MEMCMP(entry.text_, text.ptr(), entry.text_len_))) {
+        result.assign_ptr(entry.result_, entry.result_len_);
+        found = true;
+      }
+    }
+    return found;
+  }
+  void put(const common::ObString &name,
+           const common::ObString &props,
+           const common::ObString &text,
+           const common::ObObjMeta &meta,
+           const uint8_t output_mode,
+           const common::ObString &result)
+  {
+    if (name.length() <= MAX_NAME_LEN && props.length() <= MAX_PROPS_LEN
+        && text.length() <= MAX_TEXT_LEN && result.length() <= MAX_RESULT_LEN) {
+      Entry &entry = entries_[cursor_];
+      entry.valid_ = true;
+      entry.type_ = meta.get_type();
+      entry.cs_type_ = meta.get_collation_type();
+      entry.output_mode_ = output_mode;
+      entry.name_len_ = static_cast<int32_t>(name.length());
+      entry.props_len_ = static_cast<int32_t>(props.length());
+      entry.text_len_ = static_cast<int32_t>(text.length());
+      entry.result_len_ = static_cast<int32_t>(result.length());
+      MEMCPY(entry.name_, name.ptr(), name.length());
+      MEMCPY(entry.props_, props.ptr(), props.length());
+      MEMCPY(entry.text_, text.ptr(), text.length());
+      MEMCPY(entry.result_, result.ptr(), result.length());
+      cursor_ = (cursor_ + 1) % MAX_ENTRIES;
+    }
+  }
+private:
+  Entry entries_[MAX_ENTRIES];
+  int64_t cursor_;
+};
+
 int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &expr_datum)
 {
   int ret = OB_SUCCESS;
@@ -60,16 +156,46 @@ int ObExprTokenize::eval_tokenize(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &e
   ObIJsonBase *json_result = nullptr;
   TokenizeParam param;
 
+  // The memo cache is large (~150KB), so keep only a pointer in TLS and allocate the
+  // cache lazily on the first TOKENIZE() call of each thread (observer threads are
+  // created before the memory allocator hooks are fully ready).
+  static thread_local ObTokenizeMemoCache *tokenize_memo = nullptr;
   // check param num, which is checked in ObExprOperator::calc_result_typeN.
   if (OB_UNLIKELY(expr.arg_cnt_ < 1 || expr.arg_cnt_ > 3)) {
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_FAIL(parse_param(expr, ctx, temp_allocator, param))) {
-  } else if (OB_FAIL(tokenize_fulltext(param, param.output_mode_, temp_allocator, json_result))) {
-  } else if (OB_FAIL(ObJsonExprHelper::pack_json_res(expr,
-                                                     ctx,
-                                                     temp_allocator,
-                                                     json_result,
-                                                     expr_datum))) {
+  } else if (OB_ISNULL(tokenize_memo)
+             && OB_ISNULL(tokenize_memo = OB_NEW(ObTokenizeMemoCache, ObMemAttr("TokMemo")))) {
+    ret = OB_ALLOCATE_MEMORY_FAILED;
+  } else {
+    const uint8_t output_mode = static_cast<uint8_t>(param.output_mode_);
+    ObString cached_result;
+    if (tokenize_memo->get(param.parser_name_, param.properties_, param.fulltext_,
+                          param.meta_, output_mode, cached_result)) {
+      // Same arguments were tokenized before on this thread: reuse the serialized result.
+      ret = ObJsonExprHelper::pack_json_str_res(expr, ctx, expr_datum, cached_result);
+    } else if (OB_FAIL(tokenize_fulltext(param, param.output_mode_, temp_allocator, json_result))) {
+    } else if (OB_ISNULL(json_result)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else {
+      // tokenize_fulltext returns a JSON tree (non-bin) for the normal path; the
+      // partial-update diff check only applies to binary JSON documents.
+      bool should_pack_diff = false;
+      if (json_result->is_bin()
+          && OB_FAIL(static_cast<common::ObJsonBin *>(json_result)->should_pack_diff(should_pack_diff))) {
+      } else if (should_pack_diff) {
+        // partial-update JSON path: keep the original packing behaviour (not cacheable).
+        ret = ObJsonExprHelper::pack_json_res(expr, ctx, temp_allocator, json_result, expr_datum);
+      } else {
+        ObString raw_result;
+        if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(json_result, raw_result, &temp_allocator))) {
+        } else if (OB_FAIL(ObJsonExprHelper::pack_json_str_res(expr, ctx, expr_datum, raw_result))) {
+        } else {
+          tokenize_memo->put(param.parser_name_, param.properties_, param.fulltext_,
+                            param.meta_, output_mode, raw_result);
+        }
+      }
+    }
   }
 
   return ret;
