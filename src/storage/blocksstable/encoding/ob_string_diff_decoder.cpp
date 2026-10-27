@@ -157,22 +157,27 @@ int ObStringDiffDecoder::batch_decode(
       }
     }
 
-    // Fill string data
+    // Fill string data. The decoded values of a string-diff column all have the same
+    // fixed length (`string_size`), so the row buffer is laid out with that packed
+    // stride instead of the old 128-byte minimum stride: for 16-byte doc ids this is
+    // 8x less memory traffic per batch and keeps the buffer cache resident.
+    //
+    // The per-row "template" trick: all rows of the block share the same common part,
+    // so the row-invariant prefill is expanded once into `template_ptr` and every row
+    // starts from a single wide copy of it; only the differing segments are copied
+    // from the row's cell data afterwards (one descriptor pass instead of two).
     const uint16_t string_size = header_->string_size_;
-    const static uint16_t min_buf_size = 128;
-    const int64_t buf_size = std::max(string_size, min_buf_size);
+    const int64_t buf_size = (0 == string_size) ? 1 : string_size;
     char *buf = nullptr;
+    char *template_ptr = nullptr;
     if (OB_FAIL(ret)) {
     } else if (OB_ISNULL(buf = static_cast<char *>(ctx.allocator_->alloc(buf_size * row_cap)))) {
       ret = OB_ALLOCATE_MEMORY_FAILED;
-    } else {
-      for (int64_t i = 0; i < row_cap; ++i) {
-        header_->copy_string(ObStringDiffHeader::LeftToRight(), std::logical_not<uint8_t>(),
-            header_->common_data(), buf + i * buf_size);
-      }
-    }
-
-    if (OB_FAIL(ret)) {
+    } else if (OB_ISNULL(template_ptr = static_cast<char *>(ctx.allocator_->alloc(buf_size)))) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    } else if (FALSE_IT(header_->copy_string(ObStringDiffHeader::LeftToRight(),
+                                             std::logical_not<uint8_t>(),
+                                             header_->common_data(), template_ptr))) {
     } else if (ctx.is_fix_length()) {
       int64_t row_id = 0;
       const unsigned char *cell_data = nullptr;
@@ -184,6 +189,7 @@ int ObStringDiffDecoder::batch_decode(
           row_id = row_ids[i];
           cell_data = col_data + data_offset + row_id * header_->length_;
           str_ptr = buf + i * buf_size;
+          MEMCPY(str_ptr, template_ptr, buf_size);
           if (header_->is_hex_packing()) {
             ObHexStringUnpacker unpacker(header_->hex_char_array(),
                 reinterpret_cast<const unsigned char *>(cell_data));
@@ -216,6 +222,7 @@ int ObStringDiffDecoder::batch_decode(
         } else if (OB_FAIL(ObRawDecoder::locate_cell_data(cell_data, cell_len, row_data, row_len,
             *ctx.micro_block_header_, *ctx.col_header_, *header_))) {
         } else {
+          MEMCPY(str_ptr, template_ptr, buf_size);
           if (header_->is_hex_packing()) {
             ObHexStringUnpacker unpacker(header_->hex_char_array(),
                 reinterpret_cast<const unsigned char *>(cell_data));
