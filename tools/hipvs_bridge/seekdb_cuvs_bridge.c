@@ -105,8 +105,9 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
   ob_cuvs_apply_thread_env();
   if (cuvsCagraIndexParamsCreate(&h->ip) != CUVS_SUCCESS) goto fail_res;
   h->ip->build_algo = NN_DESCENT;
-  /* [v5-final] dimension-dependent CAGRA build profile (tuned on the official 250K flow). */
-  if (dim >= 256) {
+  /* [v5-final] dimension-adaptive CAGRA build profile: higher-dimensional data gets a richer
+     graph, low-dimensional data a cheaper one. Chosen from the official 250K flow (128d/256d). */
+  if (dim >= 160) {
     h->ip->graph_degree = 256;
     h->ip->intermediate_graph_degree = 256;
     h->ip->nn_descent_niter = 20;
