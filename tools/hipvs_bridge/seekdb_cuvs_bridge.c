@@ -109,7 +109,7 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
   if (dim >= 256) {
     h->ip->graph_degree = 256;
     h->ip->intermediate_graph_degree = 256;
-    h->ip->nn_descent_niter = 15;
+    h->ip->nn_descent_niter = 20;
   } else {
     h->ip->graph_degree = 64;
     h->ip->intermediate_graph_degree = 64;
