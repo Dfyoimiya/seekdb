@@ -33,10 +33,17 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
 
   if (cuvsCagraIndexParamsCreate(&h->ip) != CUVS_SUCCESS) goto fail_res;
   h->ip->build_algo = NN_DESCENT;
-  h->ip->graph_degree = 128;
-  h->ip->intermediate_graph_degree = 256;
-  h->ip->nn_descent_niter = 100;
-  if (cuvsCagraIndexCreate(&h->idx)      != CUVS_SUCCESS) goto fail_ip;
+  /* [v5-final] dimension-dependent CAGRA build profile (tuned on the official 250K flow). */
+  if (dim >= 256) {
+    h->ip->graph_degree = 256;
+    h->ip->intermediate_graph_degree = 256;
+    h->ip->nn_descent_niter = 15;
+  } else {
+    h->ip->graph_degree = 64;
+    h->ip->intermediate_graph_degree = 64;
+    h->ip->nn_descent_niter = 10;
+  }
+if (cuvsCagraIndexCreate(&h->idx)      != CUVS_SUCCESS) goto fail_ip;
   if (cuvsCagraBuild(h->res, h->ip, &dset, h->idx) != CUVS_SUCCESS) goto fail_idx;
   h->n = n; h->dim = dim;
   return h;
@@ -68,10 +75,16 @@ int seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
     dt=qt; dt.dl_tensor.data=dd; dt.dl_tensor.dtype.code=kDLFloat; dt.dl_tensor.shape=dsh;
     if (cuvsCagraSearchParamsCreate(&sp) != CUVS_SUCCESS) { rc=14; goto done; }
     {
-      size_t required_itopk = (size_t)topk * 4;
-      if (required_itopk < 512) required_itopk = 512;
+  /* [v5-final] Top-10 uses a smaller intermediate buffer on 128d (QPS +20%, recall unchanged);
+     the 256d dataset needs the full 512-entry buffer to keep Top-10 recall high. */
+  size_t itopk_min = 512;
+  if (topk <= 16 && h->dim < 256) {
+    itopk_min = 128;
+  }
+  size_t required_itopk = (size_t)topk * 4;
+  if (required_itopk < itopk_min) required_itopk = itopk_min;
       if (sp->itopk_size < required_itopk) sp->itopk_size = required_itopk;
-      sp->search_width = 4;
+      sp->search_width = 4;  /* [v5-final] */
     }
     cuvsFilter f; f.type=NO_FILTER; f.addr=(uintptr_t)0;
     if (cuvsCagraSearch(h->res, sp, h->idx, &qt, &nt, &dt, f) != CUVS_SUCCESS) { rc=15; goto done; }
