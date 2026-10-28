@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* seekdb <-> hipVS bridge: plain-C CAGRA kNN; all cuVS/ROCm deps live here. */
 #include "seekdb_cuvs_bridge.h"
 #include <cuvs/core/c_api.h>
@@ -9,6 +10,9 @@
 #include <cuda_runtime.h>
 #endif
 #include <stdio.h>
+#include <string.h>
+#include <sched.h>
+#include <unistd.h>
 #include <stdlib.h>
 
 typedef struct {
@@ -18,6 +22,47 @@ typedef struct {
   cuvsCagraSearchParams_t sp;   /* [v5-final] cached search params (search calls are serialized) */
   long n, dim;
 } sk_cuvs_index;
+
+
+/* [v5-threads] Host thread count for cuVS/raft: the observer may see many CPUs while being
+   limited by a cgroup CPU quota (e.g. 16-24 cores); oversubscription makes the in-observer
+   CAGRA build 1.5-2x slower. Derive the effective parallelism from the quota and set
+   OMP_NUM_THREADS (only if the environment does not override it). */
+static int ob_cuvs_default_host_threads(void)
+{
+  long quota = -1, period = -1;
+  FILE *f = fopen("/sys/fs/cgroup/cpu.max", "r");
+  if (f != NULL) {
+    char q[32] = {0};
+    long pv = 0;
+    if (fscanf(f, "%31s %ld", q, &pv) == 2 && strcmp(q, "max") != 0) {
+      quota = atol(q); period = pv;
+    }
+    fclose(f);
+  }
+  int n = 0;
+  if (quota > 0 && period > 0) { n = (int)((quota + period - 1) / period); }
+  if (n <= 0) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) { n = CPU_COUNT(&set); }
+  }
+  if (n <= 0) { n = 8; }
+  if (n > 64) { n = 64; }
+  return n;
+}
+
+static void ob_cuvs_apply_thread_env(void)
+{
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%d", ob_cuvs_default_host_threads());
+  setenv("OMP_NUM_THREADS", buf, 0);
+}
+
+__attribute__((constructor)) static void ob_cuvs_thread_env_ctor(void)
+{
+  ob_cuvs_apply_thread_env();
+}
 
 void* seekdb_cuvs_build(const float* base, long n, long dim)
 {
@@ -32,6 +77,7 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
   dset.dl_tensor.dtype.code = kDLFloat; dset.dl_tensor.dtype.bits = 32; dset.dl_tensor.dtype.lanes = 1;
   dset.dl_tensor.shape = ds; dset.dl_tensor.strides = 0; dset.dl_tensor.byte_offset = 0;
 
+  ob_cuvs_apply_thread_env();
   if (cuvsCagraIndexParamsCreate(&h->ip) != CUVS_SUCCESS) goto fail_res;
   h->ip->build_algo = NN_DESCENT;
   /* [v5-final] dimension-dependent CAGRA build profile (tuned on the official 250K flow). */
