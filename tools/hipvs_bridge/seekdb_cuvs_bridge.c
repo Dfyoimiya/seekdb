@@ -107,8 +107,8 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
   h->ip->build_algo = NN_DESCENT;
   /* [v5-final] dimension-dependent CAGRA build profile (tuned on the official 250K flow). */
   if (dim >= 256) {
-    h->ip->graph_degree = 192;
-    h->ip->intermediate_graph_degree = 192;
+    h->ip->graph_degree = 256;
+    h->ip->intermediate_graph_degree = 256;
     h->ip->nn_descent_niter = 15;
   } else {
     h->ip->graph_degree = 64;
