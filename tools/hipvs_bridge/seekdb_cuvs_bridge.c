@@ -15,6 +15,7 @@ typedef struct {
   cuvsResources_t        res;
   cuvsCagraIndexParams_t ip;
   cuvsCagraIndex_t       idx;
+  cuvsCagraSearchParams_t sp;   /* [v5-final] cached search params (search calls are serialized) */
   long n, dim;
 } sk_cuvs_index;
 
@@ -61,7 +62,7 @@ int seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
   sk_cuvs_index* h = (sk_cuvs_index*)handle;
   if (!h) return 1;
   int rc = 0;
-  float* qd = 0; unsigned* nd = 0; float* dd = 0; cuvsCagraSearchParams_t sp = 0;
+  float* qd = 0; unsigned* nd = 0; float* dd = 0;
   if (cuvsRMMAlloc(h->res, (void**)&qd, sizeof(float)*nq*h->dim)  != CUVS_SUCCESS) { rc=10; goto done; }
   if (cuvsRMMAlloc(h->res, (void**)&nd, sizeof(unsigned)*nq*topk) != CUVS_SUCCESS) { rc=11; goto done; }
   if (cuvsRMMAlloc(h->res, (void**)&dd, sizeof(float)*nq*topk)    != CUVS_SUCCESS) { rc=12; goto done; }
@@ -73,7 +74,9 @@ int seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
     qt.dl_tensor.shape=qs; qt.dl_tensor.strides=0; qt.dl_tensor.byte_offset=0;
     nt=qt; nt.dl_tensor.data=nd; nt.dl_tensor.dtype.code=kDLUInt; nt.dl_tensor.shape=nsh;
     dt=qt; dt.dl_tensor.data=dd; dt.dl_tensor.dtype.code=kDLFloat; dt.dl_tensor.shape=dsh;
-    if (cuvsCagraSearchParamsCreate(&sp) != CUVS_SUCCESS) { rc=14; goto done; }
+    /* [v5-final] cache the search params object on the handle: search calls are serialized,
+       so one params instance can be reused and only its itopk/search-width adjusted. */
+    if (h->sp == 0 && cuvsCagraSearchParamsCreate(&h->sp) != CUVS_SUCCESS) { rc=14; goto done; }
     {
   /* [v5-final] Top-10 uses a smaller intermediate buffer on 128d (QPS +20%, recall unchanged);
      the 256d dataset needs the full 512-entry buffer to keep Top-10 recall high. */
@@ -83,16 +86,15 @@ int seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
   }
   size_t required_itopk = (size_t)topk * 4;
   if (required_itopk < itopk_min) required_itopk = itopk_min;
-      if (sp->itopk_size < required_itopk) sp->itopk_size = required_itopk;
-      sp->search_width = 4;  /* [v5-final] */
+      if (h->sp->itopk_size < required_itopk) h->sp->itopk_size = required_itopk;
+      h->sp->search_width = 4;  /* [v5-final] */
     }
     cuvsFilter f; f.type=NO_FILTER; f.addr=(uintptr_t)0;
-    if (cuvsCagraSearch(h->res, sp, h->idx, &qt, &nt, &dt, f) != CUVS_SUCCESS) { rc=15; goto done; }
+    if (cuvsCagraSearch(h->res, h->sp, h->idx, &qt, &nt, &dt, f) != CUVS_SUCCESS) { rc=15; goto done; }
     if (cudaMemcpy(out_ids, nd, sizeof(unsigned)*nq*topk, cudaMemcpyDefault) != cudaSuccess) { rc=16; goto done; }
     if (out_dist) cudaMemcpy(out_dist, dd, sizeof(float)*nq*topk, cudaMemcpyDefault);
   }
 done:
-  if (sp) cuvsCagraSearchParamsDestroy(sp);
   if (dd) cuvsRMMFree(h->res, dd, sizeof(float)*nq*topk);
   if (nd) cuvsRMMFree(h->res, nd, sizeof(unsigned)*nq*topk);
   if (qd) cuvsRMMFree(h->res, qd, sizeof(float)*nq*h->dim);
@@ -104,6 +106,7 @@ void seekdb_cuvs_free(void* handle)
 {
   sk_cuvs_index* h = (sk_cuvs_index*)handle;
   if (!h) return;
+  if (h->sp) cuvsCagraSearchParamsDestroy(h->sp);
   cuvsCagraIndexDestroy(h->idx);
   cuvsCagraIndexParamsDestroy(h->ip);
   cuvsResourcesDestroy(h->res);
