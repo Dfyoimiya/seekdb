@@ -25,9 +25,11 @@ mkdir -p "$(dirname "$OUTPUT")"
   -fPIC \
   -O2 \
   -D__HIP_PLATFORM_AMD__ \
+  --offload-arch=gfx1100 \
   -I"$HIPVS_ROOT/include" \
   -I"$ROCM_ROOT/include" \
   "$SCRIPT_DIR/seekdb_cuvs_bridge.c" \
+  "$SCRIPT_DIR/seekdb_cuvs_graph.hip" \
   -L"$HIPVS_ROOT/lib" \
   -Wl,-soname,libseekdb_cuvs_bridge.so \
   -Wl,-rpath,"$HIPVS_ROOT/lib:$ROCM_ROOT/lib" \

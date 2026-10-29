@@ -6,6 +6,9 @@
 #include "seekdb_cuvs_bridge.h"
 #include <cuvs/core/c_api.h>
 #include <cuvs/neighbors/cagra.h>
+#include <cuvs/neighbors/nn_descent.h>
+#include "seekdb_cuvs_graph.h"
+#include <time.h>
 #include <dlpack/dlpack.h>
 #ifdef __HIP_PLATFORM_AMD__
 #include <cuvs/cuda_runtime.h>
@@ -310,9 +313,10 @@ typedef struct {
   cuvsCagraIndexParams_t ip;
   cuvsCagraIndex_t       idx;
   long n, dim;
+  unsigned* owned_graph; /* borrowed by CAGRA; freed only after index destruction */
 } sk_cuvs_index;
 
-void* seekdb_cuvs_build(const float* base, long n, long dim)
+static void* seekdb_cuvs_build_stock(const float* base, long n, long dim)
 {
   sk_cuvs_index* h = (sk_cuvs_index*)calloc(1, sizeof(*h));
   if (!h) return NULL;
@@ -348,6 +352,74 @@ fail_ip:  cuvsCagraIndexParamsDestroy(h->ip);
 fail_res: cuvsResourcesDestroy(h->res); free(h);
   fprintf(stderr, "[seekdb_cuvs] build failed: %s\n", cuvsGetLastErrorText());
   return NULL;
+}
+
+static double ob_cuvs_clock_seconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return (double)t.tv_sec+t.tv_nsec/1e9; }
+/* Use GPU reverse-edge construction and merge for dense graphs.
+ * The device graph remains owned by the bridge handle; CAGRA borrows its view.
+ * Final dataset, query arithmetic, snapshots and reload stay FP32.
+ */
+static void* seekdb_cuvs_build_gpu_graph(const float* base, long n, long dim)
+{
+  sk_cuvs_index* h = (sk_cuvs_index*)calloc(1,sizeof(*h));
+  cuvsNNDescentIndexParams_t np=0; cuvsNNDescentIndex_t ni=0;
+  unsigned* graph=0; int result=1;
+  long ds_shape[2]={n,dim},gs_shape[2]={n,dim>=256?256:32};
+  DLManagedTensor ds={0},gs={0};
+  double t0=ob_cuvs_clock_seconds(),t1=0,t2=0,t3=0;
+  if (!h || n<=gs_shape[1]) { free(h); return NULL; }
+  if (cuvsResourcesCreate(&h->res)!=CUVS_SUCCESS) goto done;
+  if (cuvsCagraIndexParamsCreate(&h->ip)!=CUVS_SUCCESS) goto done;
+  graph=(unsigned*)malloc((size_t)n*gs_shape[1]*sizeof(unsigned));
+  if (!graph) goto done;
+  ds.dl_tensor.data=(void*)base;ds.dl_tensor.device.device_type=kDLCPU;ds.dl_tensor.device.device_id=0;
+  ds.dl_tensor.ndim=2;ds.dl_tensor.dtype.code=kDLFloat;ds.dl_tensor.dtype.bits=32;ds.dl_tensor.dtype.lanes=1;ds.dl_tensor.shape=ds_shape;
+  gs=ds;gs.dl_tensor.data=graph;gs.dl_tensor.dtype.code=kDLUInt;gs.dl_tensor.shape=gs_shape;
+  ob_c13_apply_threads();
+  if (cuvsNNDescentIndexParamsCreate(&np)!=CUVS_SUCCESS) goto done;
+  np->metric=L2Expanded;np->graph_degree=gs_shape[1];np->intermediate_graph_degree=(size_t)gs_shape[1]*3/2;
+  np->max_iterations=dim>=256?15:6;np->return_distances=false;
+  if (cuvsNNDescentIndexCreate(&ni)!=CUVS_SUCCESS) goto done;
+  if (cuvsNNDescentBuild(h->res,np,&ds,&gs,ni)!=CUVS_SUCCESS) goto done;
+  if (cudaDeviceSynchronize()!=cudaSuccess) goto done;
+  t1=ob_cuvs_clock_seconds();
+  /* Release the NN-Descent index before allocating reverse graph scratch. */
+  if (cuvsNNDescentIndexDestroy(ni)!=CUVS_SUCCESS) goto done;
+  ni=0;
+  cudaStream_t stream=0;
+  if (cuvsStreamGet(h->res,&stream)!=CUVS_SUCCESS) goto done;
+  if (seekdb_cuvs_gpu_graph_build(graph,n,gs_shape[1],(void*)stream,&h->owned_graph)) goto done;
+  gs.dl_tensor.data=h->owned_graph;
+  gs.dl_tensor.device.device_type=kDLCUDA;
+  t2=ob_cuvs_clock_seconds();
+  if (cuvsCagraIndexCreate(&h->idx)!=CUVS_SUCCESS) goto done;
+  if (cuvsCagraIndexFromArgs(h->res,L2Expanded,&gs,&ds,h->idx)!=CUVS_SUCCESS) goto done;
+  if (cudaDeviceSynchronize()!=cudaSuccess) goto done;
+  t3=ob_cuvs_clock_seconds();
+  h->n=n;h->dim=dim;result=0;
+  fprintf(stderr,"[seekdb_cuvs][gpu_graph] nnd_sync_s=%.6f gpu_reverse_merge_validate_s=%.6f fp32_index_s=%.6f total_s=%.6f\n",t1-t0,t2-t1,t3-t2,t3-t0);
+done:
+  if (result) fprintf(stderr,"[seekdb_cuvs][gpu_graph] failed: %s\n",cuvsGetLastErrorText());
+  if (ni) cuvsNNDescentIndexDestroy(ni);
+  if (np) cuvsNNDescentIndexParamsDestroy(np);
+  free(graph);
+  if (result && h) {
+    if (h->idx) cuvsCagraIndexDestroy(h->idx);
+    if (h->owned_graph) seekdb_cuvs_gpu_graph_free(h->owned_graph);
+    if (h->ip) cuvsCagraIndexParamsDestroy(h->ip);
+    if (h->res) cuvsResourcesDestroy(h->res);
+    free(h);h=NULL;
+  }
+  return h;
+}
+
+void* seekdb_cuvs_build(const float* base, long n, long dim)
+{
+  const long graph_degree = dim >= 256 ? 256 : 32;
+  if (graph_degree >= 128 && n > graph_degree) {
+    return seekdb_cuvs_build_gpu_graph(base,n,dim);
+  }
+  return seekdb_cuvs_build_stock(base,n,dim);
 }
 
 int seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
@@ -400,6 +472,7 @@ void seekdb_cuvs_free(void* handle)
   sk_cuvs_index* h = (sk_cuvs_index*)handle;
   if (!h) return;
   cuvsCagraIndexDestroy(h->idx);
+  if (h->owned_graph) seekdb_cuvs_gpu_graph_free(h->owned_graph);
   cuvsCagraIndexParamsDestroy(h->ip);
   cuvsResourcesDestroy(h->res);
   free(h);
