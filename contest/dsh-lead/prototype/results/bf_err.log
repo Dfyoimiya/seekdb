@@ -1,0 +1,11 @@
+cuvs cuvsBruteForceSearch(res,bf,&qt,&nt,&dt2,f) @31: RAFT failure at file=/hipvs_workspace/hipVS-release-rocmds-26.03/cpp/src/neighbors/brute_force_c.cpp line=208: neighbors should be of type int64_t
+Obtained 7 stack frames
+#1 in /opt/hipvs/lib/libcuvs_c.so: raft::logic_error::logic_error(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&) +0x102 [0x78b88c267792]
+#2 in /opt/hipvs/lib/libcuvs_c.so(+0x7a06f) [0x78b88c28206f]
+#3 in /opt/hipvs/lib/libcuvs_c.so: cuvsBruteForceSearch +0x32 [0x78b88c281012]
+#4 in ./bf_probe() [0x2022f5]
+#5 in /lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca) [0x78b8708a41ca]
+#6 in /lib/x86_64-linux-gnu/libc.so.6: __libc_start_main +0x8b [0x78b8708a428b]
+#7 in ./bf_probe() [0x201f05]
+
+bf_build_ms=13.3

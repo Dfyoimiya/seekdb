@@ -1,0 +1,138 @@
+--- a/src/storage/ddl/ob_ddl_pipeline.cpp
++++ b/src/storage/ddl/ob_ddl_pipeline.cpp
+@@ -964,24 +964,118 @@
+ {
+   int ret = OB_SUCCESS;
+   ObBatchDatumRows *datum_rows = nullptr;
+-  if (OB_ISNULL(row_file) || OB_ISNULL(tablet_context)) {
++  if (OB_ISNULL(row_file) || OB_ISNULL(tablet_context) || OB_ISNULL(tablet_context->vector_index_ctx_)) {
+     ret = OB_INVALID_ARGUMENT;
+-    LOG_WARN("invalid arguments", K(ret), KP(row_file), KP(tablet_context));
+-  }
+-  while (OB_SUCC(ret)) {
+-    if (OB_FAIL(row_file->get_next_batch(datum_rows))) {
+-      if (OB_ITER_END == ret) {
+-        ret = OB_SUCCESS;
+-        break;
+-      } else {
+-        LOG_WARN("get next batch failed", K(ret));
+-      }
+-    } else {
+-      const ObArray<common::ObIVector *> &vectors = datum_rows->vectors_;
+-      const int64_t total_row_count = datum_rows->row_count_;
+-      append_row_count_ += total_row_count;
+-      for (int64_t i = 0; OB_SUCC(ret) && i < total_row_count; ++i) {
+-        if (OB_FAIL(append_row(i, vectors, tablet_context))) {
++  } else {
++    ObIVectorIndexRuntime *vec_index_service =
++        ::oceanbase::share::server_service<::oceanbase::storage::ObIVectorIndexRuntime>();
++    if (OB_ISNULL(vec_index_service)) {
++      ret = OB_ERR_UNEXPECTED;
++    } else {
++      bool need_fallback = false;
++      {
++        ObPluginVectorIndexAdapterGuard adaptor_guard;
++        if (OB_FAIL(vec_index_service->acquire_adapter_guard(
++                tablet_id_,
++                ObIndexType::INDEX_TYPE_VEC_INDEX_SNAPSHOT_DATA_LOCAL,
++                adaptor_guard,
++                &tablet_context->vector_index_ctx_->vec_idx_param_,
++                tablet_context->vector_index_ctx_->vec_dim_))) {
++        } else if (OB_ISNULL(adaptor_guard.get_adatper())) {
++          ret = OB_ERR_UNEXPECTED;
++        } else {
++          ObPluginVectorIndexAdaptor *adp = adaptor_guard.get_adatper();
++          const int64_t extra_column_count = extra_column_idx_types_.count();
++          if (extra_column_count == 0 && !adp->is_sparse_vector_index_type() && vec_dim_ > 0) {
++            const int64_t bytes_per_row = vec_dim_ * static_cast<int64_t>(sizeof(float));
++            int64_t max_batch_rows = 10000;
++            const int64_t max_batch_bytes = 32LL * 1024LL * 1024LL;
++            if (bytes_per_row > 0 && max_batch_bytes / bytes_per_row < max_batch_rows) {
++              max_batch_rows = max_batch_bytes / bytes_per_row;
++            }
++            if (max_batch_rows < 1) {
++              max_batch_rows = 1;
++            }
++            ObArenaAllocator batch_allocator("VecDdlBatch", OB_MALLOC_NORMAL_BLOCK_SIZE);
++            float *batch_vectors = static_cast<float *>(batch_allocator.alloc(bytes_per_row * max_batch_rows));
++            int64_t *batch_vids = static_cast<int64_t *>(batch_allocator.alloc(sizeof(int64_t) * max_batch_rows));
++            if (OB_ISNULL(batch_vectors) || OB_ISNULL(batch_vids)) {
++              ret = OB_ALLOCATE_MEMORY_FAILED;
++            } else {
++              int64_t batch_count = 0;
++              while (OB_SUCC(ret)) {
++                if (OB_FAIL(row_file->get_next_batch(datum_rows))) {
++                  if (OB_ITER_END == ret) {
++                    ret = OB_SUCCESS;
++                    break;
++                  }
++                } else if (OB_ISNULL(datum_rows)) {
++                  ret = OB_ERR_UNEXPECTED;
++                } else {
++                  const ObArray<common::ObIVector *> &vectors = datum_rows->vectors_;
++                  const int64_t total_row_count = datum_rows->row_count_;
++                  for (int64_t i = 0; OB_SUCC(ret) && i < total_row_count; ++i) {
++                    ObString vec_str;
++                    int64_t vec_vid = 0;
++                    row_allocator_.reuse();
++                    if (vectors.count() <= vector_vid_col_idx_ || vectors.count() <= vector_col_idx_ || i < 0) {
++                      ret = OB_ERR_UNEXPECTED;
++                    } else if (vectors.at(vector_col_idx_)->is_null(i)) {
++                      // skip null vector
++                    } else if (FALSE_IT(vec_vid = vectors.at(vector_vid_col_idx_)->get_int(i))) {
++                    } else if (FALSE_IT(vec_str = vectors.at(vector_col_idx_)->get_string(i))) {
++                    } else if (OB_FAIL(read_full_lob_string(
++                                   row_allocator_, ObLongTextType, CS_TYPE_BINARY, true, vec_str))) {
++                    } else if (vec_str.length() == 0) {
++                      // skip empty vector
++                    } else if (vec_str.length() != bytes_per_row) {
++                      ret = OB_ERR_UNEXPECTED;
++                    } else {
++                      MEMCPY(reinterpret_cast<char *>(batch_vectors) + batch_count * bytes_per_row,
++                             vec_str.ptr(), bytes_per_row);
++                      batch_vids[batch_count] = vec_vid;
++                      ++batch_count;
++                      if (batch_count == max_batch_rows) {
++                        if (OB_FAIL(adp->add_snap_index(batch_vectors, batch_vids, nullptr, 0, static_cast<int>(batch_count)))) {
++                        } else {
++                          append_row_count_ += batch_count;
++                          batch_count = 0;
++                        }
++                      }
++                    }
++                  }
++                }
++              }
++              if (OB_SUCC(ret) && batch_count > 0) {
++                if (OB_FAIL(adp->add_snap_index(batch_vectors, batch_vids, nullptr, 0, static_cast<int>(batch_count)))) {
++                } else {
++                  append_row_count_ += batch_count;
++                }
++              }
++            }
++          } else {
++            need_fallback = true;
++          }
++        }
++      }
++      if (OB_SUCC(ret) && need_fallback) {
++        while (OB_SUCC(ret)) {
++          if (OB_FAIL(row_file->get_next_batch(datum_rows))) {
++            if (OB_ITER_END == ret) {
++              ret = OB_SUCCESS;
++              break;
++            }
++          } else if (OB_ISNULL(datum_rows)) {
++            ret = OB_ERR_UNEXPECTED;
++          } else {
++            const ObArray<common::ObIVector *> &vectors = datum_rows->vectors_;
++            const int64_t total_row_count = datum_rows->row_count_;
++            append_row_count_ += total_row_count;
++            for (int64_t i = 0; OB_SUCC(ret) && i < total_row_count; ++i) {
++              if (OB_FAIL(append_row(i, vectors, tablet_context))) {
++              }
++            }
++          }
+         }
+       }
+     }

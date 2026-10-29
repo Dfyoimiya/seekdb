@@ -1,0 +1,140 @@
+--- a/src/query/api/query/vector/ob_vector_index_serialize.h
++++ b/src/query/api/query/vector/ob_vector_index_serialize.h
+@@ -78,6 +78,9 @@
+ private:
+   CbParam &cb_param_;
+   Callback cb_;
++  int64_t callback_count_;
++  int64_t callback_bytes_;
++  int64_t callback_us_;
+ };
+ 
+ class ObIStreamBuf : public ObStreamBuf
+--- a/src/observer/vector_index/ob_plugin_vector_index_serialize.cpp
++++ b/src/observer/vector_index/ob_plugin_vector_index_serialize.cpp
+@@ -21,6 +21,7 @@
+ #include "observer/vector_index/ob_vector_index_util.h"
+ #include "storage/access/ob_table_scan_iterator.h"
+ #include "query/vector/ob_vector_index_adaptor.h"
++#include "lib/time/ob_time_utility.h"
+ 
+ namespace oceanbase
+ {
+@@ -68,8 +69,12 @@
+   int ret = OB_SUCCESS;
+   int64_t data_size = pptr() - pbase();
+   if (0 < data_size) {
+-    if (OB_FAIL(cb_(pbase(), data_size, cb_param_))) {
+-    } else {
++    const int64_t cb_start_us = ObTimeUtility::fast_current_time();
++    ret = cb_(pbase(), data_size, cb_param_);
++    callback_us_ += ObTimeUtility::fast_current_time() - cb_start_us;
++    if (OB_SUCC(ret)) {
++      ++callback_count_;
++      callback_bytes_ += data_size;
+       setp(data_, data_ + capacity_ - 1); // reset to clear write buffer
+     }
+   }
+@@ -80,6 +85,8 @@
+ {
+   if (is_valid() && is_success()) {
+     last_error_code_ = do_callback();
++    LOG_INFO("[OBVSAG][cuVS] ddl stream callback stats",
++             K(callback_count_), K(callback_bytes_), K(callback_us_), K(last_error_code_));
+   }
+ }
+ 
+@@ -198,16 +205,27 @@
+     std::ostream out(&streambuf);
+     lib::ObMallocHookAttrGuard malloc_guard(lib::ObMemAttr("VIndexVsagADP"));
+     lib::ObLightBacktraceGuard light_backtrace_guard(false);
+-    if (OB_FAIL(obvectorutil::fserialize(index, out))) {
++    const int64_t fserialize_start_us = ObTimeUtility::fast_current_time();
++    const int fserialize_ret = obvectorutil::fserialize(index, out);
++    const int64_t fserialize_us = ObTimeUtility::fast_current_time() - fserialize_start_us;
++    if (OB_FAIL(fserialize_ret)) {
+       LOG_WARN("fail to do vsag serialize", K(ret));
+       if (streambuf.get_error_code() != OB_SUCCESS && streambuf.get_error_code() != OB_ITER_END) {
+         ret = streambuf.get_error_code();
+         LOG_WARN("serialize streambuf has fail", K(ret));
+       }
+     } else {
++      const int64_t finish_start_us = ObTimeUtility::fast_current_time();
+       streambuf.check_finish(); // do last callback to ensure all the data is written
++      const int64_t check_finish_us = ObTimeUtility::fast_current_time() - finish_start_us;
+       if (OB_FAIL(streambuf.get_error_code())) {
++        ret = streambuf.get_error_code();
+       }
++      const int64_t cb_count = streambuf.get_callback_count();
++      const int64_t cb_bytes = streambuf.get_callback_bytes();
++      const int64_t cb_us = streambuf.get_callback_us();
++      LOG_INFO("[OBVSAG][cuVS] ddl outer serialize",
++               K(fserialize_us), K(check_finish_us), K(cb_count), K(cb_bytes), K(cb_us), K(ret));
+     }
+   }
+   return ret;
+--- a/src/storage/ddl/ob_vector_index_ddl_pipeline.h
++++ b/src/storage/ddl/ob_vector_index_ddl_pipeline.h
+@@ -272,7 +272,8 @@
+ {
+ public:
+   explicit ObHNSWIndexAppendBufferOperator(ObPipeline *pipeline)
+-    : ObVectorIndexBaseOperator(pipeline)
++    : ObVectorIndexBaseOperator(pipeline),
++      append_row_count_(0)
+   {}
+   virtual int init(
+       const ObTabletID &tablet_id);
+@@ -307,6 +308,7 @@
+   int32_t vector_key_col_idx_;
+   int32_t vector_data_col_idx_;
+   ObSEArray<share::ObExtraInfoIdxType, 4> extra_column_idx_types_;
++  int64_t append_row_count_;
+ };
+ 
+ class ObHNSWIndexBuildOperator : public ObVectorIndexBaseOperator
+--- a/src/storage/ddl/ob_ddl_pipeline.cpp
++++ b/src/storage/ddl/ob_ddl_pipeline.cpp
+@@ -26,6 +26,7 @@
+ #include "storage/tx_storage/ob_ls_service.h"
+ #include "query/engine/expr/ob_expr_lob_utils.h"
+ #include "query/engine/expr/ob_array_expr_utils.h"
++#include "lib/time/ob_time_utility.h"
+ 
+ using namespace oceanbase::storage;
+ using namespace oceanbase::common;
+@@ -978,6 +979,7 @@
+     } else {
+       const ObArray<common::ObIVector *> &vectors = datum_rows->vectors_;
+       const int64_t total_row_count = datum_rows->row_count_;
++      append_row_count_ += total_row_count;
+       for (int64_t i = 0; OB_SUCC(ret) && i < total_row_count; ++i) {
+         if (OB_FAIL(append_row(i, vectors, tablet_context))) {
+         }
+@@ -994,6 +996,9 @@
+ {
+   int ret = OB_SUCCESS;
+   result_state = ObPipelineOperator::NEED_MORE_INPUT;
++  append_row_count_ = 0;
++  int64_t row_file_count = 0;
++  const int64_t append_start_us = ObTimeUtility::fast_current_time();
+   if (OB_UNLIKELY(!is_inited_)) {
+     ret = OB_NOT_INIT;
+     LOG_WARN("not init", K(ret));
+@@ -1013,6 +1018,7 @@
+       } else {
+         ObArray<ObDDLRowFile *> *row_file_arr = input_chunk.row_file_arr_;
+         for (int64_t i = 0; OB_SUCC(ret) && i < row_file_arr->count(); ++i) {
++          ++row_file_count;
+           ObDDLRowFile *&row_file = row_file_arr->at(i);
+           if (OB_UNLIKELY(nullptr == row_file)) {
+             ret = OB_ERR_UNEXPECTED;
+@@ -1028,6 +1034,8 @@
+       }
+     }
+   }
++  const int64_t append_us = ObTimeUtility::fast_current_time() - append_start_us;
++  LOG_INFO("[OBVSAG][cuVS] ddl append phase", K(append_us), K(row_file_count), K(append_row_count_));
+   return ret;
+ }
+ 

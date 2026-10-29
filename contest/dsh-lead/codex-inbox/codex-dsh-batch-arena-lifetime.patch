@@ -1,0 +1,14 @@
+--- a/src/storage/ddl/ob_ddl_pipeline.cpp
++++ b/src/storage/ddl/ob_ddl_pipeline.cpp
+@@ -996,8 +996,9 @@
+             if (max_batch_rows < 1) {
+               max_batch_rows = 1;
+             }
+-            float *batch_vectors = static_cast<float *>(op_allocator_.alloc(bytes_per_row * max_batch_rows));
+-            int64_t *batch_vids = static_cast<int64_t *>(op_allocator_.alloc(sizeof(int64_t) * max_batch_rows));
++            ObArenaAllocator batch_allocator("VecDdlBatch", OB_MALLOC_NORMAL_BLOCK_SIZE);
++            float *batch_vectors = static_cast<float *>(batch_allocator.alloc(bytes_per_row * max_batch_rows));
++            int64_t *batch_vids = static_cast<int64_t *>(batch_allocator.alloc(sizeof(int64_t) * max_batch_rows));
+             if (OB_ISNULL(batch_vectors) || OB_ISNULL(batch_vids)) {
+               ret = OB_ALLOCATE_MEMORY_FAILED;
+             } else {
