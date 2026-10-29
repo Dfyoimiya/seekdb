@@ -8,12 +8,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <algorithm>
+#include <chrono>
 
 #define KNN_BM 128
 #define KNN_BN 128
 #define KNN_BK 16
 #define KNN_CAP 2048
-#define KNN_NSAMP 8192
+#define KNN_NSAMP 4096
 #define KNN_INF_BITS 0x7f800000u
 #ifndef KNN_SEL_THREADS
 #define KNN_SEL_THREADS 256
@@ -141,7 +142,10 @@ __global__ __launch_bounds__(256) void knn_select_topk(float* __restrict__ tile,
                                                         uint32_t* __restrict__ graph, int stride, int m)
 {
   __shared__ uint64_t cand[KNN_CAP];
-  __shared__ uint32_t samp[KNN_NSAMP];
+  // the sample buffer is only needed before the candidate buffer is first written, so they share LDS
+  // (smaller LDS footprint => more resident blocks per CU => better latency hiding on the row scans)
+  uint32_t* samp = reinterpret_cast<uint32_t*>(cand);
+  static_assert(KNN_NSAMP * sizeof(uint32_t) <= KNN_CAP * sizeof(uint64_t), "sample buffer must fit in cand");
   __shared__ uint32_t hist[256];
   __shared__ long sh[2];
   __shared__ int sh_cnt;
@@ -164,11 +168,26 @@ __global__ __launch_bounds__(256) void knn_select_topk(float* __restrict__ tile,
     __syncthreads();
     tau = knn_radix_select(samp, S, m, hist, sh);
   }
-  for (long j = tid; j < n; j += blockDim.x) {
-    const uint32_t key = row[j];
-    if (key <= tau && key < KNN_INF_BITS) {
-      const int pos = atomicAdd(&sh_cnt, 1);
-      if (pos < KNN_CAP) cand[pos] = ((uint64_t)key << 32) | (uint64_t)(uint32_t)j;
+  if ((n & 3) == 0) {
+    const uint4* row4 = reinterpret_cast<const uint4*>(row);
+    for (long j4 = tid; j4 < (n >> 2); j4 += blockDim.x) {
+      const uint4 v = row4[j4];
+      const uint32_t kk[4] = {v.x, v.y, v.z, v.w};
+      for (int e = 0; e < 4; e++) {
+        const uint32_t key = kk[e];
+        if (key <= tau && key < KNN_INF_BITS) {
+          const int pos = atomicAdd(&sh_cnt, 1);
+          if (pos < KNN_CAP) cand[pos] = ((uint64_t)key << 32) | (uint64_t)(uint32_t)(j4 * 4 + e);
+        }
+      }
+    }
+  } else {
+    for (long j = tid; j < n; j += blockDim.x) {
+      const uint32_t key = row[j];
+      if (key <= tau && key < KNN_INF_BITS) {
+        const int pos = atomicAdd(&sh_cnt, 1);
+        if (pos < KNN_CAP) cand[pos] = ((uint64_t)key << 32) | (uint64_t)(uint32_t)j;
+      }
     }
   }
   __syncthreads();
@@ -199,11 +218,13 @@ __global__ __launch_bounds__(256) void knn_select_topk(float* __restrict__ tile,
     cnt = K;
   }
   if (cnt > KNN_CAP) cnt = KNN_CAP;
-  for (int i = cnt + tid; i < KNN_CAP; i += blockDim.x) cand[i] = ~0ull;
+  int P = 256;  // sort only the smallest power of two that holds the candidates (>= K is guaranteed by cnt >= K)
+  while (P < cnt) P <<= 1;
+  for (int i = cnt + tid; i < P; i += blockDim.x) cand[i] = ~0ull;
   __syncthreads();
-  for (int k = 2; k <= KNN_CAP; k <<= 1) {
+  for (int k = 2; k <= P; k <<= 1) {
     for (int j = k >> 1; j > 0; j >>= 1) {
-      for (int i = tid; i < KNN_CAP; i += blockDim.x) {
+      for (int i = tid; i < P; i += blockDim.x) {
         const int ixj = i ^ j;
         if (ixj > i) {
           const bool up = ((i & k) == 0);
@@ -238,17 +259,25 @@ extern "C" int seekdb_custom_knn_graph(const float* d_x, long n, int dim, int K,
   }
   const int stride = (int)((n + KNN_NSAMP - 1) / KNN_NSAMP);
   const long S = (n + stride - 1) / stride;
-  int m = (3 * K + stride - 1) / stride;
+  int m = std::max(16, (3 * K + stride - 1) / stride);  // >= 16 keeps the sampled-threshold count variance low
   if (m > S - 1) m = (int)(S - 1);
   if (m < 1) m = 1;
   if (const char* em = getenv("SEEKDB_KNN_M")) m = std::max(1, std::min<int>((int)S - 1, atoi(em)));
   hipLaunchKernelGGL(knn_row_norms, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, 0, d_x, n, dim, d_nrm);
+  const bool timing = getenv("SEEKDB_KNN_TIMING") != nullptr;
+  double t_dist = 0, t_sel = 0;
+  auto now = []() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
   for (long q0 = 0; q0 < n; q0 += QB) {
     const int qb = (int)std::min<long>(QB, n - q0);
+    double a = 0, b = 0, c = 0;
+    if (timing) { (void)hipDeviceSynchronize(); a = now(); }
     hipLaunchKernelGGL(knn_dist_tile, dim3((unsigned)((n + KNN_BN - 1) / KNN_BN), (unsigned)((qb + KNN_BM - 1) / KNN_BM)),
                        dim3(256), 0, 0, d_x, d_nrm, n, dim, q0, qb, d_tile);
+    if (timing) { (void)hipDeviceSynchronize(); b = now(); }
     hipLaunchKernelGGL(knn_select_topk, dim3((unsigned)qb), dim3(KNN_SEL_THREADS), 0, 0, d_tile, n, K, q0, d_graph, stride, m);
+    if (timing) { (void)hipDeviceSynchronize(); c = now(); t_dist += b - a; t_sel += c - b; }
   }
+  if (timing) fprintf(stderr, "[seekdb_custom_knn] dist=%.0f ms select=%.0f ms (QB=%ld)\n", t_dist, t_sel, QB);
   const hipError_t e1 = hipGetLastError();
   const hipError_t e2 = hipDeviceSynchronize();
   (void)hipFree(d_tile);

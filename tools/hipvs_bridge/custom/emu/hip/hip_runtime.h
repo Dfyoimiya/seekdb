@@ -20,6 +20,7 @@
 #define __restrict__ __restrict
 
 struct float4 { float x, y, z, w; };
+struct uint4 { unsigned x, y, z, w; };
 struct dim3 {
   unsigned x, y, z;
   dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
