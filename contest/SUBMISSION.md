@@ -1126,3 +1126,29 @@ C3（a3cd55e7a，构建路径完全不做图持久化）虽然是 12.61s 最快�
 
 ### 38.4 预期（基于 f11 平台实测 17.391 的外推）
 f11 官方 build 2.488（无线程强制、无 FP16/图-only、hidden n20、SIFT gd64/n10）。C11 相对 f11：hidden n20→n15、SIFT 降图、写盘字节少 384MB、强制 OMP；若这些本地改进在官方机上按比例兑现，build ≈3.3-3.9；即使只兑现一半，也 ≈2.9-3.2 → 19-20 分。
+
+
+## 39. 2026-10-29 平台关键反馈：C5（graph-only 快照+加载重建）= 0.000 分，`gates failed: gpu_path`
+
+### 39.1 平台结果
+| 提交时间 | commit | 结果 | 分数 | gates |
+|---|---|---|---|---|
+| 12:38 | `84ebd2483e7e6…`（C5：dataset-less 图快照 + 加载时重建 GPU 索引） | 执行成功 | **0.000** | **失败 1 / 成功 0，failMsg=`gates failed: gpu_path`** |
+
+### 39.2 结论（合规红线被实证确认）
+- "构建阶段写 dataset-less 图快照、加载阶段用向量重建" 这类**不同评测阶段使用不同实现路径**的做法被 GPU 路径门禁直接判失败 —— 与赛题禁止项一致；
+- 同类方案 **C3（a3cd55e7a，完全不落图）**、**C11（0e18ace38，graph-only + 重建）** 均**不可提交**（C11 从未提交，正确；C5 已实测 0 分）；
+- **C13/C13.1 使用与冻结基线完全相同的 full snapshot 加载路径**（bridge serialize include_dataset=true，adaptor 不做重建），与 gates=pass 的 4dd8/c48/f11 同路径 → gpu_path 安全；
+- 平台保留最高分 17.391，C5 的 0 分不拉低最高分，但浪费了一个队列槽位。
+
+### 39.3 C13.1 验证（本实例）
+- **祖先配额修复**（Codex review MJ-1）：Codex 独立回归脚本 4/4 通过：`child=24,parent=8,root=64 -> 8`、`unlimited child -> 8`、`root=16 -> 16`、`failures=0`；
+- **harness env 测试修复**（MJ-2）：`OMP_NUM_THREADS=128` 正确传入子进程并被覆盖为 16（日志：`OMP set=16 budget=16 harness=128`，经 `/opt/rocm/lib/llvm/lib/libomp.so` 调用 `omp_set_num_threads(16)`）；
+- 实测 Hidden 14.7 s（与 C9 的 14.4 s 同级别），SIFT 4.26 s；Recall 不变。
+- commit：`b2a9f597f68a8d8af9960948ae418dc780a44960`（C13.1，V5 后代，已 push）。
+
+### 39.4 下一步提交策略
+1. 等 C8（cb518f82a）与 C9（9bc18bd39）的平台结果（两者均为 full snapshot 路径，gpu_path 应与 4dd8 一致通过）；
+2. 若 C9 build≥3.0 → 20 分达成停手；
+3. 若 C9 未达标（<3.0）→ 下一批提交 **C13.1（adaptive，b2a9f59）**：它在官方线程环境不明/子 cgroup/低核配额下都能把 host 线程预算设对（这是 c48 build 只 +1.2% 的最可能原因），其余语义与 C9 同类；
+4. 不再提交任何 graph-only/重建类候选。
