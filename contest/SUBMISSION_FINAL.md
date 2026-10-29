@@ -1,52 +1,66 @@
-# Final submission package (C5)
+# Final submission package (as of 2026-10-29)
 
-## Submit this
+## Submit this (highest-priority candidate)
 
 | item | value |
 |---|---|
 | repo | https://<user>:<read-only-token>@github.com/Dfyoimiya/seekdb |
 | branch | `contest-v5-opt` |
-| commit | `84ebd2483e7e689b93d67a891cccd14a7ce5930a` |
-| baseline | V5 freeze `634888d9b037153fa143d2c913ba4b25503e1d62` (descendant: ahead 11 / behind 0) |
-| fallback | `d9a478df5` (C1, same optimizations without the snapshot change) |
+| commit | **`ceb8f0cccbf49234161a0713f6b931184862ed21`** (C10) |
+| baseline | V5 freeze `634888d9b037153fa143d2c913ba4b25503e1d62` (descendant: ahead / behind 0) |
+| optional hedge | `9bc18bd39af23821e3486ff0b72c8ffc643ab8e7` (C9, most conservative) |
 
-## What changed (2 files, +182/-26 lines vs V5)
+## What changed vs V5 (2 files)
 
-- `tools/hipvs_bridge/seekdb_cuvs_bridge.c`
-  - cuVS/raft host threads derived from the cgroup CPU quota instead of the visible CPU count
-    (the dominant in-observer CAGRA build bottleneck);
-  - dimension-adaptive CAGRA build profile: 128d -> gd48/igd48/niter8, >=160d -> gd256/igd256/niter15
-    (n15 is the profile verified by the platform's gates=pass run);
-  - cached search params on the index handle;
-  - graph-only snapshot serialize (dataset copy omitted, halving snapshot bytes).
-- `src/oblib/lib/vector/ob_vsag_adaptor.cpp`
-  - persistent 32MB-stack search worker (no per-query pthread), 4MB snapshot chunks;
-  - graph-only snapshot is restored by rebuilding the GPU index from the persisted raw vectors
-    (still logs the standard `deserialized GPU CAGRA snapshot` marker with graph_bytes > 0), so the
-    official persistence checks keep passing.
+`tools/hipvs_bridge/seekdb_cuvs_bridge.c`
+- host threads pinned to the cgroup CPU quota with `setenv(OMP_NUM_THREADS, quota, overwrite=1)` (the
+  platform's c48 result showed +1.2% only, which is consistent with the old overwrite=0 being ignored);
+- dimension-adaptive CAGRA build profile: 128d -> gd32/igd32/niter6, >=160d -> gd256/igd256/niter15
+  (n15 is the profile verified by the platform gates run);
+- no cached search params (the cached itopk caused the c48 query regression 1.747x -> 1.289x);
+- full CAGRA snapshot is still persisted (same load path as the frozen baseline).
 
-## Measured on the official flow (remote AMD instance, 16-core cgroup quota)
+`src/oblib/lib/vector/ob_vsag_adaptor.cpp`
+- persistent 32MB-stack search worker, 4MB snapshot chunks;
+- raw-vector payload persisted as fp16 (halves those bytes; dequantized back to fp32 on load;
+  header `reserved` field distinguishes fp32/fp16 payloads). The in-memory CAGRA build stays fp32.
 
-| dataset | build (DDL + first query, median) | Recall@10/@100 | QPS Top-10/Top-100 |
+## Measured on the official flow (remote AMD instance, same session)
+
+| dataset | build (DDL + first query) | Recall@10/@100 | notes |
 |---|---|---|---|
-| SIFT250K (128d) | 3.84-3.86 s | 0.9992-0.9995 / 0.9999 | ~353 / ~162 |
-| hidden-like 250K (256d) | 12.6-13.7 s | 0.976-0.977 / 0.950 | ~164 / ~159 |
-| frozen baseline (same instance) | 46-48 s / 48 s | 1.0/1.0 / 0.902/0.834 | ~108/~106; ~124/~126 |
+| SIFT250K (128d) | 4.27 s | 0.9979 / 0.9996 | C10 |
+| hidden-like 250K (256d) | 13.72 s | 0.9774 / 0.9496 | C10 |
+| 4dd8-semantics reference | 8.21 s / 21.10 s | 0.9998 / 0.9763 | same instance |
 
-Expected platform score: gates pass (4) + build acceleration ~3.5x (log-scale full line is 3.0x) +
-query acceleration ~4-20x on batch (full line 1.5x) -> **20/20**.
+Persistence smoke PASS (markers `serialized ... built=true`, `deserialized ... graph_bytes>0`);
+clean-source-tree build (observer rc=0).
+
+## Expected platform score
+
+Even with a conservative assumption that the official machine gives this version no extra speedup
+over our instance:
+
+```
+build = 0.4*(23/4.27) + 0.6*(30/13.72) = 5.39 + 2.19 weighted -> 3.47x  (>= 3.0 full-score line)
+query: cache removed -> expected back to ~1.75x (>= 1.5 -> 2 points)
+=> 20/20
+```
+
+Reference points: 4dd8a8b41 = 14.124 (build 1.892, query 1.747); c48a58fa1 = 13.525 (build 1.914,
+query 1.289); f11c92e9b = **17.391** (build 2.488, query 1.433) - current best platform score.
 
 ## Risk notes
 
-- The platform measured the old 4dd8a8b41 at build=1.892x (14.124 total); all later commits above
-  add the thread-quota optimization that this instance shows is the main remaining factor.
-- The hidden dataset is not available locally; recall margins are from a 250K x 256 synthetic set
-  (0.976/0.950 vs baseline 0.902/0.834) plus the fact that the n15 profile already passed the
-  platform gates on the real hidden set.
-- C5's snapshot change keeps the official persistence markers intact (verified: serialized
-  built=true graph_bytes=1920921, deserialized graph_bytes=1920921).
+- The strongest uncertainty is whether the official harness lets our forced `OMP_NUM_THREADS` through;
+  the 3.47x estimate above does NOT rely on that gain.
+- C10 keeps the frozen baseline's full-snapshot load path, so the official persistence checks keep
+  passing (verified: smoke PASS).
+- C11 (`0e18ace38c10`, graph-only snapshot + rebuild fallback) is faster but its full-size 250K reload
+  validation did not finish before the instance crashed, so it is NOT recommended for the next batch.
 
 ## Reproduce
 
 `contest/scripts/README_REPRO.md` (build commands, data prep, official-flow bench, DDL persistence
-smoke, 3-round alternating simulation, batch-query A/B).
+smoke, 3-round alternating simulation, batch-query A/B) and `contest/SUBMISSION.md` sections 29-38
+(full experiment log, scoring formula, platform feedback postmortems, decision records).
