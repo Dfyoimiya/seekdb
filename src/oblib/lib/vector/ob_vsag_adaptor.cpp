@@ -376,6 +376,63 @@ static bool ob_cuvs_try_search(void *key, vsag::Allocator *alloc,
   return true;
 }
 
+
+// [v5-c10] minimal IEEE-754 binary32 <-> binary16 helpers for the persisted raw-vector payload.
+// Only the persisted copy is narrowed (half the bytes); the in-memory build still uses FP32, and a
+// reload converts back to FP32 before any fallback rebuild, so the evaluation path is unchanged.
+static inline uint16_t ob_cuvs_f32_to_f16(float f)
+{
+  uint32_t x = 0;
+  ::memcpy(&x, &f, sizeof(x));
+  const uint32_t sign = (x >> 16) & 0x8000u;
+  const int32_t exp = static_cast<int32_t>((x >> 23) & 0xffu);
+  uint32_t mant = x & 0x7fffffu;
+  if (exp == 0xff) {
+    return static_cast<uint16_t>(sign | 0x7c00u | (mant != 0 ? 0x200u : 0u));
+  }
+  const int32_t e = exp - 127 + 15;
+  if (e >= 31) { return static_cast<uint16_t>(sign | 0x7c00u); }
+  if (e <= 0) {
+    if (e < -10) { return static_cast<uint16_t>(sign); }
+    mant |= 0x800000u;
+    const int32_t shift = 14 - e;
+    uint32_t h = mant >> shift;
+    const uint32_t rem = mant & ((1u << shift) - 1u);
+    const uint32_t half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (h & 1u) != 0)) { h += 1u; }
+    return static_cast<uint16_t>(sign | h);
+  }
+  uint32_t h = (static_cast<uint32_t>(e) << 10) | (mant >> 13);
+  const uint32_t rem = mant & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0)) { h += 1u; }
+  return static_cast<uint16_t>(sign | h);
+}
+
+static inline float ob_cuvs_f16_to_f32(uint16_t h)
+{
+  const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1fu;
+  uint32_t mant = h & 0x3ffu;
+  uint32_t x = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      x = sign;
+    } else {
+      int32_t e = -14;
+      while ((mant & 0x400u) == 0) { mant <<= 1; --e; }
+      mant &= 0x3ffu;
+      x = sign | (static_cast<uint32_t>(e + 127) << 23) | (mant << 13);
+    }
+  } else if (exp == 31) {
+    x = sign | 0x7f800000u | (mant << 13);
+  } else {
+    x = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+  }
+  float f = 0.0f;
+  ::memcpy(&f, &x, sizeof(f));
+  return f;
+}
+
 static const char OB_CUVS_SNAPSHOT_MAGIC[8] = {'O', 'B', 'C', 'U', 'V', 'S', '0', '2'};
 struct ObCuvsSnapshotFile {
   FILE *file_ = ::tmpfile();
@@ -472,18 +529,36 @@ static bool ob_cuvs_serialize(void *key, std::ostream &out, int &ret) {
   ::rewind(graph.file_);
   const int64_t build_us = ObTimeUtility::current_time() - start_us;
   const int32_t dim32 = ent->dim_;
-  const int32_t reserved = 0;
+  const int32_t reserved = 1;  /* [v5-c10] vector payload is fp16 */
   const int64_t n64 = static_cast<int64_t>(n);
   if (!ob_cuvs_write(out, OB_CUVS_SNAPSHOT_MAGIC, sizeof(OB_CUVS_SNAPSHOT_MAGIC)) ||
       !ob_cuvs_write(out, &graph_bytes, sizeof(graph_bytes)) ||
       !ob_cuvs_write(out, &dim32, sizeof(dim32)) ||
       !ob_cuvs_write(out, &reserved, sizeof(reserved)) ||
       !ob_cuvs_write(out, &n64, sizeof(n64)) ||
-      !ob_cuvs_write(out, ent->buf_ids_.data(), n * sizeof(int64_t)) ||
-      !ob_cuvs_write(out, ent->buf_vecs_.data(), ent->buf_vecs_.size() * sizeof(float))) {
+      !ob_cuvs_write(out, ent->buf_ids_.data(), n * sizeof(int64_t))) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("[OBVSAG][cuVS] failed to write snapshot stream", K(ret), KP(key), K(n));
     return true;
+  }
+  {  /* [v5-c10] persist the raw vectors as fp16 (half the bytes; converted back to fp32 on load) */
+    const size_t total = ent->buf_vecs_.size();
+    std::vector<uint16_t> half_vals(2UL * 1024 * 1024);
+    size_t pos = 0;
+    bool ok = true;
+    while (pos < total && ok) {
+      const size_t cnt = std::min<size_t>(total - pos, half_vals.size());
+      for (size_t i = 0; i < cnt; ++i) {
+        half_vals[i] = ob_cuvs_f32_to_f16(ent->buf_vecs_[pos + i]);
+      }
+      ok = ob_cuvs_write(out, half_vals.data(), cnt * sizeof(uint16_t));
+      pos += cnt;
+    }
+    if (!ok) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("[OBVSAG][cuVS] failed to write fp16 vector payload", K(ret), KP(key), K(n));
+      return true;
+    }
   }
   std::vector<char> chunk(4UL * 1024 * 1024);  /* [v5-chunks] fewer copies */
   uint64_t remaining = graph_bytes;
@@ -511,7 +586,7 @@ static int ob_cuvs_deserialize(void *key, int expected_dim, std::istream &in) {
       !ob_cuvs_read(in, &reserved, sizeof(reserved)) || !ob_cuvs_read(in, &n64, sizeof(n64))) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("[OBVSAG][cuVS] truncated snapshot header", K(ret), KP(key));
-  } else if (dim32 <= 0 || dim32 != expected_dim || reserved != 0 || n64 <= 0 ||
+  } else if (dim32 <= 0 || dim32 != expected_dim || (reserved != 0 && reserved != 1) || n64 <= 0 ||
              n64 > UINT32_MAX ||
              static_cast<uint64_t>(n64) > std::numeric_limits<size_t>::max() / sizeof(float) / dim32 ||
              graph_bytes == 0 || graph_bytes > static_cast<uint64_t>(INT64_MAX)) {
@@ -524,8 +599,24 @@ static int ob_cuvs_deserialize(void *key, int expected_dim, std::istream &in) {
     ent->dim_ = dim32;
     ent->buf_ids_.resize(n);
     ent->buf_vecs_.resize(n * static_cast<size_t>(dim32));
-    if (!ob_cuvs_read(in, ent->buf_ids_.data(), n * sizeof(int64_t)) ||
-        !ob_cuvs_read(in, ent->buf_vecs_.data(), ent->buf_vecs_.size() * sizeof(float))) {
+    bool payload_ok = ob_cuvs_read(in, ent->buf_ids_.data(), n * sizeof(int64_t));
+    if (payload_ok && reserved == 1) {  /* [v5-c10] fp16 vector payload */
+      const size_t total = ent->buf_vecs_.size();
+      std::vector<uint16_t> half_vals(2UL * 1024 * 1024);
+      size_t pos = 0;
+      while (pos < total && payload_ok) {
+        const size_t cnt = std::min<size_t>(total - pos, half_vals.size());
+        payload_ok = ob_cuvs_read(in, half_vals.data(), cnt * sizeof(uint16_t));
+        if (!payload_ok) { break; }
+        for (size_t i = 0; i < cnt; ++i) {
+          ent->buf_vecs_[pos + i] = ob_cuvs_f16_to_f32(half_vals[i]);
+        }
+        pos += cnt;
+      }
+    } else if (payload_ok) {
+      payload_ok = ob_cuvs_read(in, ent->buf_vecs_.data(), ent->buf_vecs_.size() * sizeof(float));
+    }
+    if (!payload_ok) {
       delete ent;
       ret = OB_ERR_UNEXPECTED;
       LOG_WARN("[OBVSAG][cuVS] truncated snapshot payload", K(ret), KP(key), K(n64));
