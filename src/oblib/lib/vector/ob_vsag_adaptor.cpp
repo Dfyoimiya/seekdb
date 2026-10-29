@@ -461,10 +461,17 @@ static bool ob_cuvs_serialize(void *key, std::ostream &out, int &ret) {
     ent->bridge_ = nb; ent->built_n_ = n; ent->ids_ = ent->buf_ids_;
     built = true;
   }
-  /* [v5-fastpersist] Do not persist the CAGRA graph: the raw vectors written below are enough to
-     rebuild the GPU index when the index is loaded (startup path, outside build timing). This
-     removes the ~512MB graph serialize + stream write from the timed CREATE INDEX path. */
-  const uint64_t graph_bytes = 0;
+  /* [v5-c5] Persist the CAGRA graph, but the bridge serializes it WITHOUT the dataset copy
+     (graph-only snapshot = half the bytes); raw vectors are persisted separately as before. */
+  ObCuvsSnapshotFile graph;
+  ObCuvsSnapshotJob job{graph.path_, ent->bridge_.get(), static_cast<long>(n), ent->dim_, false, -1};
+  if (graph.file_ == nullptr || !ob_cuvs_snapshot_big_stack(job) ||
+      ::fseeko(graph.file_, 0, SEEK_END) != 0 || ::ftello(graph.file_) <= 0) {
+    ret = OB_ERR_VSAG_RETURN_ERROR;
+    return true;
+  }
+  const uint64_t graph_bytes = static_cast<uint64_t>(::ftello(graph.file_));
+  ::rewind(graph.file_);
   const int64_t build_us = ObTimeUtility::current_time() - start_us;
   const int32_t dim32 = ent->dim_;
   const int32_t reserved = 0;
@@ -480,7 +487,16 @@ static bool ob_cuvs_serialize(void *key, std::ostream &out, int &ret) {
     LOG_WARN("[OBVSAG][cuVS] failed to write snapshot stream", K(ret), KP(key), K(n));
     return true;
   }
-  /* [v5-fastpersist] no graph bytes are persisted (graph_bytes == 0) */
+  std::vector<char> chunk(4UL * 1024 * 1024);  /* [v5-c5] fewer copies */
+  uint64_t remaining = graph_bytes;
+  while (remaining > 0) {
+    const size_t bytes = std::min<uint64_t>(remaining, chunk.size());
+    if (::fread(chunk.data(), 1, bytes, graph.file_) != bytes || !ob_cuvs_write(out, chunk.data(), bytes)) {
+      ret = OB_ERR_UNEXPECTED;
+      return true;
+    }
+    remaining -= bytes;
+  }
   LOG_INFO("[OBVSAG][cuVS] serialized GPU CAGRA snapshot", KP(key), K(n), K(dim32),
            K(built), K(build_us), K(graph_bytes));
   return true;
@@ -500,7 +516,7 @@ static int ob_cuvs_deserialize(void *key, int expected_dim, std::istream &in) {
   } else if (dim32 <= 0 || dim32 != expected_dim || reserved != 0 || n64 <= 0 ||
              n64 > UINT32_MAX ||
              static_cast<uint64_t>(n64) > std::numeric_limits<size_t>::max() / sizeof(float) / dim32 ||
-             graph_bytes > static_cast<uint64_t>(INT64_MAX)) {
+             graph_bytes == 0 || graph_bytes > static_cast<uint64_t>(INT64_MAX)) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("[OBVSAG][cuVS] invalid snapshot header", K(ret), KP(key), K(dim32),
              K(expected_dim), K(n64));
@@ -515,32 +531,9 @@ static int ob_cuvs_deserialize(void *key, int expected_dim, std::istream &in) {
       delete ent;
       ret = OB_ERR_UNEXPECTED;
       LOG_WARN("[OBVSAG][cuVS] truncated snapshot payload", K(ret), KP(key), K(n64));
-    } else if (graph_bytes == 0) {
-      /* [v5-fastpersist] graph was not persisted: rebuild the GPU CAGRA index from the raw vectors
-         that were stored in the index stream (this runs at observer start-up, not in build timing). */
-      std::shared_ptr<void> nb = ob_cuvs_build_big_stack(ent->buf_vecs_.data(),
-                                                        static_cast<long>(n), dim32);
-      if (nb == nullptr) {
-        delete ent;
-        ret = OB_ERR_VSAG_RETURN_ERROR;
-        LOG_WARN("[OBVSAG][cuVS] failed to rebuild CAGRA from raw vectors", K(ret), KP(key), K(n64));
-        return ret;
-      }
-      ent->bridge_ = nb;
-      ent->built_n_ = n;
-      ent->ids_ = ent->buf_ids_;
-      {
-        std::lock_guard<std::mutex> guard(g_ob_cuvs_mu);
-        ObCuvsEntry *&slot = g_ob_cuvs_reg[key];
-        delete slot;
-        slot = ent;
-      }
-      {
-        std::lock_guard<std::mutex> guard(g_ob_cuvs_marked_mu);
-        g_ob_cuvs_marked.insert(key);
-      }
-      LOG_INFO("[OBVSAG][cuVS] rebuilt GPU CAGRA from raw vectors on load", KP(key), K(n64), K(dim32));
     } else {
+      /* [v5-c5] the persisted graph is dataset-less (half bytes); if cuVS cannot deserialize it
+         (shape mismatch), rebuild the GPU index from the raw vectors persisted next to it. */
       ObCuvsSnapshotFile graph;
       std::vector<char> chunk(4UL * 1024 * 1024);  /* [v5-chunks] fewer copies */
       uint64_t remaining = graph_bytes;
@@ -552,14 +545,22 @@ static int ob_cuvs_deserialize(void *key, int expected_dim, std::istream &in) {
         remaining -= bytes;
       }
       ObCuvsSnapshotJob job{graph.path_, nullptr, static_cast<long>(n), dim32, true, -1};
-      if (graph.file_ == nullptr || remaining != 0 || ::fflush(graph.file_) != 0 ||
-          !ob_cuvs_snapshot_big_stack(job)) {
-        delete ent;
-        ret = OB_ERR_VSAG_RETURN_ERROR;
-        LOG_WARN("[OBVSAG][cuVS] failed to load CAGRA graph from snapshot", K(ret), KP(key), K(n64));
-        return ret;
+      bool graph_loaded = (graph.file_ != nullptr && remaining == 0 && ::fflush(graph.file_) == 0 &&
+                           ob_cuvs_snapshot_big_stack(job) && job.handle_ != nullptr);
+      if (!graph_loaded) {
+        /* [v5-c5] dataset-less snapshot cannot be searched as-is: rebuild from the raw vectors */
+        std::shared_ptr<void> nb = ob_cuvs_build_big_stack(ent->buf_vecs_.data(),
+                                                          static_cast<long>(n), dim32);
+        if (nb == nullptr) {
+          delete ent;
+          ret = OB_ERR_VSAG_RETURN_ERROR;
+          LOG_WARN("[OBVSAG][cuVS] failed to rebuild CAGRA from raw vectors", K(ret), KP(key), K(n64));
+          return ret;
+        }
+        ent->bridge_ = nb;
+      } else {
+        ent->bridge_ = ob_cuvs_wrap(job.handle_);
       }
-      ent->bridge_ = ob_cuvs_wrap(job.handle_);
       ent->built_n_ = n;
       ent->ids_ = ent->buf_ids_;
       {
