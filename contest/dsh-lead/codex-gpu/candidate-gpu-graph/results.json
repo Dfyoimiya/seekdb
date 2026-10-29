@@ -1,0 +1,55 @@
+{
+  "candidate": "Codex GPU graph v1",
+  "parent": "b2a9f597f68a8d8af9960948ae418dc780a44960",
+  "formal_score": null,
+  "nq": 4096,
+  "instance_cpu_quota": 16,
+  "primary_target_cores_approx": 24,
+  "frozen_v5_reference": "634888d9b037153fa143d2c913ba4b25503e1d62",
+  "comparison_caveat": "V5 references collected earlier on the same instance; new GPU candidate not yet rerun with fresh interleaved baselines. Synthetic Hidden is not official Hidden.",
+  "results": {
+    "SIFT250K": {
+      "build_ms": 4363,
+      "topk": {
+        "10": {
+          "qps": 335.7,
+          "recall": 0.9979,
+          "all_4096_queries_exact_legal_unique_k": true
+        },
+        "100": {
+          "qps": 178.0,
+          "recall": 0.9996,
+          "all_4096_queries_exact_legal_unique_k": true
+        }
+      },
+      "process_vram_peak_bytes": 470609920,
+      "process_vram_ratio_to_measured_v5": 0.828914428356023,
+      "build_ratio_to_measured_v5": 4.6241118496447395
+    },
+    "synthetic_Hidden250K": {
+      "build_ms": 7856,
+      "topk": {
+        "10": {
+          "qps": 164.0,
+          "recall": 0.9783,
+          "all_4096_queries_exact_legal_unique_k": true
+        },
+        "100": {
+          "qps": 162.8,
+          "recall": 0.9501,
+          "all_4096_queries_exact_legal_unique_k": true
+        }
+      },
+      "process_vram_peak_bytes": 828059648,
+      "process_vram_ratio_to_measured_v5": 1.1898520358315774,
+      "build_ratio_to_measured_v5": 3.078029531568228
+    }
+  },
+  "remaining": [
+    "Fresh interleaved baseline/candidate repetitions and stability margin",
+    "Official private Hidden recall and gpu_path",
+    "New candidate restart/insert/delete and lib=vsag SQL lifecycle",
+    "Unified clean source build",
+    "Remote push and platform submission; not done"
+  ]
+}

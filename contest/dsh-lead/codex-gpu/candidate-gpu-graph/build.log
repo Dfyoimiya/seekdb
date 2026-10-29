@@ -1,0 +1,57 @@
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:123:3: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  123 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |   ^~~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:123:20: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  123 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |                    ^~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:123:36: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  123 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |                                    ^~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:129:3: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  129 |   hipStreamSynchronize(stream);
+      |   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:130:16: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  130 |   if (reverse) hipFree(reverse);
+      |                ^~~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:131:15: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  131 |   if (counts) hipFree(counts);
+      |               ^~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:132:14: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  132 |   if (error) hipFree(error);
+      |              ^~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:133:14: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  133 |   if (graph) hipFree(graph);
+      |              ^~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:137:74: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  137 | extern "C" void seekdb_cuvs_gpu_graph_free(unsigned* graph) { if (graph) hipFree(graph); }
+      |                                                                          ^~~~~~~~~~~~~~
+9 warnings generated when compiling for gfx1100.
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:123:3: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  123 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |   ^~~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:123:20: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  123 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |                    ^~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:123:36: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  123 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |                                    ^~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:129:3: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  129 |   hipStreamSynchronize(stream);
+      |   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:130:16: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  130 |   if (reverse) hipFree(reverse);
+      |                ^~~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:131:15: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  131 |   if (counts) hipFree(counts);
+      |               ^~~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:132:14: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  132 |   if (error) hipFree(error);
+      |              ^~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:133:14: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  133 |   if (graph) hipFree(graph);
+      |              ^~~~~~~~~~~~~~
+/workspace/amd_collaboration/codex/candidate-gpu-graph/seekdb_cuvs_graph.hip:137:74: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  137 | extern "C" void seekdb_cuvs_gpu_graph_free(unsigned* graph) { if (graph) hipFree(graph); }
+      |                                                                          ^~~~~~~~~~~~~~
+9 warnings generated when compiling for host.
+built /workspace/amd_collaboration/codex/candidate-gpu-graph/libseekdb_cuvs_bridge.so

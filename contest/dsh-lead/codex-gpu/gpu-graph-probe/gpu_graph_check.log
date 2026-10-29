@@ -1,0 +1,95 @@
+graph_reverse_merge.hip:122:3: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  122 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |   ^~~~~~~~~~~~~~~~
+graph_reverse_merge.hip:122:20: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  122 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |                    ^~~~~~~~~~~~~~~
+graph_reverse_merge.hip:122:36: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  122 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |                                    ^~~~~~~~~~~~~~
+graph_reverse_merge.hip:128:3: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  128 |   hipStreamSynchronize(stream);
+      |   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+graph_reverse_merge.hip:129:16: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  129 |   if (reverse) hipFree(reverse);
+      |                ^~~~~~~~~~~~~~~~
+graph_reverse_merge.hip:130:15: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  130 |   if (counts) hipFree(counts);
+      |               ^~~~~~~~~~~~~~~
+graph_reverse_merge.hip:131:14: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  131 |   if (error) hipFree(error);
+      |              ^~~~~~~~~~~~~~
+graph_reverse_merge.hip:132:14: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  132 |   if (graph) hipFree(graph);
+      |              ^~~~~~~~~~~~~~
+graph_reverse_merge.hip:136:68: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  136 | extern "C" void codex_gpu_graph_free(unsigned* graph) { if (graph) hipFree(graph); }
+      |                                                                    ^~~~~~~~~~~~~~
+9 warnings generated when compiling for gfx1100.
+graph_reverse_merge.hip:122:3: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  122 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |   ^~~~~~~~~~~~~~~~
+graph_reverse_merge.hip:122:20: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  122 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |                    ^~~~~~~~~~~~~~~
+graph_reverse_merge.hip:122:36: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  122 |   hipFree(reverse);hipFree(counts);hipFree(error);
+      |                                    ^~~~~~~~~~~~~~
+graph_reverse_merge.hip:128:3: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  128 |   hipStreamSynchronize(stream);
+      |   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~
+graph_reverse_merge.hip:129:16: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  129 |   if (reverse) hipFree(reverse);
+      |                ^~~~~~~~~~~~~~~~
+graph_reverse_merge.hip:130:15: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  130 |   if (counts) hipFree(counts);
+      |               ^~~~~~~~~~~~~~~
+graph_reverse_merge.hip:131:14: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  131 |   if (error) hipFree(error);
+      |              ^~~~~~~~~~~~~~
+graph_reverse_merge.hip:132:14: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  132 |   if (graph) hipFree(graph);
+      |              ^~~~~~~~~~~~~~
+graph_reverse_merge.hip:136:68: warning: ignoring return value of type 'hipError_t' declared with 'nodiscard' attribute [-Wunused-value]
+  136 | extern "C" void codex_gpu_graph_free(unsigned* graph) { if (graph) hipFree(graph); }
+      |                                                                    ^~~~~~~~~~~~~~
+9 warnings generated when compiling for host.
+[v5-c13] OMP kept=16 budget=16 harness=16
+[v5-c13] omp_set_num_threads(16) via /opt/rocm/lib/llvm/lib/libomp.so
+[gpu-graph] invalid initial graph
+[gpu-graph] failure: no error
+[gpu-graph] invalid initial graph
+[gpu-graph] failure: no error
+[gpu-graph] invalid initial graph
+[gpu-graph] failure: no error
+{
+  "status": "PASS",
+  "cases": [
+    "cyclic_64_32_exact_rank_merge",
+    "cyclic_513_256_exact_rank_merge",
+    "collision_rank_truncation_graph_properties",
+    "reject_duplicate",
+    "reject_range",
+    "reject_self",
+    "success_after_validation_failures"
+  ],
+  "count": 7
+}
+[v5-c13] OMP kept=16 budget=16 harness=16
+[v5-c13] omp_set_num_threads(16) via /opt/rocm/lib/llvm/lib/libomp.so
+[v5-c13] OMP kept=16 budget=16 harness=16
+[v5-c13] omp_set_num_threads(16) via /opt/rocm/lib/llvm/lib/libomp.so
+[gpu-graph-probe] nnd_sync_s=0.248139 gpu_reverse_merge_validate_s=0.001790 fp32_index_s=0.000433 self_edges=0 total_s=0.250362
+{"kind": "standalone_single_query_GPU_microbenchmark_not_official_SQL", "precision": "gpumerge", "dataset": "sift", "n": 10000, "nq": 32, "repeat": 0, "omp": "16", "build_sync_seconds": 0.25044884346425533, "build_cpu_seconds": 1.0224659999999999, "recall10": 1.0, "qps10": 599.8027612853068, "recall100": 1.0, "qps100": 216.33758339181608, "snapshot_seconds": 0.009204218164086342, "snapshot_bytes": 6401713, "reload_seconds": 0.001304909586906433, "roundtrip_exact_first8_both_topk": true, "status": "PASS"}
+[v5-c13] OMP kept=16 budget=16 harness=16
+[v5-c13] omp_set_num_threads(16) via /opt/rocm/lib/llvm/lib/libomp.so
+[v5-c13] OMP kept=16 budget=16 harness=16
+[v5-c13] omp_set_num_threads(16) via /opt/rocm/lib/llvm/lib/libomp.so
+[gpu-graph-probe] nnd_sync_s=3.154991 gpu_reverse_merge_validate_s=0.121303 fp32_index_s=0.013674 self_edges=0 total_s=3.289968
+{"kind": "standalone_single_query_GPU_microbenchmark_not_official_SQL", "precision": "gpumerge", "dataset": "hidden", "n": 250000, "nq": 256, "repeat": 0, "omp": "16", "build_sync_seconds": 3.3175557907670736, "build_cpu_seconds": 41.203392, "recall10": 0.980078125, "qps10": 175.77670432297282, "recall100": 0.9503906249999999, "qps100": 188.6879753859604, "snapshot_seconds": 0.6299329400062561, "snapshot_bytes": 512001713, "reload_seconds": 0.3584843520075083, "roundtrip_exact_first8_both_topk": true, "status": "PASS"}
+[v5-c13] OMP kept=16 budget=16 harness=16
+[v5-c13] omp_set_num_threads(16) via /opt/rocm/lib/llvm/lib/libomp.so
+[v5-c13] OMP kept=16 budget=16 harness=16
+[v5-c13] omp_set_num_threads(16) via /opt/rocm/lib/llvm/lib/libomp.so
+[gpu-graph-probe] nnd_sync_s=1.019339 gpu_reverse_merge_validate_s=0.006672 fp32_index_s=0.005682 self_edges=0 total_s=1.031693
+{"kind": "standalone_single_query_GPU_microbenchmark_not_official_SQL", "precision": "gpumerge", "dataset": "sift", "n": 250000, "nq": 256, "repeat": 0, "omp": "16", "build_sync_seconds": 1.0318092945963144, "build_cpu_seconds": 12.763720000000001, "recall10": 0.9953125, "qps10": 1693.9198533417082, "recall100": 0.999375, "qps100": 398.949471518113, "snapshot_seconds": 0.220111396163702, "snapshot_bytes": 160001713, "reload_seconds": 0.10092725791037083, "roundtrip_exact_first8_both_topk": true, "status": "PASS"}
