@@ -159,7 +159,7 @@ static int ob_c13_quota_cores(void)
         long c = (qv + pv - 1) / pv;
         if (c < 1) { c = 1; }
         ob_c13_consider(&best, (int)c);
-        break;
+        /* [v5-c13.1] keep walking: a tighter ancestor quota (e.g. parent 8 under child 24) wins. */
       }
       /* ancestor walk */
       char *slash = strrchr(path, '/');
