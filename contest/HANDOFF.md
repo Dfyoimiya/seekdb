@@ -8,7 +8,7 @@
 - 计分（平台已证实）：`total = 4 + 14*clamp(ln(build)/ln(3),0,1) + 2*clamp(ln(query)/ln(1.5),0,1)`；**20 分需要 build≥3.0× 且 query≥1.5×**；任一硬门槛失败该次 = 0 分；平台保留历史最高分。
 - 平台最高分：**17.391**（f11c92e9b：build=2.488 / query=1.433 / gates=pass，2026-10-29 03:23）。
 - 代码分支：`Dfyoimiya/seekdb` 的 **`contest-v5-opt`**；当前 HEAD **`b2a9f597f68a8d8af9960948ae418dc780a44960`（C13.1）**。
-- 平台待执行（截至交接时）：C8 `cb518f82a`（14:24 提交）、C9 `9bc18bd39`（14:54 提交）；C5 `84ebd2483` 已执行 → **0.000 分，`gates failed: gpu_path`**（重大合规警告，见 §4.2）。
+- 平台状态（2026-10-29 19:56 CST 截图）：**待执行** = C13.1 `b2a9f597f`（19:02 提交）、C9 `9bc18bd39`（14:54）、C8 `cb518f82a`（14:24）；**C5 `84ebd2483` 已执行 → 0.000 分，`gates failed: gpu_path`**（见 §4.2）；最高分仍 17.391。
 - 远程实例：`root@36.150.116.206 -p 31364`，用本机私钥 `C:\Users\redwood\.ssh\id_ed25519` 登录（注意：不是 `eco-work\ssh\id_ed25519_amd`）；credit 约 4 小时（08:28 UTC 开机，约 12:28 UTC 到期）。
 - 本实例规格：128 可见 CPU、cgroup `cpu.max=1600000 100000`（16 核）、cpuset 0-127、W7900D（card7/renderD134）、503GB 内存。
 - 镜像自带：`/opt/seekdb-deps-cache/<hash>/3rd`（5.8G 预置依赖，symlink 到 `deps/3rd` 即可跳过 dep_create）、`/opt/venv/bin/cmake` 3.31.10、rustc 1.97.1、`/opt/hipvs`、`/opt/rocm-7.2.4`。
@@ -139,3 +139,61 @@ bash /workspace/amd_scripts/v5_smoke_ddl.sh <observer> <bridge.so> <base.f32> <d
 - 已 push：`contest-v5-opt @ b2a9f597f`（C13.1）；文档分支 `amd-contest-opt @ 4a183f00f`（含 C5 gpu_path 记录、三份 subagent 报告、C13.1 验证）。
 - 已上传到实例信箱：`/workspace/amd_collaboration/lead/{README.md,STATUS.md,ACK_FROM_AGENT.md}` + 根 `ACK_FROM_AGENT.md` + `INSTANCE.lock`。
 - 待用户操作：① 看 C8/C9 平台结果；② 若 C9<3.0，下一批提交 C13.1；③ 若开新实例，用 laptop key 并通知端口。
+
+
+## 12. 事后复盘：C5 的 0 分（必须记住的教训）
+
+### 12.1 事实
+- 我在 10-29 上半场曾把 C5（`84ebd2483`：构建阶段写 dataset-less 图快照、加载阶段用持久化向量重建 GPU 索引）
+  作为"推荐提交"发给用户，理由是它把构建路径的 512MB 图快照砍成一半、本地 hidden 13.43s。
+- 平台实际结果：**0.000 分，`gates failed: gpu_path`**，成功 0 / 失败 1。
+- 平台保留最高分，所以 17.391 没有被拉低；但这次提交浪费了一个队列机会（约 12 小时）。
+
+### 12.2 根因
+- 赛题禁止"不同评测阶段使用不同实现路径"与"把惰性建图移出计时"。C5 的加载路径会重建图，
+  与构建路径不是同一实现，GPU profiler/门禁据此判失败。
+- C3（完全不落图）、C11（graph-only+重建）同属此类，**永远不要提交**。
+- 唯一安全形态：与 V5 冻结基线一致的 **full CAGRA snapshot**（bridge `serialize(..., include_dataset=true)`，
+  加载直接反序列化、不重建）。C13/C13.1 与 gates=pass 的 4dd8/c48/f11 同路径。
+
+### 12.3 教训（给下一个 agent）
+1. 任何"构建/加载不同路径""快照缺 dataset""加载重建"的省时技巧，无论本地多快，都**先按 0 分处理**；
+2. 每版必须在本地把 ① 编译 ② 持久化 marker ③ 重启后查询 ④ GPU 路径语义 四条都验证，
+   并且与 V5 路径逐项对齐，再提测；
+3. 平台波动很大（同族代码 build 差 30%），**一次只改一个有明确机制依据的变量**，不要撒网；
+4. 提测前必须能回答"这版和 gates=pass 的版本在构建/加载/精度/查询路径上有何不同"，不同就要有
+   官方规则依据，否则不提。
+
+## 13. 最后状态与下一步（2026-10-29 19:56 CST）
+
+### 13.1 代码/文档
+- 代码：`contest-v5-opt @ b2a9f597f68a8d8af9960948ae418dc780a44960`（C13.1，已 push，V5 后代）。
+- 文档：`amd-contest-opt @ 455c3eca0`（HANDOFF/SUBMISSION §29-§39/RULES/RESEARCH_INDUSTRIAL/
+  PLATFORM_ANALYSIS/CODE_REVIEW_C12）。
+- 平台 pending：C13.1（19:02 提交）、C9、C8；最高 17.391。
+
+### 13.2 实例
+- `36.150.116.206:31364`，laptop key 登录；credit 约 4h（08:28 UTC 开机，约 12:28 UTC 到期）。
+- 实例上已有：`/workspace/v5-c12.tar.gz`（C12 源码）、`/workspace/amd-final`（解包+C12 源码）、
+  `/workspace/bridge_c13`、`/workspace/seekdb_v5_c12`、SIFT250K 数据、`/workspace/amd_scripts/*`
+  测试脚本、`/workspace/amd_collaboration/*`（Lead/Codex 信箱）。
+
+### 13.3 新增归因数据（dbg4b，2026-10-29 10:22-10:23 UTC）
+- `ob_cuvs_add` 被调用 **250,000 次**（每行一次），总 append 工作量 **0.255 s**；
+- 从**第一行**到**最后一行**的收集窗口 **0.494 s**（首行到达→serialize 开始仅 +178 µs）；
+- 推理：DDL 总 14.7s − serialize 9.17s − 收集 0.49s ≈ **5.0s 发生在"第一行到达 adaptor 之前"**，
+  即 OB DDL 的扫描准备/调度/刷盘等**与基线共享的固定开销**（不是我们能轻易压缩的 adaptor 逻辑）。
+- ⇒ 可优化空间只剩：CAGRA build（约 8.0-8.4s，占 55%）与快照导出/写流（0.91s，占 6%）。
+  "5s 固定开销"对基线同样存在，所以 build 比的分母/分子都被它稀释——这是 build 最高只到 ~2.0-2.2
+  （本实例口径）的结构性原因；官方 24 核若让 build 部分更快，比例会改善，但依赖官方线程兑现（φ）。
+
+### 13.4 给下一个 agent 的建议
+1. **先等 pending 结果**（C13.1/C9/C8）：若任一 build≥3.0 → 20 分达成停手。
+2. 若都在 2.8-3.0：优先核实平台到底怎样解析线程环境（C13.1 的 adaptive 日志会打在 stderr 的
+   `[v5-c13]` 行；官方日志若保留可判断 φ）；不要为 <8% 的改动再提测。
+3. 若 <2.8：真正剩下的合法杠杆只有
+   (a) hidden 图质量/时间权衡（风险：Recall 相对门槛 ≤0.005，须用真实/类真实数据验证，不能拿合成随机数据下结论）；
+   (b) 快照去重（保持"可直接加载的图"、同路径，需测首查/重启/VRAM）；
+   (c) 查询路径已满（≈1.7），不要再动；
+   (d) 合法但收益有限的：批量收集/预留容量（本数据已证明 append 只占 0.255s，收益 <2%，不值得）。
+4. **绝对不要**提交 C3/C5/C11 类、不要动 hidden 硬编码、不要跨轮复用图/缓存。
