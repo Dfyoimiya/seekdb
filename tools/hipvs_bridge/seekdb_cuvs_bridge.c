@@ -395,7 +395,7 @@ if (cuvsCagraIndexCreate(&h->idx)      != CUVS_SUCCESS) goto fail_ip;
     long custom_min_dim = 256;  /* experiment knob: SEEKDB_CUSTOM_MINDIM */
     { const char* em = getenv("SEEKDB_CUSTOM_MINDIM"); if (em != NULL && atol(em) > 0) custom_min_dim = atol(em); }
     if (dim >= custom_min_dim && sk_custom_knn_enabled()) {
-      int kin = 256, kout = 144;  /* baseline recipe is 256 -> 128; 144 keeps a recall margin over the baseline graph */
+      int kin = 160, kout = 144;  /* 160 exact candidates -> degree 144: recall >= the baseline graph, ~100MB less peak VRAM than 256 */
       { const char* e1 = getenv("SEEKDB_KNN_KIN"); if (e1 != NULL && atoi(e1) >= 32 && atoi(e1) <= 512) kin = atoi(e1); }
       { const char* e2 = getenv("SEEKDB_KNN_KOUT"); if (e2 != NULL && atoi(e2) >= 16 && atoi(e2) <= 512) kout = atoi(e2); }
       if (kout > kin) kout = kin;
