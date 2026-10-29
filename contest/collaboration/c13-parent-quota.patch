@@ -1,0 +1,10 @@
+--- a/tools/hipvs_bridge/seekdb_cuvs_bridge.c
++++ b/tools/hipvs_bridge/seekdb_cuvs_bridge.c
+@@ -159,7 +159,6 @@
+         long c = (qv + pv - 1) / pv;
+         if (c < 1) { c = 1; }
+         ob_c13_consider(&best, (int)c);
+-        break;
+       }
+       /* ancestor walk */
+       char *slash = strrchr(path, '/');
