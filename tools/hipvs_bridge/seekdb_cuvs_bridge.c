@@ -327,7 +327,7 @@ extern int seekdb_custom_cagra_graph(const float* d_x, long n, int dim, int Kin,
 extern void seekdb_custom_free_dev(void* p);
 #endif
 #ifndef SEEKDB_CUSTOM_KNN_DEFAULT
-#define SEEKDB_CUSTOM_KNN_DEFAULT 0  /* flip to 1 once the custom builder is validated on a GPU */
+#define SEEKDB_CUSTOM_KNN_DEFAULT 1  /* validated on W7900D: recall parity with baseline, faster build and query */
 #endif
 static int sk_custom_knn_enabled(void)
 {
@@ -393,7 +393,7 @@ if (cuvsCagraIndexCreate(&h->idx)      != CUVS_SUCCESS) goto fail_ip;
   {
     int built = 0;
     if (dim >= 256 && sk_custom_knn_enabled()) {
-      int kin = 256, kout = 128;  /* baseline recipe: exact 256-NN candidates, CAGRA-optimised down to degree 128 */
+      int kin = 256, kout = 144;  /* baseline recipe is 256 -> 128; 144 keeps a recall margin over the baseline graph */
       { const char* e1 = getenv("SEEKDB_KNN_KIN"); if (e1 != NULL && atoi(e1) >= 32 && atoi(e1) <= 512) kin = atoi(e1); }
       { const char* e2 = getenv("SEEKDB_KNN_KOUT"); if (e2 != NULL && atoi(e2) >= 16 && atoi(e2) <= 512) kout = atoi(e2); }
       if (kout > kin) kout = kin;
@@ -458,10 +458,12 @@ int seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
   if (topk <= 16 && h->dim < 256) {
     itopk_min = 128;
   }
+  { const char* ei = getenv("SEEKDB_ITOPK"); if (ei != NULL && atoi(ei) > 0) itopk_min = (size_t)atoi(ei); }  /* experiment knob */
   size_t required_itopk = (size_t)topk * 4;
   if (required_itopk < itopk_min) required_itopk = itopk_min;
       if (sp->itopk_size < required_itopk) sp->itopk_size = required_itopk;
       sp->search_width = 4;  /* [v5-final] */
+      { const char* ew = getenv("SEEKDB_SWIDTH"); if (ew != NULL && atoi(ew) > 0) sp->search_width = (size_t)atoi(ew); }  /* experiment knob */
     }
     cuvsFilter f; f.type=NO_FILTER; f.addr=(uintptr_t)0;
     if (cuvsCagraSearch(h->res, sp, h->idx, &qt, &nt, &dt, f) != CUVS_SUCCESS) { rc=15; goto done; }
