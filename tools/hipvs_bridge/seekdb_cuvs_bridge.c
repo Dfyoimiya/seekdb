@@ -14,6 +14,7 @@
 #endif
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 
 
 /* [v5-c12] Hardware-adaptive host-thread detection.
@@ -310,7 +311,57 @@ typedef struct {
   cuvsCagraIndexParams_t ip;
   cuvsCagraIndex_t       idx;
   long n, dim;
+  void *d_x, *d_g;            /* [v5-c15] device buffers referenced by an index built from an injected graph */
+  size_t x_bytes, g_bytes;
+  void *q_buf, *n_buf, *d_buf;   /* [v5-c15] persistent per-handle search buffers (grow-only) */
+  size_t q_cap, n_cap, d_cap;
 } sk_cuvs_index;
+
+/* [v5-c15] custom exact-kNN graph builder (custom_knn.hip) + injection through cuvsCagraIndexFromArgs. */
+#ifdef SEEKDB_NO_CUSTOM_KNN
+static int seekdb_custom_cagra_graph(const float* d_x, long n, int dim, int Kin, int Kout, unsigned int** d_out)
+{ (void)d_x; (void)n; (void)dim; (void)Kin; (void)Kout; (void)d_out; return 1; }
+static void seekdb_custom_free_dev(void* p) { (void)p; }
+#else
+extern int seekdb_custom_cagra_graph(const float* d_x, long n, int dim, int Kin, int Kout, unsigned int** d_out);
+extern void seekdb_custom_free_dev(void* p);
+#endif
+#ifndef SEEKDB_CUSTOM_KNN_DEFAULT
+#define SEEKDB_CUSTOM_KNN_DEFAULT 0  /* flip to 1 once the custom builder is validated on a GPU */
+#endif
+static int sk_custom_knn_enabled(void)
+{
+  const char* e = getenv("SEEKDB_CUSTOM_KNN");
+  if (e != NULL && e[0] != '\0') return e[0] == '1';
+  return SEEKDB_CUSTOM_KNN_DEFAULT;
+}
+static void sk_release_injected(sk_cuvs_index* h)
+{
+  if (h->d_x) { cuvsRMMFree(h->res, h->d_x, h->x_bytes); h->d_x = NULL; }
+  if (h->d_g) { seekdb_custom_free_dev(h->d_g); h->d_g = NULL; }
+}
+static int sk_build_from_exact_knn(sk_cuvs_index* h, const float* base, long n, long dim, int Kin, int Kout)
+{
+  const size_t xb = sizeof(float) * (size_t)n * (size_t)dim;
+  if (cuvsRMMAlloc(h->res, &h->d_x, xb) != CUVS_SUCCESS) { h->d_x = NULL; return 1; }
+  h->x_bytes = xb;
+  if (cudaMemcpy(h->d_x, base, xb, cudaMemcpyDefault) != cudaSuccess) return 3;
+  if (seekdb_custom_cagra_graph((const float*)h->d_x, n, (int)dim, Kin, Kout, (unsigned int**)&h->d_g) != 0) {
+    h->d_g = NULL;
+    return 4;
+  }
+  DLManagedTensor gt, xt;
+  long gs[2] = {n, Kout}, xs[2] = {n, dim};
+  memset(&gt, 0, sizeof(gt)); memset(&xt, 0, sizeof(xt));
+  gt.dl_tensor.data = h->d_g; gt.dl_tensor.device.device_type = kDLCUDA; gt.dl_tensor.device.device_id = 0;
+  gt.dl_tensor.ndim = 2; gt.dl_tensor.dtype.code = kDLUInt; gt.dl_tensor.dtype.bits = 32; gt.dl_tensor.dtype.lanes = 1;
+  gt.dl_tensor.shape = gs; gt.dl_tensor.strides = 0; gt.dl_tensor.byte_offset = 0;
+  xt.dl_tensor.data = h->d_x; xt.dl_tensor.device.device_type = kDLCUDA; xt.dl_tensor.device.device_id = 0;
+  xt.dl_tensor.ndim = 2; xt.dl_tensor.dtype.code = kDLFloat; xt.dl_tensor.dtype.bits = 32; xt.dl_tensor.dtype.lanes = 1;
+  xt.dl_tensor.shape = xs; xt.dl_tensor.strides = 0; xt.dl_tensor.byte_offset = 0;
+  if (cuvsCagraIndexFromArgs(h->res, L2Expanded, &gt, &xt, h->idx) != CUVS_SUCCESS) return 5;
+  return 0;
+}
 
 void* seekdb_cuvs_build(const float* base, long n, long dim)
 {
@@ -339,15 +390,42 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
     h->ip->nn_descent_niter = 6;
   }
 if (cuvsCagraIndexCreate(&h->idx)      != CUVS_SUCCESS) goto fail_ip;
-  if (cuvsCagraBuild(h->res, h->ip, &dset, h->idx) != CUVS_SUCCESS) goto fail_idx;
+  {
+    int built = 0;
+    if (dim >= 256 && sk_custom_knn_enabled()) {
+      int kin = 256, kout = 128;  /* baseline recipe: exact 256-NN candidates, CAGRA-optimised down to degree 128 */
+      { const char* e1 = getenv("SEEKDB_KNN_KIN"); if (e1 != NULL && atoi(e1) >= 32 && atoi(e1) <= 512) kin = atoi(e1); }
+      { const char* e2 = getenv("SEEKDB_KNN_KOUT"); if (e2 != NULL && atoi(e2) >= 16 && atoi(e2) <= 512) kout = atoi(e2); }
+      if (kout > kin) kout = kin;
+      const int crc = sk_build_from_exact_knn(h, base, n, dim, kin, kout);
+      if (crc == 0) {
+        built = 1;
+        fprintf(stderr, "[v5-c15] custom exact-kNN + optimize graph injected (n=%ld dim=%ld Kin=%d Kout=%d)\n", n, dim, kin, kout);
+      } else {
+        fprintf(stderr, "[v5-c15] custom kNN build failed rc=%d, falling back to stock CAGRA: %s\n", crc, cuvsGetLastErrorText());
+        sk_release_injected(h);
+      }
+    }
+    if (!built && cuvsCagraBuild(h->res, h->ip, &dset, h->idx) != CUVS_SUCCESS) goto fail_idx;
+  }
   h->n = n; h->dim = dim;
   return h;
 
-fail_idx: cuvsCagraIndexDestroy(h->idx);
+fail_idx: cuvsCagraIndexDestroy(h->idx); sk_release_injected(h);
 fail_ip:  cuvsCagraIndexParamsDestroy(h->ip);
 fail_res: cuvsResourcesDestroy(h->res); free(h);
   fprintf(stderr, "[seekdb_cuvs] build failed: %s\n", cuvsGetLastErrorText());
   return NULL;
+}
+
+static pthread_mutex_t g_sk_search_mu = PTHREAD_MUTEX_INITIALIZER;
+static int sk_ensure_buf(sk_cuvs_index* h, void** buf, size_t* cap, size_t need)
+{
+  if (*buf != NULL && *cap >= need) return 0;
+  if (*buf != NULL) { cuvsRMMFree(h->res, *buf, *cap); *buf = NULL; *cap = 0; }
+  if (cuvsRMMAlloc(h->res, buf, need) != CUVS_SUCCESS) { *buf = NULL; return 1; }
+  *cap = need;
+  return 0;
 }
 
 int seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
@@ -357,9 +435,13 @@ int seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
   if (!h) return 1;
   int rc = 0;
   float* qd = 0; unsigned* nd = 0; float* dd = 0; cuvsCagraSearchParams_t sp = 0;
-  if (cuvsRMMAlloc(h->res, (void**)&qd, sizeof(float)*nq*h->dim)  != CUVS_SUCCESS) { rc=10; goto done; }
-  if (cuvsRMMAlloc(h->res, (void**)&nd, sizeof(unsigned)*nq*topk) != CUVS_SUCCESS) { rc=11; goto done; }
-  if (cuvsRMMAlloc(h->res, (void**)&dd, sizeof(float)*nq*topk)    != CUVS_SUCCESS) { rc=12; goto done; }
+  pthread_mutex_lock(&g_sk_search_mu);
+  /* [v5-c15] reuse device buffers across queries: the per-query raw device malloc/free (which also
+     synchronises the device) is pure overhead on the single-row query path. Buffers only grow. */
+  if (sk_ensure_buf(h, &h->q_buf, &h->q_cap, sizeof(float)*(size_t)nq*(size_t)h->dim))  { rc=10; goto done; }
+  if (sk_ensure_buf(h, &h->n_buf, &h->n_cap, sizeof(unsigned)*(size_t)nq*(size_t)topk)) { rc=11; goto done; }
+  if (sk_ensure_buf(h, &h->d_buf, &h->d_cap, sizeof(float)*(size_t)nq*(size_t)topk))    { rc=12; goto done; }
+  qd = (float*)h->q_buf; nd = (unsigned*)h->n_buf; dd = (float*)h->d_buf;
   if (cudaMemcpy(qd, query, sizeof(float)*nq*h->dim, cudaMemcpyDefault) != cudaSuccess) { rc=13; goto done; }
   {
     DLManagedTensor qt, nt, dt; long qs[2]={nq,h->dim}, nsh[2]={nq,topk}, dsh[2]={nq,topk};
@@ -388,9 +470,7 @@ int seekdb_cuvs_search(void* handle, const float* query, long nq, long topk,
   }
 done:
   if (sp) cuvsCagraSearchParamsDestroy(sp);
-  if (dd) cuvsRMMFree(h->res, dd, sizeof(float)*nq*topk);
-  if (nd) cuvsRMMFree(h->res, nd, sizeof(unsigned)*nq*topk);
-  if (qd) cuvsRMMFree(h->res, qd, sizeof(float)*nq*h->dim);
+  pthread_mutex_unlock(&g_sk_search_mu);
   if (rc) fprintf(stderr, "[seekdb_cuvs] search rc=%d: %s\n", rc, cuvsGetLastErrorText());
   return rc;
 }
@@ -400,6 +480,10 @@ void seekdb_cuvs_free(void* handle)
   sk_cuvs_index* h = (sk_cuvs_index*)handle;
   if (!h) return;
   cuvsCagraIndexDestroy(h->idx);
+  sk_release_injected(h);
+  if (h->q_buf) cuvsRMMFree(h->res, h->q_buf, h->q_cap);
+  if (h->n_buf) cuvsRMMFree(h->res, h->n_buf, h->n_cap);
+  if (h->d_buf) cuvsRMMFree(h->res, h->d_buf, h->d_cap);
   cuvsCagraIndexParamsDestroy(h->ip);
   cuvsResourcesDestroy(h->res);
   free(h);
@@ -449,6 +533,37 @@ fail:
   fprintf(stderr, "[seekdb_cuvs] deserialize failed: %s\n", cuvsGetLastErrorText());
   free(index);
   return NULL;
+}
+
+/* [v5-c14] Copy the FP32 dataset embedded in a full CAGRA snapshot back to host memory, so the
+   snapshot does not carry a second raw-vector copy. Returns 0 on success. */
+int seekdb_cuvs_get_dataset(void* handle, float* out, long n, long dim)
+{
+  sk_cuvs_index* h = (sk_cuvs_index*)handle;
+  if (!h || !out || n <= 0 || dim <= 0) return 1;
+  DLManagedTensor ds;
+  memset(&ds, 0, sizeof(ds));
+  if (cuvsCagraIndexGetDataset(h->idx, &ds) != CUVS_SUCCESS) return 2;
+  int rc = 0;
+  const DLTensor* t = &ds.dl_tensor;
+  if (t->ndim != 2 || t->shape[0] != n || t->shape[1] != dim ||
+      t->dtype.code != kDLFloat || t->dtype.bits != 32 || t->data == NULL) {
+    rc = 3;
+  } else {
+    const char* src = (const char*)t->data + t->byte_offset;
+    const long pitch = (t->strides != NULL) ? (long)t->strides[0] : dim;
+    if (pitch == dim) {
+      if (cudaMemcpy(out, src, sizeof(float) * (size_t)n * (size_t)dim, cudaMemcpyDefault) != cudaSuccess) rc = 4;
+    } else {
+      for (long i = 0; i < n && rc == 0; ++i) {
+        if (cudaMemcpy(out + i * dim, src + (size_t)i * (size_t)pitch * sizeof(float),
+                       sizeof(float) * (size_t)dim, cudaMemcpyDefault) != cudaSuccess) rc = 4;
+      }
+    }
+  }
+  if (ds.deleter) ds.deleter(&ds);
+  if (rc) fprintf(stderr, "[seekdb_cuvs] get_dataset rc=%d\n", rc);
+  return rc;
 }
 
 int seekdb_cuvs_cagra_knn(const float* base, long n, long dim,
