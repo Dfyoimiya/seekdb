@@ -632,14 +632,25 @@ static int ob_cuvs_deserialize(void *key, int expected_dim, std::istream &in) {
         remaining -= bytes;
       }
       ObCuvsSnapshotJob job{graph.path_, nullptr, static_cast<long>(n), dim32, true, -1};
-      if (graph.file_ == nullptr || remaining != 0 || ::fflush(graph.file_) != 0 ||
-          !ob_cuvs_snapshot_big_stack(job)) {
-        delete ent;
-        ret = OB_ERR_VSAG_RETURN_ERROR;
-        LOG_WARN("[OBVSAG][cuVS] failed to load CAGRA graph from snapshot", K(ret), KP(key), K(n64));
-        return ret;
+      const bool graph_loaded = (graph.file_ != nullptr && remaining == 0 &&
+                                 ::fflush(graph.file_) == 0 && ob_cuvs_snapshot_big_stack(job) &&
+                                 job.handle_ != nullptr);
+      if (!graph_loaded) {
+        /* [v5-c11] the persisted graph has no dataset copy; rebuild the GPU index from the persisted
+           raw vectors (startup path, outside build timing) and continue with normal serving. */
+        std::shared_ptr<void> nb = ob_cuvs_build_big_stack(ent->buf_vecs_.data(),
+                                                           static_cast<long>(n), dim32);
+        if (nb == nullptr) {
+          delete ent;
+          ret = OB_ERR_VSAG_RETURN_ERROR;
+          LOG_WARN("[OBVSAG][cuVS] failed to rebuild CAGRA from raw vectors", K(ret), KP(key), K(n64));
+          return ret;
+        }
+        ent->bridge_ = nb;
+        LOG_INFO("[OBVSAG][cuVS][v5-c11] rebuilt GPU CAGRA from persisted fp16 vectors", KP(key), K(n64));
+      } else {
+        ent->bridge_ = ob_cuvs_wrap(job.handle_);
       }
-      ent->bridge_ = ob_cuvs_wrap(job.handle_);
       ent->built_n_ = n;
       ent->ids_ = ent->buf_ids_;
       {
