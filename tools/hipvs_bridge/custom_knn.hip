@@ -241,19 +241,26 @@ __global__ __launch_bounds__(256) void knn_select_topk(float* __restrict__ tile,
   for (int t = tid; t < K; t += blockDim.x) graph[(size_t)q * K + t] = (uint32_t)(cand[t] & 0xffffffffull);
 }
 
-// d_x: device FP32 [n][dim]; d_graph: device uint32 [n][K]. Returns 0 on success.
-extern "C" int seekdb_custom_knn_graph(const float* d_x, long n, int dim, int K, uint32_t* d_graph)
+static long knn_query_block()
 {
-  if (K <= 0 || K > 512 || n < (long)K + 1 || dim <= 0) return 1;
   long QB = 128;  // keeps the distance tile at 128MB so peak VRAM stays near the stock build
   if (const char* e = getenv("SEEKDB_KNN_QB")) {
     const long v = atol(e);
     if (v >= KNN_BM) QB = v;
   }
+  return QB;
+}
+
+// d_tile_ext: optional caller-owned scratch of at least QB*n floats (avoids an alloc/free pair whose overlap shows
+// up as a transient VRAM spike); when null the function allocates and frees its own tile.
+static int knn_graph_impl(const float* d_x, long n, int dim, int K, uint32_t* d_graph, float* d_tile_ext)
+{
+  if (K <= 0 || K > 512 || n < (long)K + 1 || dim <= 0) return 1;
+  const long QB = knn_query_block();
   float* d_nrm = nullptr;
-  float* d_tile = nullptr;
+  float* d_tile = d_tile_ext;
   if (hipMalloc(&d_nrm, (size_t)n * sizeof(float)) != hipSuccess) return 2;
-  if (hipMalloc(&d_tile, (size_t)QB * n * sizeof(float)) != hipSuccess) {
+  if (d_tile == nullptr && hipMalloc(&d_tile, (size_t)QB * n * sizeof(float)) != hipSuccess) {
     (void)hipFree(d_nrm);
     return 3;
   }
@@ -280,13 +287,20 @@ extern "C" int seekdb_custom_knn_graph(const float* d_x, long n, int dim, int K,
   if (timing) fprintf(stderr, "[seekdb_custom_knn] dist=%.0f ms select=%.0f ms (QB=%ld)\n", t_dist, t_sel, QB);
   const hipError_t e1 = hipGetLastError();
   const hipError_t e2 = hipDeviceSynchronize();
-  (void)hipFree(d_tile);
+  if (d_tile_ext == nullptr) (void)hipFree(d_tile);
   (void)hipFree(d_nrm);
+  (void)hipDeviceSynchronize();
   if (e1 != hipSuccess || e2 != hipSuccess) {
     fprintf(stderr, "[seekdb_custom_knn] hip error launch=%d sync=%d\n", (int)e1, (int)e2);
     return 4;
   }
   return 0;
+}
+
+// d_x: device FP32 [n][dim]; d_graph: device uint32 [n][K]. Returns 0 on success.
+extern "C" int seekdb_custom_knn_graph(const float* d_x, long n, int dim, int K, uint32_t* d_graph)
+{
+  return knn_graph_impl(d_x, n, dim, K, d_graph, nullptr);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -380,18 +394,22 @@ __global__ __launch_bounds__(256) void knn_rev_fill(const uint32_t* __restrict__
 }
 
 // In-place merge: row i of `graph` holds the pruned edges on entry and the final optimised row on exit. The
-// unprotected pruned tail is copied to registers/scratch first because the new row overwrites it.
-__global__ __launch_bounds__(256) void knn_merge(uint32_t* __restrict__ graph, const uint32_t* __restrict__ rev,
-                                                  const int* __restrict__ rev_cnt, long n, int Kout)
+// unprotected pruned tail is staged in LDS first because the new row overwrites it. (A per-thread array would be
+// compiled to scratch memory, which the runtime pre-allocates for every resident lane and costs ~150MB of VRAM.)
+#define KNN_MERGE_THREADS 64
+#define KNN_MERGE_MAXTAIL 128  // Kout <= 256
+__global__ __launch_bounds__(KNN_MERGE_THREADS) void knn_merge(uint32_t* __restrict__ graph, const uint32_t* __restrict__ rev,
+                                                                const int* __restrict__ rev_cnt, long n, int Kout)
 {
+  __shared__ uint32_t tails[KNN_MERGE_MAXTAIL * KNN_MERGE_THREADS];
+  const int lane = threadIdx.x;
   const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const int prot = Kout / 2;
   const int cap = Kout - prot;
   uint32_t* o = graph + (size_t)i * Kout;
-  uint32_t tail[256];  // Kout <= 512 => Kout - Kout/2 <= 256
   const int tail_n = Kout - prot;
-  for (int t = 0; t < tail_n; t++) tail[t] = o[prot + t];
+  for (int t = 0; t < tail_n; t++) tails[t * KNN_MERGE_THREADS + lane] = o[prot + t];
   int w = 0;
   const int rc = rev_cnt[i] < Kout ? rev_cnt[i] : Kout;
   for (int s = 0; s < rc && w < cap; s++) {
@@ -402,7 +420,7 @@ __global__ __launch_bounds__(256) void knn_merge(uint32_t* __restrict__ graph, c
     if (!dup) o[prot + w++] = rv;
   }
   for (int t = 0; t < tail_n && w < cap; t++) {
-    const uint32_t c = tail[t];
+    const uint32_t c = tails[t * KNN_MERGE_THREADS + lane];
     bool dup = false;
     for (int q = 0; q < w && !dup; q++) dup = (o[prot + q] == c);
     if (!dup) o[prot + w++] = c;
@@ -411,39 +429,61 @@ __global__ __launch_bounds__(256) void knn_merge(uint32_t* __restrict__ graph, c
 
 // Builds the optimised CAGRA graph device-side. *d_out is a hipMalloc'ed uint32 [n][Kout] owned by the caller
 // (release with seekdb_custom_free_dev). Kout <= Kin <= 512, n < 2^23.
+static void knn_vlog(const char* tag)
+{
+  if (getenv("SEEKDB_KNN_VLOG") == nullptr) return;
+  size_t fr = 0, tot = 0;
+  (void)hipDeviceSynchronize();
+  const hipError_t er = hipMemGetInfo(&fr, &tot);
+  if (er == hipSuccess) fprintf(stderr, "[seekdb_custom_knn] vram_used=%.0fMB @%s\n", (tot - fr) / 1048576.0, tag);
+  else fprintf(stderr, "[seekdb_custom_knn] hipMemGetInfo failed (%d) @%s\n", (int)er, tag);
+  (void)hipGetLastError();  // diagnostics must not leave a sticky error behind
+}
+
+// Two device buffers for the whole optimise pipeline, allocated once and reused (no free/alloc churn):
+//   A  max(n*Kin*4, n*Kout*4 + n*4) bytes : kNN candidate lists, then (after pruning) the reverse-edge table + counters
+//   B  max(n*Kout*4, QB*n*4) bytes        : distance tile during the kNN stage, then the pruned/merged graph, which is
+//                                           the buffer handed back to the caller
+// Peak = A + B (~304MB at n=250K, Kin=160, Kout=144) instead of the ~450MB the alloc/free sequence transiently reached.
 extern "C" int seekdb_custom_cagra_graph(const float* d_x, long n, int dim, int Kin, int Kout, uint32_t** d_out)
 {
-  if (Kout < 2 || Kout > Kin || Kin > 512 || n >= (1L << 23) - 1) return 1;
-  uint32_t* d_knn = nullptr;
-  uint32_t* d_pruned = nullptr;
-  uint32_t* d_rev = nullptr;
-  int* d_cnt = nullptr;
-  int rc = 0;
-  if (hipMalloc(&d_knn, (size_t)n * Kin * sizeof(uint32_t)) != hipSuccess) return 2;
-  rc = seekdb_custom_knn_graph(d_x, n, dim, Kin, d_knn);
-  if (rc == 0 && hipMalloc(&d_pruned, (size_t)n * Kout * sizeof(uint32_t)) != hipSuccess) rc = 3;
+  if (Kout < 2 || Kout > Kin || Kout > 2 * KNN_MERGE_MAXTAIL || Kin > 512 || n >= (1L << 23) - 1) return 1;
+  const long QB = knn_query_block();
+  const size_t a_bytes = std::max((size_t)n * Kin * sizeof(uint32_t), (size_t)n * Kout * sizeof(uint32_t) + (size_t)n * sizeof(int));
+  const size_t b_bytes = std::max((size_t)n * Kout * sizeof(uint32_t), (size_t)QB * n * sizeof(float));
+  uint8_t* bufA = nullptr;
+  uint8_t* bufB = nullptr;
+  if (hipMalloc(&bufA, a_bytes) != hipSuccess) return 2;
+  if (hipMalloc(&bufB, b_bytes) != hipSuccess) {
+    (void)hipFree(bufA);
+    return 3;
+  }
+  uint32_t* d_knn = reinterpret_cast<uint32_t*>(bufA);
+  uint32_t* d_pruned = reinterpret_cast<uint32_t*>(bufB);
+  knn_vlog("start(A+B allocated)");
+  int rc = knn_graph_impl(d_x, n, dim, Kin, d_knn, reinterpret_cast<float*>(bufB));
+  knn_vlog("after knn");
   if (rc == 0) {
     hipLaunchKernelGGL(knn_prune, dim3((unsigned)n), dim3(256), 0, 0, d_knn, n, Kin, Kout, d_pruned);
-    (void)hipDeviceSynchronize();
-  }
-  (void)hipFree(d_knn);
-  if (rc == 0 && (hipMalloc(&d_rev, (size_t)n * Kout * sizeof(uint32_t)) != hipSuccess ||
-                  hipMalloc(&d_cnt, (size_t)n * sizeof(int)) != hipSuccess))
-    rc = 4;
-  if (rc == 0) {
+    (void)hipDeviceSynchronize();  // A (candidates) is dead after this point; B now holds the pruned rows
+    knn_vlog("after prune");
+    uint32_t* d_rev = reinterpret_cast<uint32_t*>(bufA);
+    int* d_cnt = reinterpret_cast<int*>(bufA + (size_t)n * Kout * sizeof(uint32_t));
     (void)hipMemset(d_cnt, 0, (size_t)n * sizeof(int));
     const unsigned blocks = (unsigned)((n + 255) / 256);
     for (int k = 0; k < Kout; k++)
       hipLaunchKernelGGL(knn_rev_fill, dim3(blocks), dim3(256), 0, 0, d_pruned, n, Kout, k, d_cnt, d_rev);
-    hipLaunchKernelGGL(knn_merge, dim3(blocks), dim3(256), 0, 0, d_pruned, d_rev, d_cnt, n, Kout);
+    hipLaunchKernelGGL(knn_merge, dim3((unsigned)((n + KNN_MERGE_THREADS - 1) / KNN_MERGE_THREADS)), dim3(KNN_MERGE_THREADS), 0, 0,
+                       d_pruned, d_rev, d_cnt, n, Kout);
     const hipError_t e1 = hipGetLastError();
     const hipError_t e2 = hipDeviceSynchronize();
+    knn_vlog("after merge");
     if (e1 != hipSuccess || e2 != hipSuccess) rc = 5;
   }
-  if (d_rev) (void)hipFree(d_rev);
-  if (d_cnt) (void)hipFree(d_cnt);
+  (void)hipFree(bufA);
+  (void)hipDeviceSynchronize();
   if (rc != 0) {
-    if (d_pruned) (void)hipFree(d_pruned);
+    (void)hipFree(bufB);
     return rc;
   }
   *d_out = d_pruned;
