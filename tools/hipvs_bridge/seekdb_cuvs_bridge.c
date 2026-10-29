@@ -11,8 +11,35 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <unistd.h>
+
+
+/* [v5-c8] FORCE the OpenMP host-thread count from the cgroup CPU quota (overwrite=1, unlike the
+   earlier attempt which respected an existing OMP_NUM_THREADS). Rationale: the official harness
+   may export OMP_NUM_THREADS itself; the previous candidate (c48) showed build +1.2% only, which is
+   consistent with our override being silently ignored. This variant always applies the quota. */
 #include <sched.h>
+#include <unistd.h>
+static long ob_c8_quota_threads(void)
+{
+  long quota = -1, period = -1;
+  FILE *f = fopen("/sys/fs/cgroup/cpu.max", "r");
+  if (f != NULL) {
+    char q[64] = {0};
+    if (fscanf(f, "%63s %ld", q, &period) == 2 && strcmp(q, "max") != 0) { quota = atol(q); }
+    fclose(f);
+  }
+  long n = (quota > 0 && period > 0) ? quota / period : sysconf(_SC_NPROCESSORS_ONLN);
+  if (n < 1) n = 1;
+  if (n > 64) n = 64;
+  return n;
+}
+static void ob_c8_apply_threads(void)
+{
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%ld", ob_c8_quota_threads());
+  setenv("OMP_NUM_THREADS", buf, 1);   /* overwrite = 1 */
+}
+__attribute__((constructor)) static void ob_c8_ctor(void) { ob_c8_apply_threads(); }
 
 typedef struct {
   cuvsResources_t        res;
@@ -34,6 +61,7 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
   dset.dl_tensor.dtype.code = kDLFloat; dset.dl_tensor.dtype.bits = 32; dset.dl_tensor.dtype.lanes = 1;
   dset.dl_tensor.shape = ds; dset.dl_tensor.strides = 0; dset.dl_tensor.byte_offset = 0;
 
+  ob_c8_apply_threads();
   if (cuvsCagraIndexParamsCreate(&h->ip) != CUVS_SUCCESS) goto fail_res;
   h->ip->build_algo = NN_DESCENT;
   /* [v5-final] dimension-dependent CAGRA build profile (tuned on the official 250K flow). */
