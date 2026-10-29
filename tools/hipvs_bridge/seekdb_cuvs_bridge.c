@@ -110,11 +110,11 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
   if (dim >= 160) {
     h->ip->graph_degree = 256;
     h->ip->intermediate_graph_degree = 256;
-    h->ip->nn_descent_niter = 20;
+    h->ip->nn_descent_niter = 15;
   } else {
-    h->ip->graph_degree = 64;
-    h->ip->intermediate_graph_degree = 64;
-    h->ip->nn_descent_niter = 10;
+    h->ip->graph_degree = 48;
+    h->ip->intermediate_graph_degree = 48;
+    h->ip->nn_descent_niter = 8;
   }
 if (cuvsCagraIndexCreate(&h->idx)      != CUVS_SUCCESS) goto fail_ip;
   if (cuvsCagraBuild(h->res, h->ip, &dset, h->idx) != CUVS_SUCCESS) goto fail_idx;
