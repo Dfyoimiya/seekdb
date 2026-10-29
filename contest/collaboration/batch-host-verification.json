@@ -1,0 +1,14 @@
+{
+  "scope": "actual extracted patched append_row_file with mocked row vectors, LOB read, adapter and allocator; no GPU/seekdb integration",
+  "fixed_batch_scenarios_passed": 8,
+  "address_and_undefined_behavior_sanitizers": "passed",
+  "fixed_output": "partial batch + negative IDs: 10003 rows, 2 appends, exact values\nall NULL: no append\nNULL/empty skipped, valid tail retained\n7 row files: 21 rows, arena live=0 after each file, peak=160000 bytes\nfallback mode=0: original per-row path retained\nfallback mode=1: original per-row path retained\ninjected add failure: propagated, no tail flush, arena reclaimed\ninvalid dimension: rejected without flushing partial data\n",
+  "original_arena_retention_fixture": "row_files=1 retained_buffer_bytes=160000\nrow_files=2 retained_buffer_bytes=320000\nrow_files=3 retained_buffer_bytes=480000\nrow_files=4 retained_buffer_bytes=640000\nrow_files=5 retained_buffer_bytes=800000\nrow_files=6 retained_buffer_bytes=960000\nrow_files=7 retained_buffer_bytes=1120000\n",
+  "original_seven_files_retained_bytes": 1120000,
+  "scoped_arena_peak_bytes_for_same_dimension": 160000,
+  "limitations": [
+    "real LOB and extra-info implementations are mocked",
+    "real sparse/extra-column behavior requires product integration tests",
+    "concurrent lifecycle and full ROCm build not executed"
+  ]
+}

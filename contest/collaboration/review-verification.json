@@ -1,0 +1,7 @@
+{
+  "timing_original_missing_getters": "compiler-confirmed",
+  "timing_original_counters_initialized": false,
+  "supplemental_stats_patch": "compiled_extracted_real_classes_and_zero_initial_values_passed",
+  "batch_arena_issue": "operator-lifetime arena retains per-row-file allocations; scoped arena correction supplied",
+  "full_seekdb_rocm_build_run": false
+}
