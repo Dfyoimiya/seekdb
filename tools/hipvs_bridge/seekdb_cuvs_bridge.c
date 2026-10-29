@@ -1,3 +1,7 @@
+/* [v5-c12] _GNU_SOURCE must precede every system header for CPU_ZERO/sched_getaffinity. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
 /* seekdb <-> hipVS bridge: plain-C CAGRA kNN; all cuVS/ROCm deps live here. */
 #include "seekdb_cuvs_bridge.h"
 #include <cuvs/core/c_api.h>
@@ -9,37 +13,168 @@
 #include <cuda_runtime.h>
 #endif
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
 
 
-/* [v5-c8] FORCE the OpenMP host-thread count from the cgroup CPU quota (overwrite=1, unlike the
-   earlier attempt which respected an existing OMP_NUM_THREADS). Rationale: the official harness
-   may export OMP_NUM_THREADS itself; the previous candidate (c48) showed build +1.2% only, which is
-   consistent with our override being silently ignored. This variant always applies the quota. */
-#include <sched.h>
+/* [v5-c12] Hardware-adaptive host-thread detection.
+   The evaluation machine's core count is not known (16-24 cores are observed) and containers often
+   show all host CPUs in /proc/cpuinfo while the real allocation is a cgroup quota or a cpuset.
+   We take the MINIMUM of every authoritative limit, leave one core for the OS/GPU driver, and only
+   override OMP_NUM_THREADS when the harness has not already exported a sane value. No CPU binding,
+   no OMP_PROC_BIND/GOMP_CPU_AFFINITY changes: the scheduler keeps the freedom to place threads. */
+#include <string.h>
 #include <unistd.h>
-static long ob_c8_quota_threads(void)
+#include <sched.h>
+#include <dlfcn.h>
+static int ob_c12_cpuset_count(const char *path, int *out)
 {
-  long quota = -1, period = -1;
-  FILE *f = fopen("/sys/fs/cgroup/cpu.max", "r");
-  if (f != NULL) {
-    char q[64] = {0};
-    if (fscanf(f, "%63s %ld", q, &period) == 2 && strcmp(q, "max") != 0) { quota = atol(q); }
-    fclose(f);
+  FILE *f = fopen(path, "r");
+  if (f == NULL) { return -1; }
+  char buf[4096] = {0};
+  int total = 0;
+  if (fgets(buf, sizeof(buf), f) != NULL) {
+    char *p = buf;
+    while (*p != '\0') {
+      while (*p == ' ' || *p == '\t' || *p == ',') { ++p; }
+      char *end = NULL;
+      long lo = strtol(p, &end, 10);
+      if (end == p) { break; }
+      long hi = lo;
+      if (*end == '-') {
+        char *end2 = NULL;
+        hi = strtol(end + 1, &end2, 10);
+        if (end2 != end + 1) { end = end2; }
+      }
+      if (hi < lo) { long t = lo; lo = hi; hi = t; }
+      total += (int)(hi - lo + 1);
+      p = end;
+    }
   }
-  long n = (quota > 0 && period > 0) ? quota / period : sysconf(_SC_NPROCESSORS_ONLN);
-  if (n < 1) n = 1;
-  if (n > 64) n = 64;
-  return n;
+  fclose(f);
+  if (total <= 0) { return -1; }
+  *out = total;
+  return 0;
 }
-static void ob_c8_apply_threads(void)
+static int ob_c12_effective_cpus(void)
 {
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%ld", ob_c8_quota_threads());
-  setenv("OMP_NUM_THREADS", buf, 1);   /* overwrite = 1 */
+  int best = -1;
+  /* 1) cgroup v2 CPU quota (may be "max" = unlimited) */
+  {
+    FILE *f = fopen("/sys/fs/cgroup/cpu.max", "r");
+    if (f != NULL) {
+      char quota[64] = {0};
+      long period = 0;
+      if (fscanf(f, "%63s %ld", quota, &period) == 2 && period > 0 && strcmp(quota, "max") != 0) {
+        long q = atol(quota);
+        if (q > 0) {
+          long cores = (q + period - 1) / period;
+          if (cores < 1) { cores = 1; }
+          if (best < 0 || cores < best) { best = (int)cores; }
+        }
+      }
+      fclose(f);
+    }
+  }
+  /* 2) cgroup v2 cpuset (effective first, then configured) */
+  {
+    int cpuset = -1;
+    if (ob_c12_cpuset_count("/sys/fs/cgroup/cpuset.cpus.effective", &cpuset) == 0 ||
+        ob_c12_cpuset_count("/sys/fs/cgroup/cpuset.cpus", &cpuset) == 0) {
+      if (best < 0 || cpuset < best) { best = cpuset; }
+    }
+  }
+  /* 3) scheduler affinity mask (covers taskset / systemd CPUAffinity / docker --cpuset-cpus) */
+  {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+      int cnt = CPU_COUNT(&set);
+      if (cnt > 0 && (best < 0 || cnt < best)) { best = cnt; }
+    }
+  }
+  /* 4) online CPUs as a last resort */
+  {
+    long on = sysconf(_SC_NPROCESSORS_ONLN);
+    if (on > 0 && (best < 0 || on < best)) { best = (int)on; }
+  }
+  if (best < 1) { best = 1; }
+  if (best > 64) { best = 64; }
+  return best;
 }
-__attribute__((constructor)) static void ob_c8_ctor(void) { ob_c8_apply_threads(); }
+static int ob_c12_cgroup_v1_cores(void)
+{
+  int cores = -1;
+  const char *paths[] = {
+    "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_quota_us",
+    "/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+    NULL
+  };
+  const char *period_paths[] = {
+    "/sys/fs/cgroup/cpu,cpuacct/cpu.cfs_period_us",
+    "/sys/fs/cgroup/cpu/cpu.cfs_period_us",
+    NULL
+  };
+  for (int i = 0; paths[i] != NULL; ++i) {
+    FILE *fq = fopen(paths[i], "r");
+    FILE *fp = fopen(period_paths[i], "r");
+    if (fq == NULL || fp == NULL) {
+      if (fq != NULL) { fclose(fq); }
+      if (fp != NULL) { fclose(fp); }
+      continue;
+    }
+    long q = -1, period = -1;
+    if (fscanf(fq, "%ld", &q) != 1) { q = -1; }
+    if (fscanf(fp, "%ld", &period) != 1) { period = -1; }
+    fclose(fq); fclose(fp);
+    if (q > 0 && period > 0) {
+      long c = (q + period - 1) / period;
+      if (c < 1) { c = 1; }
+      cores = (int)c;
+      break;
+    }
+  }
+  return cores;
+}
+static int ob_c12_apply_threads_once(void)
+{
+  const int effective = ob_c12_effective_cpus();
+  const int v1 = ob_c12_cgroup_v1_cores();
+  int budget = (v1 > 0 && v1 < effective) ? v1 : effective;
+  if (budget < 1) { budget = 1; }
+  const char *env = getenv("OMP_NUM_THREADS");
+  const int cur = (env != NULL) ? atoi(env) : 0;
+  int threads;
+  if (cur >= 1 && cur <= budget) {
+    threads = cur;
+    fprintf(stderr, "[v5-c12b] OMP kept=%d (budget=%d, effective=%d, online=%ld, v1=%d, harness=%s)\n",
+            threads, budget, effective, sysconf(_SC_NPROCESSORS_ONLN), v1,
+            (env != NULL) ? env : "unset");
+  } else {
+    threads = budget - 1;
+    if (threads < 1) { threads = 1; }
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%d", threads);
+    setenv("OMP_NUM_THREADS", buf, 1);
+    fprintf(stderr, "[v5-c12b] OMP set=%d (budget=%d, effective=%d, v1=%d, harness=%s)\n",
+            threads, budget, effective, v1, (env != NULL) ? env : "unset");
+  }
+  /* [v5-c12b] A dlopen-ed .so can be loaded AFTER libgomp initialised and cached OMP_NUM_THREADS,
+     so also set the runtime value directly through the already-loaded OpenMP runtime. */
+  {
+    typedef void (*omp_set_num_threads_fn)(int);
+    omp_set_num_threads_fn set_n =
+        (omp_set_num_threads_fn)dlsym(RTLD_DEFAULT, "omp_set_num_threads");
+    if (set_n != NULL) {
+      set_n(threads);
+      fprintf(stderr, "[v5-c12b] omp_set_num_threads(%d) applied\n", threads);
+    } else {
+      fprintf(stderr, "[v5-c12b] omp_set_num_threads unavailable (env only)\n");
+    }
+  }
+  return threads;
+}
+static void ob_c12_apply_threads(void) { (void)ob_c12_apply_threads_once(); }
+__attribute__((constructor)) static void ob_c12_ctor(void) { ob_c12_apply_threads(); }
 
 typedef struct {
   cuvsResources_t        res;
@@ -61,18 +196,18 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
   dset.dl_tensor.dtype.code = kDLFloat; dset.dl_tensor.dtype.bits = 32; dset.dl_tensor.dtype.lanes = 1;
   dset.dl_tensor.shape = ds; dset.dl_tensor.strides = 0; dset.dl_tensor.byte_offset = 0;
 
-  ob_c8_apply_threads();
+  ob_c12_apply_threads();
   if (cuvsCagraIndexParamsCreate(&h->ip) != CUVS_SUCCESS) goto fail_res;
   h->ip->build_algo = NN_DESCENT;
   /* [v5-final] dimension-dependent CAGRA build profile (tuned on the official 250K flow). */
   if (dim >= 256) {
     h->ip->graph_degree = 256;
     h->ip->intermediate_graph_degree = 256;
-    h->ip->nn_descent_niter = 20;
+    h->ip->nn_descent_niter = 15;
   } else {
-    h->ip->graph_degree = 32;
-    h->ip->intermediate_graph_degree = 32;
-    h->ip->nn_descent_niter = 6;
+    h->ip->graph_degree = 48;
+    h->ip->intermediate_graph_degree = 48;
+    h->ip->nn_descent_niter = 8;
   }
 if (cuvsCagraIndexCreate(&h->idx)      != CUVS_SUCCESS) goto fail_ip;
   if (cuvsCagraBuild(h->res, h->ip, &dset, h->idx) != CUVS_SUCCESS) goto fail_idx;
