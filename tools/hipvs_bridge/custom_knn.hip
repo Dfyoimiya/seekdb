@@ -379,28 +379,30 @@ __global__ __launch_bounds__(256) void knn_rev_fill(const uint32_t* __restrict__
   if (pos < Kout) rev[(size_t)dest * Kout + pos] = (uint32_t)i;
 }
 
-__global__ __launch_bounds__(256) void knn_merge(const uint32_t* __restrict__ pruned, const uint32_t* __restrict__ rev,
-                                                  const int* __restrict__ rev_cnt, long n, int Kout,
-                                                  uint32_t* __restrict__ out)
+// In-place merge: row i of `graph` holds the pruned edges on entry and the final optimised row on exit. The
+// unprotected pruned tail is copied to registers/scratch first because the new row overwrites it.
+__global__ __launch_bounds__(256) void knn_merge(uint32_t* __restrict__ graph, const uint32_t* __restrict__ rev,
+                                                  const int* __restrict__ rev_cnt, long n, int Kout)
 {
   const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const int prot = Kout / 2;
   const int cap = Kout - prot;
-  const uint32_t* p = pruned + (size_t)i * Kout;
-  uint32_t* o = out + (size_t)i * Kout;
-  for (int t = 0; t < prot; t++) o[t] = p[t];
+  uint32_t* o = graph + (size_t)i * Kout;
+  uint32_t tail[256];  // Kout <= 512 => Kout - Kout/2 <= 256
+  const int tail_n = Kout - prot;
+  for (int t = 0; t < tail_n; t++) tail[t] = o[prot + t];
   int w = 0;
   const int rc = rev_cnt[i] < Kout ? rev_cnt[i] : Kout;
   for (int s = 0; s < rc && w < cap; s++) {
     const uint32_t rv = rev[(size_t)i * Kout + s];
     bool dup = false;
-    for (int t = 0; t < prot && !dup; t++) dup = (p[t] == rv);
+    for (int t = 0; t < prot && !dup; t++) dup = (o[t] == rv);
     for (int q = 0; q < w && !dup; q++) dup = (o[prot + q] == rv);
     if (!dup) o[prot + w++] = rv;
   }
-  for (int t = prot; t < Kout && w < cap; t++) {
-    const uint32_t c = p[t];
+  for (int t = 0; t < tail_n && w < cap; t++) {
+    const uint32_t c = tail[t];
     bool dup = false;
     for (int q = 0; q < w && !dup; q++) dup = (o[prot + q] == c);
     if (!dup) o[prot + w++] = c;
@@ -416,7 +418,6 @@ extern "C" int seekdb_custom_cagra_graph(const float* d_x, long n, int dim, int 
   uint32_t* d_pruned = nullptr;
   uint32_t* d_rev = nullptr;
   int* d_cnt = nullptr;
-  uint32_t* d_graph = nullptr;
   int rc = 0;
   if (hipMalloc(&d_knn, (size_t)n * Kin * sizeof(uint32_t)) != hipSuccess) return 2;
   rc = seekdb_custom_knn_graph(d_x, n, dim, Kin, d_knn);
@@ -427,27 +428,25 @@ extern "C" int seekdb_custom_cagra_graph(const float* d_x, long n, int dim, int 
   }
   (void)hipFree(d_knn);
   if (rc == 0 && (hipMalloc(&d_rev, (size_t)n * Kout * sizeof(uint32_t)) != hipSuccess ||
-                  hipMalloc(&d_cnt, (size_t)n * sizeof(int)) != hipSuccess ||
-                  hipMalloc(&d_graph, (size_t)n * Kout * sizeof(uint32_t)) != hipSuccess))
+                  hipMalloc(&d_cnt, (size_t)n * sizeof(int)) != hipSuccess))
     rc = 4;
   if (rc == 0) {
     (void)hipMemset(d_cnt, 0, (size_t)n * sizeof(int));
     const unsigned blocks = (unsigned)((n + 255) / 256);
     for (int k = 0; k < Kout; k++)
       hipLaunchKernelGGL(knn_rev_fill, dim3(blocks), dim3(256), 0, 0, d_pruned, n, Kout, k, d_cnt, d_rev);
-    hipLaunchKernelGGL(knn_merge, dim3(blocks), dim3(256), 0, 0, d_pruned, d_rev, d_cnt, n, Kout, d_graph);
+    hipLaunchKernelGGL(knn_merge, dim3(blocks), dim3(256), 0, 0, d_pruned, d_rev, d_cnt, n, Kout);
     const hipError_t e1 = hipGetLastError();
     const hipError_t e2 = hipDeviceSynchronize();
     if (e1 != hipSuccess || e2 != hipSuccess) rc = 5;
   }
-  if (d_pruned) (void)hipFree(d_pruned);
   if (d_rev) (void)hipFree(d_rev);
   if (d_cnt) (void)hipFree(d_cnt);
   if (rc != 0) {
-    if (d_graph) (void)hipFree(d_graph);
+    if (d_pruned) (void)hipFree(d_pruned);
     return rc;
   }
-  *d_out = d_graph;
+  *d_out = d_pruned;
   return 0;
 }
 
