@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+HIPVS_ROOT=${HIPVS_ROOT:-/opt/hipvs}
+ROCM_ROOT=${ROCM_ROOT:-/opt/rocm}
+HIPCC=${HIPCC:-$ROCM_ROOT/bin/hipcc}
+OUTPUT=${1:-$SCRIPT_DIR/libseekdb_cuvs_bridge.so}
+
+[[ -x "$HIPCC" ]] || { echo "hipcc is not executable: $HIPCC" >&2; exit 2; }
+[[ -f "$HIPVS_ROOT/include/cuvs/core/c_api.h" ]] || {
+  echo "hipVS headers are missing under $HIPVS_ROOT/include" >&2
+  exit 2
+}
+[[ -f "$HIPVS_ROOT/lib/libcuvs_c.so" ]] || {
+  echo "libcuvs_c.so is missing under $HIPVS_ROOT/lib" >&2
+  exit 2
+}
+
+mkdir -p "$(dirname "$OUTPUT")"
+
+# [v5-c15] optional custom exact-kNN graph builder; if it cannot be compiled the bridge is built without it.
+CUSTOM_DIR=$(mktemp -d)
+trap 'rm -rf "$CUSTOM_DIR"' EXIT
+CUSTOM_OBJ="$CUSTOM_DIR/custom_knn.o"
+CUSTOM_DEF=()
+CUSTOM_LINK=()
+if "$HIPCC" -x hip -c -fPIC -O3 -D__HIP_PLATFORM_AMD__ --offload-arch=gfx1100 \
+     -I"$ROCM_ROOT/include" "$SCRIPT_DIR/custom_knn.hip" -o "$CUSTOM_OBJ"; then
+  CUSTOM_LINK=("$CUSTOM_OBJ")
+else
+  echo "custom_knn.hip failed to compile; building bridge without it" >&2
+  CUSTOM_DEF=(-DSEEKDB_NO_CUSTOM_KNN)
+fi
+
+BRIDGE_OBJ="$CUSTOM_DIR/bridge.o"
+"$HIPCC" -x c -c -fPIC -O2 -D__HIP_PLATFORM_AMD__ \
+  ${CUSTOM_DEF[@]+"${CUSTOM_DEF[@]}"} \
+  -I"$HIPVS_ROOT/include" -I"$ROCM_ROOT/include" \
+  "$SCRIPT_DIR/seekdb_cuvs_bridge.c" -o "$BRIDGE_OBJ"
+
+"$HIPCC" \
+  -shared \
+  -fPIC \
+  -O2 \
+  -D__HIP_PLATFORM_AMD__ \
+  ${CUSTOM_DEF[@]+"${CUSTOM_DEF[@]}"} \
+  "$BRIDGE_OBJ" \
+  ${CUSTOM_LINK[@]+"${CUSTOM_LINK[@]}"} \
+  -L"$HIPVS_ROOT/lib" \
+  -Wl,-soname,libseekdb_cuvs_bridge.so \
+  -Wl,-rpath,"$HIPVS_ROOT/lib:$ROCM_ROOT/lib" \
+  -lcuvs_c \
+  -o "$OUTPUT"
+
+echo "built $OUTPUT"
