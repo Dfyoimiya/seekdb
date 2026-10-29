@@ -68,7 +68,7 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
   if (dim >= 256) {
     h->ip->graph_degree = 256;
     h->ip->intermediate_graph_degree = 256;
-    h->ip->nn_descent_niter = 15;
+    h->ip->nn_descent_niter = 20;
   } else {
     h->ip->graph_degree = 32;
     h->ip->intermediate_graph_degree = 32;
@@ -145,7 +145,7 @@ int seekdb_cuvs_serialize(void* handle, const char* filename)
 {
   sk_cuvs_index* index = (sk_cuvs_index*)handle;
   if (!index || !filename) return 1;
-  if (cuvsCagraSerialize(index->res, filename, index->idx, false) != CUVS_SUCCESS) {
+  if (cuvsCagraSerialize(index->res, filename, index->idx, true) != CUVS_SUCCESS) {
     fprintf(stderr, "[seekdb_cuvs] serialize failed: %s\n", cuvsGetLastErrorText());
     return 1;
   }
