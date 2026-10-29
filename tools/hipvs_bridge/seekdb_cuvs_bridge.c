@@ -70,9 +70,9 @@ void* seekdb_cuvs_build(const float* base, long n, long dim)
     h->ip->intermediate_graph_degree = 256;
     h->ip->nn_descent_niter = 15;
   } else {
-    h->ip->graph_degree = 48;
-    h->ip->intermediate_graph_degree = 48;
-    h->ip->nn_descent_niter = 8;
+    h->ip->graph_degree = 32;
+    h->ip->intermediate_graph_degree = 32;
+    h->ip->nn_descent_niter = 6;
   }
 if (cuvsCagraIndexCreate(&h->idx)      != CUVS_SUCCESS) goto fail_ip;
   if (cuvsCagraBuild(h->res, h->ip, &dset, h->idx) != CUVS_SUCCESS) goto fail_idx;
