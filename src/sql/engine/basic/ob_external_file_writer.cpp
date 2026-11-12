@@ -213,13 +213,18 @@ int ObExternalFileWriter::commit_copy_file()
   } else if (OB_FAIL(check_target_not_exist(copy_target_url_))) {
     LOG_WARN("copy target exists before rename", K(ret), K_(copy_target_url));
   } else {
+    // `rename()` replaces an existing target on POSIX. A target can appear after
+    // check_target_not_exist(), so publish with link()'s atomic no-replace semantics.
     errno = 0;
-    if (0 != ::rename(copy_temp_url_.ptr(), copy_target_url_.ptr())) {
+    if (0 != ::link(copy_temp_url_.ptr(), copy_target_url_.ptr())) {
       ret = sys_errno_to_ob_error(errno);
-      LOG_WARN("failed to rename copy temp file to target", K(ret), K_(copy_temp_url),
+      LOG_WARN("failed to publish copy temp file without replacing target", K(ret), K_(copy_temp_url),
                K_(copy_target_url), K(errno));
     } else {
       copy_pending_ = false;
+      if (0 != ::unlink(copy_temp_url_.ptr()) && ENOENT != errno) {
+        LOG_WARN("failed to remove linked copy temp file", K(errno), K_(copy_temp_url));
+      }
     }
   }
   if (OB_FAIL(ret) && copy_pending_) {

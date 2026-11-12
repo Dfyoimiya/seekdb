@@ -65,8 +65,8 @@ public:
   int open_copy_file(const common::ObString &target_url,
                      common::ObIAllocator &allocator);
   // Flush + fsync + close the temp file, verify the target still does not
-  // exist, then rename the temp file onto the target. On any error the temp
-  // file is removed (abort_copy_file()) and the error is returned.
+  // exist, then publish it without replacing a target created concurrently.
+  // On any error the temp file is removed (abort_copy_file()) and the error is returned.
   int commit_copy_file();
   // Close the temp file without fsync and unlink it. Idempotent, never
   // overwrites the target and ignores ENOENT.

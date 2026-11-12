@@ -4780,6 +4780,7 @@ int ObCopyResolver::resolve_copy_options(const ParseNode *option_list,
   int ret = OB_SUCCESS;
   bool has_format = false;
   bool header = false;
+  bool escape_explicit = false;
   ObString null_str;
   char delimiter = ',';
   char quote = '"';
@@ -4836,6 +4837,8 @@ int ObCopyResolver::resolve_copy_options(const ParseNode *option_list,
           if (OB_ISNULL(value_node)) {
             ret = copy_option_parse_error("COPY escape option requires a value");
           } else if (OB_FAIL(get_copy_option_char_value(value_node, escape))) {
+          } else {
+            escape_explicit = true;
           }
         } else {
           ret = copy_option_parse_error("unsupported COPY option");
@@ -4843,6 +4846,9 @@ int ObCopyResolver::resolve_copy_options(const ParseNode *option_list,
         }
       }
     }
+  }
+  if (OB_SUCC(ret) && !escape_explicit) {
+    escape = quote;
   }
   if (OB_SUCC(ret)) {
     char *delimiter_buf = nullptr;

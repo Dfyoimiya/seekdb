@@ -4489,6 +4489,7 @@ int ObDMLResolver::resolve_file_read_table_item(const ParseNode &parse_tree,
   int64_t modified_time_ns = 0;
   bool enable_file_sql = false;
   bool has_path = false;
+  bool escape_explicit = false;
   int64_t positional_idx = 0;
   const ParseNode *func_node = nullptr;
   const ParseNode *arg_list = nullptr;
@@ -4569,6 +4570,8 @@ int ObDMLResolver::resolve_file_read_table_item(const ParseNode &parse_tree,
           if (OB_ISNULL(value_node)) {
             ret = file_option_parse_error("escape option requires a value");
           } else if (OB_FAIL(get_file_option_char_value(value_node, options.escape_))) {
+          } else {
+            escape_explicit = true;
           }
         } else if (0 == option_name.case_compare("nullstr")
                    || 0 == option_name.case_compare("null_str")) {
@@ -4619,6 +4622,11 @@ int ObDMLResolver::resolve_file_read_table_item(const ParseNode &parse_tree,
         ret = file_option_parse_error("too many positional arguments for file table function");
       }
     }
+  }
+  // RFC4180 doubled-quote escaping: when only the quote char is overridden, the escape char
+  // follows the quote char unless the caller explicitly configured a different escape char.
+  if (OB_SUCC(ret) && !escape_explicit) {
+    options.escape_ = options.quote_;
   }
   if (OB_SUCC(ret) && !has_path) {
     ret = file_option_parse_error("file table function requires a file path argument");

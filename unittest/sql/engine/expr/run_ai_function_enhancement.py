@@ -37,8 +37,9 @@ def vector(text, dimension=3):
 class Fixture(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, default_dimension=3):
         super().__init__((host, port), Handler)
+        self.default_dimension = default_dimension
         self.lock = threading.Lock()
         self.reset()
 
@@ -86,6 +87,8 @@ class Handler(BaseHTTPRequestHandler):
                                       "authorization": self.headers.get("Authorization"),
                                       "content_type": self.headers.get("Content-Type")})
             attempt = len(self.server.calls)
+        native_ollama = ("ollama" in self.path or self.path.endswith("/api/embed") or
+                         self.path.endswith("/api/generate"))
         if mode == "disconnect":
             self.connection.shutdown(socket.SHUT_RDWR)
             self.connection.close()
@@ -105,8 +108,12 @@ class Handler(BaseHTTPRequestHandler):
             inputs = body.get("input", [])
             if isinstance(inputs, str):
                 inputs = [inputs]
-            dimension = body.get("dimensions", 3)
-            embeddings = [vector(t, max(0, min(dimension, 32))) for t in inputs]
+            default_dimension = 7 if mode == "dimension_7" else self.server.default_dimension
+            dimension = body.get("dimensions", default_dimension)
+            if dimension < 0 or dimension > 4096:
+                self.reply(413, {"error": "fixture dimension exceeds resource limit"})
+                return
+            embeddings = [vector(t, dimension) for t in inputs]
             if mode == "empty_vector":
                 embeddings[0] = []
             if mode == "wrong_dimension":
@@ -136,8 +143,8 @@ class Handler(BaseHTTPRequestHandler):
                     items[0]["index"] = {"negative_index": -1, "large_index": 9999, "float_index": 0.5}[mode]
             if mode == "wrong_shape":
                 items = "bad"
-            result = {"embeddings": embeddings} if "ollama" in self.path else {"data": items}
-            if "ollama" in self.path and mode == "missing_count":
+            result = {"embeddings": embeddings} if native_ollama else {"data": items}
+            if native_ollama and mode == "missing_count":
                 result["embeddings"] = embeddings[:-1]
         elif "rerank" in self.path:
             # Scores deliberately repeat across batch boundaries; integer score is legal.
@@ -169,7 +176,7 @@ class Handler(BaseHTTPRequestHandler):
                 content = {"empty_content": "", "null_content": None, "number_content": 12}[mode]
             if mode == "space_content":
                 content = " "
-            result = {"response": content} if "ollama" in self.path else {"choices": [{"message": {"content": content}}]}
+            result = {"response": content} if native_ollama else {"choices": [{"message": {"content": content}}]}
             if mode == "wrong_shape":
                 result = {"choices": []}
             if mode == "missing_choices":
@@ -383,6 +390,12 @@ class AIEnhancement(unittest.TestCase):
         self.assertEqual(self.embed(model, "a"), [97, 1, 97])
         self.assertNotIn("dimensions", self.fixture.snapshot()[-1]["body"])
         self.assertEqual(self.embed(model, "ab", 5), [195, 2, 293, 196, 3])
+        # With no SQL dimension, use the provider's response dimension rather than
+        # assuming the fixture's usual dimension or a model-specific constant.
+        self.fixture.reset("dimension_7")
+        self.assertEqual(self.embed(model, "a"), vector("a", 7))
+        self.assertNotIn("dimensions", self.fixture.snapshot()[-1]["body"])
+        self.fixture.reset()
         # Text-like content (CHAR, not just VARCHAR) is accepted and materialized as real text.
         self.assertEqual(json.loads(self.sql.value("AI_EMBED(%s,CAST('ab' AS CHAR(2)),3)" % literal(model))),
                          vector("ab", 3))
@@ -667,6 +680,8 @@ def main():
     parser.add_argument("--password", default="")
     parser.add_argument("--database", default="test")
     parser.add_argument("--mock-port", type=int, default=8000)
+    parser.add_argument("--mock-default-dimension", type=int, default=3,
+                        help="provider default dimension simulated by the fixture")
     parser.add_argument("--sql-timeout", type=int, default=60)
     parser.add_argument("--filter", default="", help="comma-separated test name substrings")
     parser.add_argument("--serve-mock", action="store_true")
@@ -683,7 +698,7 @@ def main():
         return 0
     if not names:
         parser.error("no tests matched --filter")
-    with Fixture("127.0.0.1", args.mock_port) as fixture:
+    with Fixture("127.0.0.1", args.mock_port, args.mock_default_dimension) as fixture:
         if args.serve_mock:
             print("Mock ready on 127.0.0.1:%d; GET /requests records requests" % fixture.server_port, flush=True)
             try:

@@ -1,0 +1,46 @@
+call DBMS_AI_SERVICE.DROP_AI_MODEL_ENDPOINT('mc_boundary_ep');
+call DBMS_AI_SERVICE.DROP_AI_MODEL('mc_boundary_model');
+call DBMS_AI_SERVICE.CREATE_AI_MODEL(
+'mc_boundary_model', '{"type":"completion","model_name":"qwen-plus"}');
+call DBMS_AI_SERVICE.CREATE_AI_MODEL_ENDPOINT(
+'mc_boundary_ep', '{"ai_model_name":"mc_boundary_model","url":"https://example.invalid/v1","access_key":"test-key","provider":"openai","request_model_name":"qwen-plus","max_concurrency":1}');
+select count(*) = 1 and min(max_concurrency = 1) = 1 as minimum_boundary_is_accepted
+from oceanbase.DBA_OB_AI_MODEL_ENDPOINTS where ENDPOINT_NAME = 'mc_boundary_ep';
+minimum_boundary_is_accepted
+1
+call DBMS_AI_SERVICE.ALTER_AI_MODEL_ENDPOINT(
+'mc_boundary_ep', '{"max_concurrency":1024}');
+select count(*) = 1 and min(max_concurrency = 1024) = 1 as maximum_boundary_is_accepted
+from oceanbase.DBA_OB_AI_MODEL_ENDPOINTS where ENDPOINT_NAME = 'mc_boundary_ep';
+maximum_boundary_is_accepted
+1
+call DBMS_AI_SERVICE.ALTER_AI_MODEL_ENDPOINT(
+'mc_boundary_ep', '{"url":"https://example.invalid/updated"}');
+select count(*) = 1 and min(max_concurrency = 1024) = 1 as unrelated_alter_preserves_value
+from oceanbase.DBA_OB_AI_MODEL_ENDPOINTS where ENDPOINT_NAME = 'mc_boundary_ep';
+unrelated_alter_preserves_value
+1
+call DBMS_AI_SERVICE.ALTER_AI_MODEL_ENDPOINT(
+'mc_boundary_ep', '{"max_concurrency":0}');
+ERROR HY000: The value of param 'max_concurrency' is invalid
+call DBMS_AI_SERVICE.ALTER_AI_MODEL_ENDPOINT(
+'mc_boundary_ep', '{"max_concurrency":1025}');
+ERROR HY000: The value of param 'max_concurrency' is invalid
+call DBMS_AI_SERVICE.ALTER_AI_MODEL_ENDPOINT(
+'mc_boundary_ep', '{"max_concurrency":"8"}');
+ERROR HY000: The value of param 'max_concurrency' is invalid
+call DBMS_AI_SERVICE.ALTER_AI_MODEL_ENDPOINT(
+'mc_boundary_ep', '{"max_concurrency":null}');
+ERROR HY000: The value of param 'max_concurrency' is invalid
+select count(*) = 1 and min(max_concurrency = 1024) = 1 as rejected_alters_preserve_value
+from oceanbase.DBA_OB_AI_MODEL_ENDPOINTS where ENDPOINT_NAME = 'mc_boundary_ep';
+rejected_alters_preserve_value
+1
+call DBMS_AI_SERVICE.ALTER_AI_MODEL_ENDPOINT(
+'mc_boundary_ep', '{"max_concurrency":1}');
+select count(*) = 1 and min(max_concurrency = 1) = 1 as minimum_boundary_is_accepted_on_alter
+from oceanbase.DBA_OB_AI_MODEL_ENDPOINTS where ENDPOINT_NAME = 'mc_boundary_ep';
+minimum_boundary_is_accepted_on_alter
+1
+call DBMS_AI_SERVICE.DROP_AI_MODEL_ENDPOINT('mc_boundary_ep');
+call DBMS_AI_SERVICE.DROP_AI_MODEL('mc_boundary_model');
