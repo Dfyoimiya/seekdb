@@ -1056,6 +1056,54 @@ int process_one_ai_task(bool &did_work,
   return ret;
 }
 
+// seekdb runs exactly one AI worker pool per process, and nothing else takes
+// task leases.  When the pool starts no live worker can own a lease, so every
+// RUNNING task is an orphan of a crashed or killed process.  Make those tasks
+// eligible again at once instead of waiting AI_WORKER_LEASE_SECONDS for the
+// lease to expire.  The writeback guard (request/spec/state) is unchanged, so
+// a recovered task can never publish over a newer derivation.
+static bool g_ai_lease_recovery_done = false;
+static bool g_ai_lease_recovery_running = false;
+
+int recover_orphan_ai_task_leases(int64_t &affected_rows)
+{
+  int ret = OB_SUCCESS;
+  sqlclient::ObISQLConnectionGuard conn_guard;
+  observer::ObInnerSQLConnection *conn = NULL;
+  ObSqlString sql;
+  affected_rows = 0;
+  if (OB_FAIL(observer::ObInnerSQLConnection::
+          create_connection_with_owned_session(false, 0, conn_guard))) {
+    LOG_WARN("failed to create AI lease recovery connection", K(ret));
+  } else if (OB_ISNULL(conn = static_cast<observer::ObInnerSQLConnection *>(
+                                  conn_guard.get_ptr()))) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI lease recovery connection is null", K(ret));
+  } else if (FALSE_IT(conn->get_session().set_ai_column_internal_dml(true))) {
+  } else if (OB_FAIL(sql.append("UPDATE "))) {
+  } else if (OB_FAIL(append_ai_task_table(sql))) {
+  } else if (OB_FAIL(sql.append_fmt(
+                 " SET `%s` = %d, `%s` = NULL, `%s` = NOW(6), `%s` = NOW(6)"
+                 " WHERE `%s` = %d",
+                 AI_TASK_STATE,
+                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_PENDING),
+                 AI_TASK_LEASE_TOKEN, AI_TASK_ELIGIBLE_TS, AI_TASK_GMT_MODIFIED,
+                 AI_TASK_STATE,
+                 static_cast<int>(schema::AI_COLUMN_TASK_STATE_RUNNING)))) {
+    LOG_WARN("failed to build AI lease recovery SQL", K(ret));
+  } else if (OB_FAIL(conn->start_transaction())) {
+    LOG_WARN("failed to start AI lease recovery transaction", K(ret));
+  } else {
+    conn->get_session().set_table_name_hidden(false);
+    const int work_ret = conn->execute_write(sql.string(), affected_rows);
+    if (OB_SUCCESS != work_ret) {
+      LOG_WARN("failed to recover orphan AI task leases", K(work_ret), K(sql));
+    }
+    ret = finish_ai_worker_transaction(*conn, work_ret);
+  }
+  return ret;
+}
+
 } // namespace
 
 ObAiService::ObAiService()
@@ -1184,6 +1232,24 @@ int ObAiService::process_one_round_(bool &did_work, int64_t &next_wait_us)
   if (OB_ISNULL(GCTX.schema_service_)) {
     ret = OB_NOT_INIT;
     LOG_WARN("schema service is null for AI worker", K(ret));
+  } else if (!ATOMIC_LOAD(&g_ai_lease_recovery_done)) {
+    // Only one thread recovers; the others wait so that they cannot claim a
+    // task that the recovery UPDATE would then reset under them.
+    if (ATOMIC_BCAS(&g_ai_lease_recovery_running, false, true)) {
+      int64_t affected_rows = 0;
+      if (OB_FAIL(recover_orphan_ai_task_leases(affected_rows))) {
+        LOG_WARN("failed to recover orphan AI task leases, will retry", K(ret));
+        next_wait_us = 1000 * 1000;
+      } else {
+        LOG_INFO("AI worker recovered orphan task leases", K(affected_rows));
+        ATOMIC_STORE(&g_ai_lease_recovery_done, true);
+        did_work = true;
+        wakeup();
+      }
+      ATOMIC_STORE(&g_ai_lease_recovery_running, false);
+    } else {
+      next_wait_us = 100 * 1000;
+    }
   } else if (OB_FAIL(process_one_ai_task(did_work, next_wait_us))) {
     LOG_WARN("failed to process centralized AI task", K(ret));
   }

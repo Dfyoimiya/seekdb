@@ -668,6 +668,10 @@ int ObTableReplaceOp::replace_conflict_row_cache()
     if (OB_ISNULL(stored_row)) {
       ret = OB_ERR_UNEXPECTED;
     } else if (OB_FAIL(stored_row->to_expr(get_all_saved_exprs(), eval_ctx_))) {
+    } else if (OB_FAIL(ObDMLService::restore_ai_column_datums(*this, ins_ctdef,
+                                                              get_all_saved_exprs(),
+                                                              stored_row))) {
+      LOG_WARN("failed to restore AI column values of the replace row", K(ret));
     } else if (OB_FAIL(conflict_checker_.convert_exprs_to_stored_row(get_primary_table_new_row(),
                                                                      insert_new_row))) {
     } else if (OB_FAIL(conflict_checker_.check_duplicate_rowkey(insert_new_row,
@@ -768,6 +772,10 @@ int ObTableReplaceOp::do_insert(ObConflictRowMap *primary_map)
       //current row is not empty, insert new row
       if (OB_FAIL(constraint_value.current_datum_row_->to_expr(
           get_primary_table_new_row(), eval_ctx_))) {
+      } else if (OB_FAIL(ObDMLService::restore_ai_column_datums(
+                     *this, *(MY_SPEC.replace_ctdefs_.at(0)->ins_ctdef_),
+                     get_primary_table_new_row(), constraint_value.current_datum_row_))) {
+        LOG_WARN("failed to restore AI column values of the final replace row", K(ret));
       } else if (OB_FAIL(final_insert_row_to_das())) {
       } else {
         LOG_TRACE("insert one row from primary hash map",
