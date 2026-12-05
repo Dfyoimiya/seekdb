@@ -3215,8 +3215,9 @@ int ObSelectResolver::resolve_copy_outfile(const ParseNode *node,
     }
   }
   // For a set query the into clause is resolved before the branches, so the
-  // select list is still empty here; do_resolve_set_query_in_normal() fills
-  // the header names again once the set target list has been generated.
+  // select list is still empty here; do_resolve_set_query_in_normal() and
+  // try_resolve_values_table_from_union() fill the header names again once
+  // the final select list has been generated.
   if (OB_SUCC(ret) && OB_FAIL(collect_copy_header_names(into_item))) {
     LOG_WARN("failed to collect COPY header names", K(ret));
   }
@@ -4616,6 +4617,10 @@ int ObSelectResolver::try_resolve_values_table_from_union(const ParseNode &parse
     } else if (OB_FAIL(ObResolverUtils::create_values_table_query(session_info_, allocator_,
                                                           params_.expr_factory_, params_.query_ctx_,
                                                           select_stmt, table_def))) {
+    } else if (OB_NOT_NULL(select_stmt->get_select_into())
+               && select_stmt->get_select_into()->is_copy_
+               && OB_FAIL(collect_copy_header_names(*select_stmt->get_select_into()))) {
+      LOG_WARN("failed to collect COPY header names of values table", K(ret));
     } else if (OB_FAIL(resolve_order_clause(parse_node.children_[PARSE_SELECT_ORDER]))) {
     } else if (OB_FAIL(resolve_limit_clause(parse_node.children_[PARSE_SELECT_LIMIT]))) {
     } else if (OB_FAIL(resolve_fetch_clause(parse_node.children_[PARSE_SELECT_FETCH]))) {
