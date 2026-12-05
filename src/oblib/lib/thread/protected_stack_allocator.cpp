@@ -34,6 +34,26 @@ namespace lib
 ProtectedStackAllocator g_stack_allocer;
 StackMgr g_stack_mgr;
 
+namespace
+{
+// SMART_CALL_LARGE extends the stack of every plan-cache miss on a 256K worker
+// stack, so each SET / START TRANSACTION / ROLLBACK used to ob_malloc a ~2M
+// stack, insert it into g_stack_mgr under its global latch, then erase and free
+// it again. Recycle these unguarded extension stacks through a small lock-free
+// pool instead. A pooled stack stays registered in g_stack_mgr and keeps its
+// header, so it is handed out again exactly as _alloc() would have built it.
+// The pool holds at most SMART_CALL_STACK_POOL_SIZE stacks; extras are freed.
+constexpr int64_t SMART_CALL_STACK_POOL_SIZE = 32;
+void *smart_call_stack_pool[SMART_CALL_STACK_POOL_SIZE] = {};
+
+inline int64_t smart_call_stack_pool_start()
+{
+  return static_cast<int64_t>(GETTID()) % SMART_CALL_STACK_POOL_SIZE;
+}
+
+void free_stack(void *ptr);
+}
+
 ssize_t ProtectedStackAllocator::page_size()
 {
   return get_page_size();
@@ -68,7 +88,25 @@ void *ProtectedStackAllocator::alloc(const ssize_t stack_size)
 
 void *ProtectedStackAllocator::smart_call_alloc(const ssize_t stack_size)
 {
-  return _alloc(ObCtxIds::DEFAULT_CTX_ID, stack_size, false);
+  void *ptr = nullptr;
+  const ssize_t alloc_size = stack_size + page_size() * 2 + sizeof(ObStackHeader);
+  const int64_t start = smart_call_stack_pool_start();
+  for (int64_t i = 0; nullptr == ptr && i < SMART_CALL_STACK_POOL_SIZE; ++i) {
+    void *&slot = smart_call_stack_pool[(start + i) % SMART_CALL_STACK_POOL_SIZE];
+    if (nullptr != ATOMIC_LOAD(&slot)) {
+      // Take ownership before touching the stack: a stack still in the pool
+      // can be taken and freed by another thread at any time.
+      ptr = ATOMIC_TAS(&slot, static_cast<void *>(nullptr));
+      if (nullptr != ptr && alloc_size != stack_header(ptr)->size_) {
+        free_stack(ptr);
+        ptr = nullptr;
+      }
+    }
+  }
+  if (nullptr == ptr) {
+    ptr = _alloc(ObCtxIds::DEFAULT_CTX_ID, stack_size, false);
+  }
+  return ptr;
 }
 
 void *ProtectedStackAllocator::_alloc(const uint64_t ctx_id,
@@ -141,8 +179,33 @@ void ProtectedStackAllocator::dealloc(void *ptr)
   } else {
     ObStackHeader *header = stack_header(ptr);
     abort_unless(header->check_magic());
+    bool pooled = false;
+    if (!header->has_guarded_page_) {
+      // only smart_call_alloc() builds stacks without a guard page
+      const int64_t start = smart_call_stack_pool_start();
+      for (int64_t i = 0; !pooled && i < SMART_CALL_STACK_POOL_SIZE; ++i) {
+        void *&slot = smart_call_stack_pool[(start + i) % SMART_CALL_STACK_POOL_SIZE];
+        pooled = nullptr == ATOMIC_LOAD(&slot)
+                 && ATOMIC_BCAS(&slot, static_cast<void *>(nullptr), ptr);
+      }
+    }
+    if (!pooled) {
+      free_stack(ptr);
+    }
+  }
+}
+
+namespace
+{
+void free_stack(void *ptr)
+{
+  if (OB_ISNULL(ptr)) {
+    // do nothing
+  } else {
+    ObStackHeader *header = ProtectedStackAllocator::stack_header(ptr);
+    abort_unless(header->check_magic());
     char *base = (char *)header->base_;
-    const ssize_t ps = page_size();
+    const ssize_t ps = ProtectedStackAllocator::page_size();
 #ifdef _WIN32
     DWORD old_prot;
     if (header->has_guarded_page_
@@ -161,6 +224,7 @@ void ProtectedStackAllocator::dealloc(void *ptr)
       ob_free(base);
     }
   }
+}
 }
 
 ObStackHeader *ProtectedStackAllocator::stack_header(void *ptr)
