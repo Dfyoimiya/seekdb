@@ -38,6 +38,7 @@
 #include "storage/meta_store/ob_server_runtime_meta.h"
 #include "lib/thread/ob_adaptive_worker_pool.h"
 #include "lib/lock/ob_tc_rwlock.h"      // TCRWLock
+#include "observer/omt/cpu_busy_spin.h"
 
 namespace oceanbase
 {
@@ -190,7 +191,7 @@ public:
   ObServerRuntime &operator=(const ObServerRuntime &) = delete;
 
   int init(const ObServerRuntimeMeta &meta);
-  void stop() { ATOMIC_STORE(&stopped_, ObTimeUtility::current_time()); }
+  void stop() { ATOMIC_STORE(&stopped_, ObTimeUtility::current_time()); cpu_busy_spin_.stop(); }
   void start() { ATOMIC_STORE(&stopped_, 0); }
   int try_wait();
   void destroy();
@@ -300,6 +301,9 @@ public:
   // Completion counter seen at the previous background-rescue tick; per runtime
   // so one runtime's progress cannot mask another runtime's stall.
   int64_t last_rescue_completion_cnt_;
+
+private:
+  CpuBusySpin cpu_busy_spin_;
 
 }; // end of class ObServerRuntime
 

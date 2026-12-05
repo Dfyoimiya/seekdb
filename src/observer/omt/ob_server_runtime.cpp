@@ -526,6 +526,7 @@ void OB_WEAK_SYMBOL print_all_thread(const char* desc)
 
 void ObServerRuntime::destroy()
 {
+  cpu_busy_spin_.stop();
   ::oceanbase::share::g_server_modules_ready = false;
   print_all_thread("SERVER_RUNTIME_BEFORE_DESTROY");
   OBSERVER.obs_destroy_modules();
@@ -667,6 +668,12 @@ int ObServerRuntime::timeup()
   if (!has_stopped() && OB_SUCC(try_rdlock())) {
     // it may fail during drop runtime, try next time.
     if (!has_stopped()) {
+      const int spin_error = cpu_busy_spin_.update(ATOMIC_LOAD(&recv_mysql_cnt_),
+          config::_cpu_busy_spin_threads(), config::_cpu_busy_spin_min_requests(),
+          config::_cpu_busy_spin_idle_time());
+      if (spin_error != 0) {
+        LOG_WARN("failed to start CPU busy-spin workers; retry in five seconds", K(spin_error));
+      }
       // timeup ticks at 100ms so retry_queue_ is drained promptly
       // (packet-retry latency is bounded by this period); the costly
       // worker-count maintenance keeps its relaxed 1s cadence.
