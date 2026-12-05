@@ -452,6 +452,44 @@ bool parse_strict_datetime(const std::string &text, int64_t &datetime_value)
   return valid;
 }
 
+// A number is inferred only from text that the number prints back as: an
+// optional '-', then "0" or digits without a leading zero, an optional fraction
+// and exponent. Zero-padded codes ("007"), explicit '+', surrounding spaces and
+// hex stay text, so they reach a string column unchanged.
+bool is_plain_number_text(const std::string &text, bool &is_integer)
+{
+  const size_t n = text.length();
+  size_t i = 0;
+  if (i < n && '-' == text[i]) {
+    ++i;
+  }
+  const size_t int_begin = i;
+  while (i < n && 0 != std::isdigit(static_cast<unsigned char>(text[i]))) {
+    ++i;
+  }
+  bool valid = i > int_begin && !(i - int_begin > 1 && '0' == text[int_begin]);
+  is_integer = valid && i == n;
+  if (valid && i < n && '.' == text[i]) {
+    const size_t frac_begin = ++i;
+    while (i < n && 0 != std::isdigit(static_cast<unsigned char>(text[i]))) {
+      ++i;
+    }
+    valid = i > frac_begin;
+  }
+  if (valid && i < n && ('e' == text[i] || 'E' == text[i])) {
+    ++i;
+    if (i < n && ('+' == text[i] || '-' == text[i])) {
+      ++i;
+    }
+    const size_t exp_begin = i;
+    while (i < n && 0 != std::isdigit(static_cast<unsigned char>(text[i]))) {
+      ++i;
+    }
+    valid = i > exp_begin;
+  }
+  return valid && i == n;
+}
+
 ParsedValue parse_csv_value(const CsvField &field, const std::string &nullstr)
 {
   ParsedValue value;
@@ -465,17 +503,22 @@ ParsedValue parse_csv_value(const CsvField &field, const std::string &nullstr)
     value.type_ = ObFileColumnType::BOOLEAN;
     value.bool_value_ = ascii_iequal(text, "true");
   } else {
+    bool is_integer = false;
+    const bool is_number = is_plain_number_text(text, is_integer);
     char *end = nullptr;
     errno = 0;
-    const long long int_value = std::strtoll(text.c_str(), &end, 10);
-    if (0 == errno && end == text.c_str() + text.length()) {
+    const long long int_value = is_integer ? std::strtoll(text.c_str(), &end, 10) : 0;
+    if (is_integer && 0 == errno && end == text.c_str() + text.length()) {
       value.type_ = ObFileColumnType::BIGINT;
       value.int_value_ = static_cast<int64_t>(int_value);
+    } else if (is_integer) {
+      // Out of BIGINT range: a DOUBLE would drop digits of an identifier.
+      value.type_ = ObFileColumnType::VARCHAR;
     } else {
       errno = 0;
       end = nullptr;
-      const double double_value = std::strtod(text.c_str(), &end);
-      if (0 == errno && end == text.c_str() + text.length() && std::isfinite(double_value)) {
+      const double double_value = is_number ? std::strtod(text.c_str(), &end) : 0;
+      if (is_number && 0 == errno && end == text.c_str() + text.length() && std::isfinite(double_value)) {
         value.type_ = ObFileColumnType::DOUBLE;
         value.double_value_ = double_value;
       } else {
@@ -815,10 +858,29 @@ int convert_value(const ParsedValue &value, const ObFileColumnType target_type, 
         break;
       case ObFileColumnType::BIGINT:
         cell.int_value_ = value.int_value_;
+        if (ObFileColumnType::VARCHAR == value.type_) {
+          // A row past the inference sample, e.g. "007" in a column inferred
+          // from "7" and "10": read it as the number it spells.
+          char *end = nullptr;
+          errno = 0;
+          const long long int_value = std::strtoll(value.text_.c_str(), &end, 10);
+          if (0 == errno && !value.text_.empty() && end == value.text_.c_str() + value.text_.length()) {
+            cell.int_value_ = static_cast<int64_t>(int_value);
+          }
+        }
         break;
       case ObFileColumnType::DOUBLE:
         cell.double_value_ = ObFileColumnType::BIGINT == value.type_
             ? static_cast<double>(value.int_value_) : value.double_value_;
+        if (ObFileColumnType::VARCHAR == value.type_) {
+          char *end = nullptr;
+          errno = 0;
+          const double double_value = std::strtod(value.text_.c_str(), &end);
+          if (0 == errno && !value.text_.empty() && end == value.text_.c_str() + value.text_.length()
+              && std::isfinite(double_value)) {
+            cell.double_value_ = double_value;
+          }
+        }
         break;
       case ObFileColumnType::DATE:
         if (!parse_strict_date(value.text_, cell.date_value_)) {
