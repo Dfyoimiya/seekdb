@@ -105,23 +105,11 @@ private:
   int set_children_iter_rangekey();
   int gen_inv_idx_scan_default_range(const ObString &query_token, ObNewRange &scan_range);
   int gen_inv_idx_scan_one_range(const ObString &query_token, const ObDocIdExt &doc_id, ObNewRange &scan_range);
-  int gen_inv_idx_scan_seg_range(const ObString &query_token, const ObDocIdExt &lo,
-                                 const ObDocIdExt &hi, ObNewRange &scan_range);
-  bool is_strictly_ascending(const common::ObIArray<std::pair<ObDocIdExt, int>> &virtual_rangekeys,
-                             const int64_t batch_size) const;
-  static int estimate_inv_idx_range_rows(ObTableScanParam &scan_param, const ObNewRange &range,
-                                         int64_t &est_rows);
   int init_topk_limit();
   int init_block_max_iter_param();
   int init_doc_length_est_param();
 private:
   static const int64_t INV_IDX_ROWKEY_COL_CNT = 2;
-  // function lookup: read a token with one [first, last candidate] range instead of one point range
-  // per candidate when the batch has at least this many candidates ...
-  static const int64_t FL_MERGE_MIN_CANDIDATES = 32;
-  // ... and the range holds at most this many postings per candidate (a sequential posting row costs
-  // a small fraction of a point-range open, so this bounds the extra rows read)
-  static const int64_t FL_MERGE_MAX_ROWS_PER_CANDIDATE = 4;
 private:
   lib::MemoryContext mem_context_;  // clean after release or reuse
   common::ObArenaAllocator myself_allocator_; // clean after release

@@ -100,27 +100,10 @@ int ObVariableSetExecutor::execute(ObExecContext &ctx, ObVariableSetStmt &stmt)
       expr_ctx.my_session_ = session;
       expr_ctx.exec_ctx_ = &ctx;
       expr_ctx.calc_buf_ = &ctx.get_allocator();
-      // The password context reads four global variables through a fresh schema
-      // guard. It is only consulted by the validate_password_* hooks and by
-      // cascade_set_validate_password, which is a no-op while expect_length_ ==
-      // cur_length_ (both 0 when it is not loaded), so load it only when the
-      // statement assigns one of those variables.
-      bool need_password_ctx = false;
-      for (int64_t i = 0; OB_SUCC(ret) && !need_password_ctx && i < stmt.get_variables_size(); ++i) {
-        ObVariableSetStmt::VariableSetNode node;
-        if (OB_FAIL(stmt.get_variable_node(i, node))) {
-        } else if (OB_ISNULL(node.set_names_stmt_) && node.is_system_variable_) {
-          need_password_ctx = node.variable_name_ == OB_SV_VALIDATE_PASSWORD_LENGTH
-              || node.variable_name_ == OB_SV_VALIDATE_PASSWORD_MIXED_CASE_COUNT
-              || node.variable_name_ == OB_SV_VALIDATE_PASSWORD_NUMBER_COUNT
-              || node.variable_name_ == OB_SV_VALIDATE_PASSWORD_SPECIAL_CHAR_COUNT;
-        }
-      }
-      if (OB_FAIL(ret)) {
-      } else if (OB_ISNULL(expr_ctx.exec_ctx_)) {
+      if (OB_ISNULL(expr_ctx.exec_ctx_)) {
         ret = OB_ERR_UNEXPECTED;
         LOG_ERROR("expr_ctx.exec_ctx_ is NULL", K(ret));
-      } else if (need_password_ctx && OB_FAIL(password_ctx.init())) {
+      } else if (OB_FAIL(password_ctx.init())) {
       } else {
         expr_ctx.exec_ctx_->set_sql_proxy(sql_proxy);
       }

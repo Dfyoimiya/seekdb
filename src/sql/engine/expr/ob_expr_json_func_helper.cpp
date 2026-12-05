@@ -111,19 +111,13 @@ int query_native_json_path(const ObString &data, ObJsonInType input_type,
   return ret;
 }
 
-namespace
-{
-// Resolves args_[index] to the bytes handed to the native JSON parser. Shared by
-// get_native_json_query() and get_native_json_query_cached().
-int resolve_native_json_input(const ObExpr &expr,
-                              ObEvalCtx &ctx,
-                              MultimodeAlloctor &allocator,
-                              uint16_t index,
-                              ObIJsonBase *&partial_document,
-                              ObString &json_doc,
-                              ObJsonInType &input_type,
-                              bool &is_null,
-                              bool *is_cover_by_error)
+int get_native_json_query(const ObExpr &expr,
+                          ObEvalCtx &ctx,
+                          MultimodeAlloctor &allocator,
+                          uint16_t index,
+                          std::optional<rust::Box<common::json::Query>> &query,
+                          bool &is_null,
+                          bool *is_cover_by_error)
 {
   INIT_SUCC(ret);
   ObDatum *json_datum = NULL;
@@ -131,7 +125,11 @@ int resolve_native_json_input(const ObExpr &expr,
   ObObjType val_type = json_arg->datum_meta_.type_;
   ObCollationType cs_type = json_arg->datum_meta_.cs_type_;
   bool allow_partial_update = false;
-  input_type = ObJsonInType::JSON_TEXT;
+  ObString json_doc;
+  ObJsonInType input_type = ObJsonInType::JSON_TEXT;
+  ObIJsonBase *partial_document = nullptr;
+  DEFER(if (partial_document != nullptr) { partial_document->reset(); });
+  query.reset();
   if (OB_FAIL(allocator.eval_arg(json_arg, ctx, json_datum))) {
     if (is_cover_by_error != nullptr) {
       *is_cover_by_error = false;
@@ -157,100 +155,23 @@ int resolve_native_json_input(const ObExpr &expr,
   } else {
     input_type = ObJsonExprHelper::get_json_internal_type(val_type);
   }
-  return ret;
-}
-
-int parse_native_json_query(const ObString &json_doc,
-                            ObJsonInType input_type,
-                            uint32_t max_depth,
-                            std::optional<rust::Box<common::json::Query>> &query,
-                            bool *is_cover_by_error)
-{
-  INIT_SUCC(ret);
-  query.emplace(common::json::new_query(
-      rust::Slice<const uint8_t>(reinterpret_cast<const uint8_t *>(json_doc.ptr()), json_doc.length()),
-      input_type != ObJsonInType::JSON_BIN,
-      max_depth));
-  if ((*query)->status() != common::json::Status::Ok) {
-    ret = (*query)->status() == common::json::Status::Depth
-        ? OB_ERR_JSON_OUT_OF_DEPTH : OB_ERR_INVALID_JSON_TEXT_IN_PARAM;
-    LOG_WARN("fail to parse JSON", K(ret), K((*query)->byte_offset()));
-    if (ret == OB_ERR_JSON_OUT_OF_DEPTH) {
-      if (is_cover_by_error != nullptr) {
-        *is_cover_by_error = false;
-      }
-      LOG_USER_ERROR(OB_ERR_JSON_OUT_OF_DEPTH);
-    } else {
-      LOG_USER_ERROR(OB_ERR_INVALID_JSON_TEXT_IN_PARAM);
-    }
-  }
-  return ret;
-}
-
-JsonQueryCache *get_native_query_cache_ctx(const uint64_t &id, ObExecContext *exec_ctx);
-} // namespace
-
-int get_native_json_query(const ObExpr &expr,
-                          ObEvalCtx &ctx,
-                          MultimodeAlloctor &allocator,
-                          uint16_t index,
-                          std::optional<rust::Box<common::json::Query>> &query,
-                          bool &is_null,
-                          bool *is_cover_by_error)
-{
-  INIT_SUCC(ret);
-  ObString json_doc;
-  ObJsonInType input_type = ObJsonInType::JSON_TEXT;
-  ObIJsonBase *partial_document = nullptr;
-  DEFER(if (partial_document != nullptr) { partial_document->reset(); });
-  query.reset();
-  if (OB_FAIL(resolve_native_json_input(expr, ctx, allocator, index, partial_document,
-                                        json_doc, input_type, is_null, is_cover_by_error))) {
-  } else if (!is_null) {
-    ret = parse_native_json_query(json_doc, input_type,
-                                  ObJsonExprHelper::get_json_text_depth_limit(
-                                      ObJsonExprHelper::get_json_max_depth_config()),
-                                  query, is_cover_by_error);
-  }
-  return ret;
-}
-
-int get_native_json_query_cached(const ObExpr &expr,
-                                 ObEvalCtx &ctx,
-                                 MultimodeAlloctor &allocator,
-                                 uint16_t index,
-                                 std::optional<rust::Box<common::json::Query>> &local,
-                                 const common::json::Query *&query,
-                                 bool &is_null)
-{
-  INIT_SUCC(ret);
-  JsonQueryCache *cache = NULL;
-  query = NULL;
-  if (index < JsonQueryCache::MAX_ARGS && expr.args_[index]->is_static_const_) {
-    cache = get_native_query_cache_ctx(expr.expr_ctx_id_, &ctx.exec_ctx_);
-  }
-  if (OB_ISNULL(cache)) {
-    if (OB_SUCC(get_native_json_query(expr, ctx, allocator, index, local, is_null)) && !is_null) {
-      query = &**local;
-    }
-  } else {
-    ObString json_doc;
-    ObJsonInType input_type = ObJsonInType::JSON_TEXT;
-    ObIJsonBase *partial_document = nullptr;
-    DEFER(if (partial_document != nullptr) { partial_document->reset(); });
-    local.reset();
-    if (OB_FAIL(resolve_native_json_input(expr, ctx, allocator, index, partial_document,
-                                          json_doc, input_type, is_null, nullptr))) {
-    } else if (!is_null) {
-      const bool is_text = input_type != ObJsonInType::JSON_BIN;
-      const uint32_t max_depth = ObJsonExprHelper::get_json_text_depth_limit(
-          ObJsonExprHelper::get_json_max_depth_config());
-      if (OB_NOT_NULL(query = cache->find(index, json_doc, is_text, max_depth))) {
-        // parsed earlier in this execution from byte-identical input
-      } else if (OB_FAIL(parse_native_json_query(json_doc, input_type, max_depth, local, nullptr))) {
+  if (OB_SUCC(ret) && !is_null) {
+    query.emplace(common::json::new_query(
+        rust::Slice<const uint8_t>(reinterpret_cast<const uint8_t *>(json_doc.ptr()), json_doc.length()),
+        input_type != ObJsonInType::JSON_BIN,
+        ObJsonExprHelper::get_json_text_depth_limit(
+            ObJsonExprHelper::get_json_max_depth_config())));
+    if ((*query)->status() != common::json::Status::Ok) {
+      ret = (*query)->status() == common::json::Status::Depth
+          ? OB_ERR_JSON_OUT_OF_DEPTH : OB_ERR_INVALID_JSON_TEXT_IN_PARAM;
+      LOG_WARN("fail to parse JSON", K(ret), K((*query)->byte_offset()));
+      if (ret == OB_ERR_JSON_OUT_OF_DEPTH) {
+        if (is_cover_by_error != nullptr) {
+          *is_cover_by_error = false;
+        }
+        LOG_USER_ERROR(OB_ERR_JSON_OUT_OF_DEPTH);
       } else {
-        // `local` is left holding an empty box once the query moves into the cache
-        query = cache->add(index, json_doc, is_text, max_depth, std::move(*local));
+        LOG_USER_ERROR(OB_ERR_INVALID_JSON_TEXT_IN_PARAM);
       }
     }
   }
@@ -1221,16 +1142,15 @@ namespace
 class ObJsonNativePathCacheCtx : public ObExprOperatorCtx
 {
 public:
-  ObJsonNativePathCacheCtx() : ObExprOperatorCtx(), path_cache_(), query_cache_() {}
+  ObJsonNativePathCacheCtx() : ObExprOperatorCtx(), path_cache_() {}
   virtual ~ObJsonNativePathCacheCtx() {}
   JsonPathCache *get_path_cache() { return &path_cache_; }
-  JsonQueryCache *get_query_cache() { return &query_cache_; }
 private:
   JsonPathCache path_cache_;
-  JsonQueryCache query_cache_;
 };
+}
 
-ObJsonNativePathCacheCtx *get_native_cache_ctx(const uint64_t &id, ObExecContext *exec_ctx)
+JsonPathCache* get_native_path_cache_ctx(const uint64_t& id, ObExecContext *exec_ctx)
 {
   INIT_SUCC(ret);
   ObJsonNativePathCacheCtx* cache_ctx = NULL;
@@ -1244,52 +1164,7 @@ ObJsonNativePathCacheCtx *get_native_cache_ctx(const uint64_t &id, ObExecContext
       }
     }
   }
-  return cache_ctx;
-}
-
-JsonQueryCache *get_native_query_cache_ctx(const uint64_t &id, ObExecContext *exec_ctx)
-{
-  ObJsonNativePathCacheCtx *cache_ctx = get_native_cache_ctx(id, exec_ctx);
-  return (cache_ctx == NULL) ? NULL : cache_ctx->get_query_cache();
-}
-}
-
-JsonPathCache* get_native_path_cache_ctx(const uint64_t& id, ObExecContext *exec_ctx)
-{
-  ObJsonNativePathCacheCtx *cache_ctx = get_native_cache_ctx(id, exec_ctx);
   return (cache_ctx == NULL) ? NULL : cache_ctx->get_path_cache();
-}
-
-const common::json::Query *JsonQueryCache::find(uint16_t arg_idx, const ObString &doc,
-                                                bool is_text, uint32_t max_depth) const
-{
-  const common::json::Query *query = NULL;
-  if (arg_idx < MAX_ARGS && entries_[arg_idx].has_value()) {
-    const Entry &entry = entries_[arg_idx].value();
-    if (entry.is_text_ == is_text && entry.max_depth_ == max_depth
-        && entry.doc_.size() == static_cast<size_t>(doc.length())
-        && (doc.length() == 0 || MEMCMP(entry.doc_.data(), doc.ptr(), doc.length()) == 0)) {
-      query = &*entry.query_;
-    }
-  }
-  return query;
-}
-
-const common::json::Query *JsonQueryCache::add(uint16_t arg_idx, const ObString &doc,
-                                               bool is_text, uint32_t max_depth,
-                                               rust::Box<common::json::Query> &&query)
-{
-  const common::json::Query *res = &*query;
-  if (arg_idx < MAX_ARGS) {
-    std::string text;
-    if (doc.length() > 0) {
-      text.assign(doc.ptr(), doc.length());
-    }
-    entries_[arg_idx].reset();
-    entries_[arg_idx].emplace(std::move(text), is_text, max_depth, std::move(query));
-    res = &*entries_[arg_idx]->query_;
-  }
-  return res;
 }
 
 // get json expr schema cache context, if not exists cache context do nothing

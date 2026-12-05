@@ -20,9 +20,6 @@
 #include "sql/das/iter/ob_das_text_retrieval_eval_node.h"
 #include "sql/das/iter/sparse_retrieval/ob_das_text_retrieval_engine.h"
 #include "sql/das/ob_das_ir_define.h"
-#include "query/das/ob_das_iter_access.h"
-#include "share/rc/ob_server_runtime.h"
-#include "storage/tx_storage/ob_access_service.h"
 
 namespace oceanbase
 {
@@ -589,7 +586,6 @@ int ObDASLegacyTRMergeIter::set_children_iter_rangekey()
 int ObDASLegacyTRMergeIter::set_children_iter_rangekey(const common::ObIArray<std::pair<ObDocIdExt, int>> &virtual_rangekeys, const int64_t batch_size)
 {
   int ret = OB_SUCCESS;
-  bool any_merged = false;
   check_rangekey_inited_ = true;
   if (OB_UNLIKELY(!function_lookup_mode_)) {
     ret = OB_ERR_UNEXPECTED;
@@ -614,38 +610,8 @@ int ObDASLegacyTRMergeIter::set_children_iter_rangekey(const common::ObIArray<st
     int64_t group_idx = ObNewRange::get_group_idx(group_id);
     ObNewRange inv_idx_scan_range;
     const int64_t dim_iter_cnt = taat_mode_ ? 1 : query_tokens_.count();
-    // Function lookup normally opens one point range [token, doc_id] per (token, candidate); each
-    // open is an index-tree descent plus two binary searches in an encoded micro block. When the
-    // candidates of this batch are dense in the token's posting list (the storage estimate for
-    // [token, first candidate] ~ [token, last candidate] is at most FL_MERGE_MAX_ROWS_PER_CANDIDATE
-    // rows per candidate), the token is read with that single range instead, and the postings of
-    // non-candidate docs inside it are skipped by the sorted lookup iter. Every candidate still sees
-    // exactly its own postings (same tf / doc length; df, N and avgdl are estimated separately), so
-    // the relevances are unchanged. DAAT only, no limit pushed into the retrieval.
-    const bool can_merge = daat_mode_ && !taat_mode_ && !topk_mode_
-        && batch_size >= FL_MERGE_MIN_CANDIDATES
-        && OB_NOT_NULL(sr_iter_param_.limit_param_) && !sr_iter_param_.limit_param_->is_valid()
-        && is_strictly_ascending(virtual_rangekeys, batch_size);
     for (int64_t i = 0; OB_SUCC(ret) && i < dim_iter_cnt; ++i) {
-      bool merged = false;
-      if (can_merge) {
-        int64_t est_rows = 0;
-        if (OB_FAIL(gen_inv_idx_scan_seg_range(query_tokens_[i],
-                                               virtual_rangekeys.at(0).first,
-                                               virtual_rangekeys.at(batch_size - 1).first,
-                                               inv_idx_scan_range))) {
-        } else if (OB_SUCCESS != estimate_inv_idx_range_rows(*inv_scan_params_[i], inv_idx_scan_range, est_rows)) {
-          // the estimate is only a cost hint: keep the point ranges
-        } else if (est_rows <= FL_MERGE_MAX_ROWS_PER_CANDIDATE * batch_size) {
-          inv_idx_scan_range.group_idx_ = group_idx;
-          if (OB_FAIL(inv_scan_params_[i]->key_ranges_.push_back(inv_idx_scan_range))) {
-          } else {
-            merged = true;
-            any_merged = true;
-          }
-        }
-      }
-      for (int64_t j = 0; OB_SUCC(ret) && !merged && j < batch_size; ++j) {
+      for (int64_t j = 0; OB_SUCC(ret) && j < batch_size; ++j) {
         if (OB_FAIL(gen_inv_idx_scan_one_range(query_tokens_[i],
                                                virtual_rangekeys.at(j).first,
                                                inv_idx_scan_range))) {
@@ -665,101 +631,6 @@ int ObDASLegacyTRMergeIter::set_children_iter_rangekey(const common::ObIArray<st
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(static_cast<ObSRLookupIter *>(sparse_retrieval_iter_)
       ->set_hints(virtual_rangekeys, batch_size))) {
-  } else {
-    static_cast<ObSRLookupIter *>(sparse_retrieval_iter_)->set_skip_non_candidates(any_merged);
-  }
-  return ret;
-}
-
-bool ObDASLegacyTRMergeIter::is_strictly_ascending(
-    const common::ObIArray<std::pair<ObDocIdExt, int>> &virtual_rangekeys,
-    const int64_t batch_size) const
-{
-  bool bret = batch_size > 0 && batch_size <= virtual_rangekeys.count();
-  const ObDatumMeta &id_meta = ir_ctdef_->inv_scan_domain_id_col_->datum_meta_;
-  common::ObDatumBasicFuncs *basic_funcs = ObDatumFuncs::get_basic_func(id_meta.type_, id_meta.cs_type_);
-  if (OB_ISNULL(basic_funcs) || OB_ISNULL(basic_funcs->null_first_cmp_)) {
-    bret = false;
-  }
-  for (int64_t j = 1; bret && j < batch_size; ++j) {
-    const ObDatum &prev = virtual_rangekeys.at(j - 1).first.get_datum();
-    const ObDatum &cur = virtual_rangekeys.at(j).first.get_datum();
-    int cmp = 0;
-    if (prev.is_null() || cur.is_null()
-        || OB_SUCCESS != basic_funcs->null_first_cmp_(prev, cur, cmp, nullptr) || cmp >= 0) {
-      bret = false;
-    }
-  }
-  return bret;
-}
-
-int ObDASLegacyTRMergeIter::estimate_inv_idx_range_rows(
-    ObTableScanParam &scan_param,
-    const ObNewRange &range,
-    int64_t &est_rows)
-{
-  int ret = OB_SUCCESS;
-  int64_t logical_row_cnt = 0;
-  int64_t physical_row_cnt = 0;
-  ObSEArray<common::ObEstRowCountRecord, 1> est_records;
-  ObArenaAllocator allocator;
-  storage::ObAccessService *access_service = nullptr;
-  storage::ObTableScanRange table_scan_range;
-  ObSimpleBatch batch;
-  batch.type_ = ObSimpleBatch::T_SCAN;
-  batch.range_ = &range;
-  ObTableScanParam est_param;
-  est_param.index_id_ = scan_param.index_id_;
-  est_param.scan_flag_ = scan_param.scan_flag_;
-  est_param.tablet_id_ = scan_param.tablet_id_;
-  est_param.tx_id_ = scan_param.tx_id_;
-  est_param.schema_version_ = scan_param.schema_version_;
-  est_param.frozen_version_ = storage::GET_BATCH_ROWS_READ_SNAPSHOT_VERSION;
-  est_rows = INT64_MAX;
-  if (OB_ISNULL(access_service = ::oceanbase::share::server_service<storage::ObAccessService>())) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(table_scan_range.init(scan_param, batch, allocator))) {
-  } else if (OB_FAIL(access_service->estimate_row_count(est_param,
-                                                        table_scan_range,
-                                                        THIS_WORKER.get_timeout_remain(),
-                                                        est_records,
-                                                        logical_row_cnt,
-                                                        physical_row_cnt))) {
-  } else {
-    est_rows = MAX(logical_row_cnt, physical_row_cnt);
-  }
-  return ret;
-}
-
-int ObDASLegacyTRMergeIter::gen_inv_idx_scan_seg_range(const ObString &query_token,
-                                                       const ObDocIdExt &lo,
-                                                       const ObDocIdExt &hi,
-                                                       ObNewRange &scan_range)
-{
-  int ret = OB_SUCCESS;
-  void *buf = nullptr;
-  ObObj *obj_ptr = nullptr;
-  common::ObArenaAllocator &ctx_alloc = mem_context_->get_arena_allocator();
-  constexpr int64_t obj_cnt = INV_IDX_ROWKEY_COL_CNT * 2;
-  ObObj tmp_obj;
-  tmp_obj.set_string(ObVarcharType, query_token);
-  // We need to ensure collation type / level between query text and token column is compatible
-  tmp_obj.set_meta_type(ir_ctdef_->search_text_->obj_meta_);
-  if (OB_ISNULL(buf = ctx_alloc.alloc(sizeof(ObObj) * obj_cnt))) {
-    ret = OB_ALLOCATE_MEMORY_FAILED;
-  } else if (OB_ISNULL(obj_ptr = new (buf) ObObj[obj_cnt])) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(ob_write_obj(ctx_alloc, tmp_obj, obj_ptr[0]))) {
-  } else if (OB_FAIL(lo.get_datum().to_obj(obj_ptr[1], ir_ctdef_->inv_scan_domain_id_col_->obj_meta_))) {
-  } else if (FALSE_IT(obj_ptr[2] = obj_ptr[0])) {
-  } else if (OB_FAIL(hi.get_datum().to_obj(obj_ptr[3], ir_ctdef_->inv_scan_domain_id_col_->obj_meta_))) {
-  } else {
-    scan_range.reset();
-    scan_range.table_id_ = ir_ctdef_->get_inv_idx_scan_ctdef()->ref_table_id_;
-    scan_range.start_key_.assign(obj_ptr, INV_IDX_ROWKEY_COL_CNT);
-    scan_range.end_key_.assign(&obj_ptr[2], INV_IDX_ROWKEY_COL_CNT);
-    scan_range.border_flag_.set_inclusive_start();
-    scan_range.border_flag_.set_inclusive_end();
   }
   return ret;
 }

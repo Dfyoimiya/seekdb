@@ -2279,14 +2279,8 @@ int ObSchemaGetterGuard::put_to_local_cache(
     schema_obj.schema_id_ = schema_id;
     schema_obj.schema_ = const_cast<ObSchema*>(schema);
     schema_obj.handle_.move_from(handle);
-    // pin_cache_size_ only feeds the "hold too much full schema memory" warning.
-    // The system variable schema is one bounded object per server, but its
-    // get_convert_size() walks every system variable, and connection setup and
-    // SET statements fetch it through fresh guards several times per request,
-    // so it is left out of this estimate.
     if (schema_obj.handle_.is_valid()
         && OB_NOT_NULL(schema)
-        && SYS_VARIABLE_SCHEMA != schema_type
         && pin_cache_size_ < FULL_SCHEMA_MEM_THREHOLD) {
         pin_cache_size_ += schema->get_convert_size();
       if (pin_cache_size_ >= FULL_SCHEMA_MEM_THREHOLD) {

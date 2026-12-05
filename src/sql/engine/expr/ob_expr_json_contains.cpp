@@ -74,16 +74,13 @@ int ObExprJsonContains::eval_json_contains(const ObExpr &expr, ObEvalCtx &ctx, O
   MultimodeAlloctor temp_allocator(tmp_alloc_g.get_allocator());
   std::optional<rust::Box<common::json::Query>> json_target;
   std::optional<rust::Box<common::json::Query>> json_candidate;
-  // A constant argument (typically the candidate) is parsed once per execution.
-  const common::json::Query *target = NULL;
-  const common::json::Query *candidate = NULL;
-  if (OB_FAIL(get_native_json_query_cached(
-          expr, ctx, temp_allocator, 0, json_target, target, is_null_result))) {
+  if (OB_FAIL(get_native_json_query(
+          expr, ctx, temp_allocator, 0, json_target, is_null_result))) {
   } else if (!ObJsonExprHelper::is_convertible_to_json(expr.args_[1]->datum_meta_.type_)) {
     ret = OB_ERR_INVALID_TYPE_FOR_JSON;
     LOG_USER_ERROR(OB_ERR_INVALID_TYPE_FOR_JSON, 2, N_JSON_CONTAINS);
-  } else if (!is_null_result && OB_FAIL(get_native_json_query_cached(
-                 expr, ctx, temp_allocator, 1, json_candidate, candidate, is_null_result))) {
+  } else if (!is_null_result && OB_FAIL(get_native_json_query(
+                 expr, ctx, temp_allocator, 1, json_candidate, is_null_result))) {
   }
 
   common::json::BoolResult comparison = common::json::BoolResult();
@@ -103,11 +100,11 @@ int ObExprJsonContains::eval_json_contains(const ObExpr &expr, ObEvalCtx &ctx, O
       } else if (OB_FAIL(find_and_add_native_path_cache(
                      path_cache, json_path, path_val, 2, false))) {
       } else {
-        comparison = target->contains_at_path(*candidate, *json_path);
+        comparison = (*json_target)->contains_at_path(**json_candidate, *json_path);
       }
     }
   } else if (!is_null_result && OB_SUCC(ret)) {
-    comparison = target->contains(*candidate);
+    comparison = (*json_target)->contains(**json_candidate);
   }
 
   if (OB_FAIL(ret)) {

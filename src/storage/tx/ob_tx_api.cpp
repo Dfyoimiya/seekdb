@@ -349,12 +349,10 @@ int ObTransService::rollback_tx(ObTxDesc &tx, const int64_t expire_ts)
   int ret = OB_SUCCESS;
   bool need_finish_rollback = false;
   bool need_wait_write_ctx = false;
-  bool had_write_state = false;
   int64_t wait_expire_ts = expire_ts;
   {
     ObSpinLockGuard guard(tx.lock_);
     tx.inc_op_sn();
-    had_write_state = tx.has_write_state();
     switch(tx.state_) {
     case ObTxDesc::State::ABORTED:
       // The descriptor may be aborted before the write context's asynchronous
@@ -433,13 +431,7 @@ int ObTransService::rollback_tx(ObTxDesc &tx, const int64_t expire_ts)
       ret = finish_ret;
     }
   }
-  if (OB_SUCCESS != ret || had_write_state) {
-    TRANS_LOG(INFO, "rollback tx", K(ret), K(*this), K(tx));
-  } else {
-    // A successful rollback of a read-only transaction (e.g. a snapshot read
-    // session) is routine; keep it out of the INFO log on the request path.
-    TRANS_LOG(TRACE, "rollback tx", K(ret), K(*this), K(tx));
-  }
+  TRANS_LOG(INFO, "rollback tx", K(ret), K(*this), K(tx));
   ObTransTraceLog &tlog = tx.get_tlog();
   REC_TRANS_TRACE_EXT(&tlog, rollback_tx, OB_Y(ret),
                       OB_ID(ref), tx.get_ref(),
