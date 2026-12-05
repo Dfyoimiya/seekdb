@@ -347,6 +347,7 @@ OBSERVER_RETRIEVAL_COMPOSITION_SOURCES = [
 ]
 
 OBSERVER_STANDALONE_SOURCES = [
+    "src/observer/omt/cpu_busy_spin.cpp",
     "src/observer/ob_server.cpp",
     "src/observer/ob_service.cpp",
 ]

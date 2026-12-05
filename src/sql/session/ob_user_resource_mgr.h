@@ -116,6 +116,9 @@ public:
   int apply_for_server_conn_resource(const ObPrivSet &priv,
                                      const uint64_t max_connections);
   void release_server_conn_resource();
+  // User sessions holding server connection resources, including idle ones.
+  // Internal SQL sessions are excluded; asynchronous disconnects may lag.
+  uint64_t get_current_user_connections();
   int get_or_insert_user_resource(const uint64_t user_id,
       const uint64_t max_user_connections,
       const uint64_t max_connections_per_hour,
