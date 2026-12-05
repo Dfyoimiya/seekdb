@@ -3263,6 +3263,69 @@ int ObDMLService::process_ai_column_row(ObDMLModifyRowNode &modify_row)
   return ret;
 }
 
+int ObDMLService::restore_ai_column_datums(ObTableModifyOp &op,
+                                           const ObDMLBaseCtDef &dml_ctdef,
+                                           const ObIArray<ObExpr *> &stored_exprs,
+                                           const ObChunkDatumStore::StoredRow *stored_row)
+{
+  int ret = OB_SUCCESS;
+  ObSchemaGetterGuard *schema_guard = OB_ISNULL(op.get_exec_ctx().get_sql_ctx())
+      ? NULL : op.get_exec_ctx().get_sql_ctx()->schema_guard_;
+  const ObTableSchema *table_schema = NULL;
+  if (OB_ISNULL(stored_row) || !op.need_ai_column_process(dml_ctdef)) {
+    // Nothing buffered, or no AI column on this table.
+  } else if (OB_ISNULL(schema_guard)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI restore schema guard is null", K(ret));
+  } else if (OB_FAIL(schema_guard->get_table_schema(
+                 dml_ctdef.das_base_ctdef_.index_tid_, table_schema))) {
+    LOG_WARN("failed to get AI restore table schema", K(ret),
+             K(dml_ctdef.das_base_ctdef_.index_tid_));
+  } else if (OB_ISNULL(table_schema)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI restore table schema is null", K(ret));
+  } else {
+    ObEvalCtx &eval_ctx = op.get_eval_ctx();
+    const ObExprPtrIArray &new_row = dml_ctdef.new_row_;
+    for (int64_t i = 0; OB_SUCC(ret) && i < table_schema->get_ai_column_schema_count(); ++i) {
+      const ObAIColumnSchema *ai_schema = table_schema->get_ai_column_schema_by_idx(i);
+      if (OB_ISNULL(ai_schema)) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("AI restore column schema is null", K(ret), K(i));
+      } else {
+        const uint64_t ids[] = {ai_schema->get_column_id(),
+                                ai_schema->get_state_column_id(),
+                                ai_schema->get_request_column_id(),
+                                ai_schema->get_result_spec_column_id()};
+        for (int64_t k = 0; k < static_cast<int64_t>(ARRAYSIZEOF(ids)); ++k) {
+          ObExpr *expr = NULL;
+          for (int64_t c = 0; OB_ISNULL(expr) && c < dml_ctdef.column_ids_.count()
+                  && c < new_row.count(); ++c) {
+            if (ids[k] == dml_ctdef.column_ids_.at(c)) {
+              expr = new_row.at(c);
+            }
+          }
+          // Only the per-execution const expressions (column_conv over a
+          // constant) carry per-row values that to_expr() skips.  Literals
+          // live in the plan-shared const frame and must never be written;
+          // non-const expressions were already restored by to_expr().
+          if (OB_ISNULL(expr) || !expr->is_const_expr() || IS_CONST_LITERAL(expr->type_)) {
+            continue;
+          }
+          for (int64_t j = 0; j < stored_exprs.count() && j < stored_row->cnt_; ++j) {
+            if (stored_exprs.at(j) == expr) {
+              expr->locate_expr_datum(eval_ctx) = stored_row->cells()[j];
+              expr->set_evaluated_projected(eval_ctx);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  return ret;
+}
+
 int ObDMLService::handle_after_processing_multi_row(ObDMLModifyRowsList *dml_modify_rows, ObTableModifyOp *dml_op)
 {
   int ret = OB_SUCCESS;

@@ -257,6 +257,18 @@ public:
   // Maintain AI row identity and the persistent task row after the primary
   // DAS write succeeds, while still inside the user transaction.
   static int process_ai_column_row(ObDMLModifyRowNode &modify_row);
+  // The DML writes the per-row AI values (result, state, request id, result
+  // spec) into the new-row column_conv expressions of the AI columns, which
+  // are const for the execution.  StoredRow::to_expr() skips const
+  // expressions, so a row that REPLACE or INSERT ... ON DUPLICATE KEY UPDATE
+  // buffers and re-materializes later would be written with the values of the
+  // last prepared row: its request id no longer matches its task, the worker
+  // drops the task as stale and the AI value stays NULL.  Copy those values
+  // back from the buffered row (built from stored_exprs) after to_expr().
+  static int restore_ai_column_datums(ObTableModifyOp &op,
+                                      const ObDMLBaseCtDef &dml_ctdef,
+                                      const common::ObIArray<ObExpr *> &stored_exprs,
+                                      const ObChunkDatumStore::StoredRow *stored_row);
   // static int handle_after_processing_batch(const ObTableModifyOp *op,
   //                                           ObDMLModifyRowsList *dml_modify_rows);
   static int handle_after_row_processing(ObTableModifyOp *op, ObDMLModifyRowsList *dml_modify_rows);

@@ -1168,11 +1168,17 @@ int ObTableInsertUpOp::do_update(const ObConflictValue &constraint_value)
       OZ(constraint_value.baseline_datum_row_->to_expr(get_primary_table_upd_old_row(), eval_ctx_));
       OZ(delete_upd_old_row_to_das());
       OZ(constraint_value.current_datum_row_->to_expr(get_primary_table_upd_new_row(), eval_ctx_));
+      OZ(ObDMLService::restore_ai_column_datums(*this, *(MY_SPEC.insert_up_ctdefs_.at(0)->upd_ctdef_),
+                                                get_primary_table_upd_new_row(),
+                                                constraint_value.current_datum_row_));
       OZ(insert_upd_new_row_to_das());
     } else if (NULL == constraint_value.baseline_datum_row_ &&
                NULL != constraint_value.current_datum_row_) {
       // base_line does not exist but curr_row exists, which means curr_row is updated from other rows
       OZ(constraint_value.current_datum_row_->to_expr(get_primary_table_upd_new_row(), eval_ctx_));
+      OZ(ObDMLService::restore_ai_column_datums(*this, *(MY_SPEC.insert_up_ctdefs_.at(0)->upd_ctdef_),
+                                                get_primary_table_upd_new_row(),
+                                                constraint_value.current_datum_row_));
       OZ(insert_upd_new_row_to_das());
     } else {
       ret = OB_ERR_UNEXPECTED;
@@ -1217,6 +1223,9 @@ int ObTableInsertUpOp::do_insert(const ObConflictValue &constraint_value)
     OZ(constraint_value.baseline_datum_row_->to_expr(get_primary_table_upd_old_row(), eval_ctx_));
     OZ(delete_upd_old_row_to_das());
     OZ(constraint_value.current_datum_row_->to_expr(get_primary_table_insert_row(), eval_ctx_));
+    OZ(ObDMLService::restore_ai_column_datums(*this, *(MY_SPEC.insert_up_ctdefs_.at(0)->ins_ctdef_),
+                                              get_primary_table_insert_row(),
+                                              constraint_value.current_datum_row_));
     OZ(insert_row_to_das());
   } else if (NULL != constraint_value.baseline_datum_row_ &&
              NULL == constraint_value.current_datum_row_) {
@@ -1227,6 +1236,9 @@ int ObTableInsertUpOp::do_insert(const ObConflictValue &constraint_value)
              NULL != constraint_value.current_datum_row_) {
     // only insert
     OZ(constraint_value.current_datum_row_->to_expr(get_primary_table_insert_row(), eval_ctx_));
+    OZ(ObDMLService::restore_ai_column_datums(*this, *(MY_SPEC.insert_up_ctdefs_.at(0)->ins_ctdef_),
+                                              get_primary_table_insert_row(),
+                                              constraint_value.current_datum_row_));
     OZ(insert_row_to_das());
   }
   return ret;
