@@ -586,9 +586,20 @@ int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
       break;
     }
     case ObJsonNodeType::J_ARRAY:
-    case ObJsonNodeType::J_OBJECT:
-      ret = OB_NOT_SUPPORTED;
+    case ObJsonNodeType::J_OBJECT: {
+      // Nested containers (tags/ACL arrays, metadata objects, including empty
+      // ones) are kept as their JSON text so they can be inserted into JSON
+      // columns or inspected with JSON functions.
+      ObArenaAllocator allocator("FileJsonText");
+      ObJsonBuffer j_buf(&allocator);
+      if (OB_FAIL(node.print(j_buf, true))) {
+        LOG_WARN("failed to print nested jsonl value", K(ret));
+      } else {
+        value.type_ = ObFileColumnType::VARCHAR;
+        value.text_.assign(j_buf.ptr(), j_buf.length());
+      }
       break;
+    }
     default:
       ret = OB_NOT_SUPPORTED;
       break;

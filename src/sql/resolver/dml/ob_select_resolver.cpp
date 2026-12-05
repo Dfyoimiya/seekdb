@@ -371,6 +371,10 @@ int ObSelectResolver::do_resolve_set_query_in_normal(const ParseNode &parse_tree
   if (OB_SUCC(ret)) {
     if (OB_FAIL(ObOptimizerUtil::gen_set_target_list(allocator_, session_info_,
                                                      params_.expr_factory_, select_stmt))) {
+    } else if (OB_NOT_NULL(select_stmt->get_select_into())
+               && select_stmt->get_select_into()->is_copy_
+               && OB_FAIL(collect_copy_header_names(*select_stmt->get_select_into()))) {
+      LOG_WARN("failed to collect COPY header names of set query", K(ret));
     } else {
       // first branch is_calc_found_rows then this is is_calc_found_rows
       select_stmt->set_calc_found_rows(select_stmt->get_set_query(0)->is_calc_found_rows());
@@ -3210,6 +3214,26 @@ int ObSelectResolver::resolve_copy_outfile(const ParseNode *node,
       LOG_WARN("failed to copy COPY null string", K(ret));
     }
   }
+  // For a set query the into clause is resolved before the branches, so the
+  // select list is still empty here; do_resolve_set_query_in_normal() and
+  // try_resolve_values_table_from_union() fill the header names again once
+  // the final select list has been generated.
+  if (OB_SUCC(ret) && OB_FAIL(collect_copy_header_names(into_item))) {
+    LOG_WARN("failed to collect COPY header names", K(ret));
+  }
+  return ret;
+}
+
+int ObSelectResolver::collect_copy_header_names(ObSelectIntoItem &into_item)
+{
+  int ret = OB_SUCCESS;
+  ObSelectStmt *select_stmt = get_select_stmt();
+  if (OB_ISNULL(select_stmt) || OB_ISNULL(allocator_)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("select stmt or allocator is null", K(ret), KP(select_stmt), KP(allocator_));
+  } else {
+    into_item.copy_header_names_.reuse();
+  }
   for (int64_t i = 0; OB_SUCC(ret) && i < select_stmt->get_select_item_size(); ++i) {
     const SelectItem &select_item = select_stmt->get_select_item(i);
     ObString header_name;
@@ -4593,6 +4617,10 @@ int ObSelectResolver::try_resolve_values_table_from_union(const ParseNode &parse
     } else if (OB_FAIL(ObResolverUtils::create_values_table_query(session_info_, allocator_,
                                                           params_.expr_factory_, params_.query_ctx_,
                                                           select_stmt, table_def))) {
+    } else if (OB_NOT_NULL(select_stmt->get_select_into())
+               && select_stmt->get_select_into()->is_copy_
+               && OB_FAIL(collect_copy_header_names(*select_stmt->get_select_into()))) {
+      LOG_WARN("failed to collect COPY header names of values table", K(ret));
     } else if (OB_FAIL(resolve_order_clause(parse_node.children_[PARSE_SELECT_ORDER]))) {
     } else if (OB_FAIL(resolve_limit_clause(parse_node.children_[PARSE_SELECT_LIMIT]))) {
     } else if (OB_FAIL(resolve_fetch_clause(parse_node.children_[PARSE_SELECT_FETCH]))) {
