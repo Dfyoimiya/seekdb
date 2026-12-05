@@ -415,6 +415,163 @@ int set_ai_row_datum(ObEvalCtx &eval_ctx,
   return ret;
 }
 
+int eval_ai_old_new_datums(ObEvalCtx &eval_ctx,
+                           const ObDMLBaseCtDef &dml_ctdef,
+                           const uint64_t column_id,
+                           ObExpr *&old_expr,
+                           ObExpr *&new_expr,
+                           ObDatum *&old_datum,
+                           ObDatum *&new_datum)
+{
+  int ret = OB_SUCCESS;
+  old_expr = NULL;
+  new_expr = NULL;
+  old_datum = NULL;
+  new_datum = NULL;
+  if (OB_FAIL(find_ai_row_expr(dml_ctdef, dml_ctdef.old_row_, column_id, old_expr))) {
+    LOG_WARN("failed to find old AI maintenance expression", K(ret), K(column_id));
+  } else if (OB_FAIL(find_ai_row_expr(dml_ctdef, dml_ctdef.new_row_, column_id, new_expr))) {
+    LOG_WARN("failed to find new AI maintenance expression", K(ret), K(column_id));
+  } else if (OB_ISNULL(old_expr) || OB_ISNULL(new_expr)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(old_expr->eval(eval_ctx, old_datum))) {
+    LOG_WARN("failed to evaluate old AI maintenance value", K(ret), K(column_id));
+  } else if (OB_FAIL(new_expr->eval(eval_ctx, new_datum))) {
+    LOG_WARN("failed to evaluate new AI maintenance value", K(ret), K(column_id));
+  } else if (OB_ISNULL(old_datum) || OB_ISNULL(new_datum)) {
+    ret = OB_ERR_UNEXPECTED;
+  }
+  return ret;
+}
+
+// NULL-safe, byte-exact comparison of the stored value of one column before
+// and after the UPDATE.  A column the statement does not assign cannot change.
+// Byte equality (not collation equality) is required: 'a' -> 'A' changes the
+// model input even under a case-insensitive collation.
+int check_ai_input_changed(ObEvalCtx &eval_ctx,
+                           const ObUpdCtDef &upd_ctdef,
+                           const uint64_t column_id,
+                           bool &changed)
+{
+  int ret = OB_SUCCESS;
+  ObExpr *old_expr = NULL;
+  ObExpr *new_expr = NULL;
+  ObDatum *old_datum = NULL;
+  ObDatum *new_datum = NULL;
+  changed = true;
+  if (!is_ai_column_assigned(upd_ctdef, column_id)) {
+    changed = false;
+  } else if (OB_FAIL(eval_ai_old_new_datums(eval_ctx, upd_ctdef, column_id, old_expr,
+                                            new_expr, old_datum, new_datum))) {
+    LOG_WARN("failed to evaluate AI input column", K(ret), K(column_id));
+  } else if (old_datum->is_null() || new_datum->is_null()) {
+    changed = old_datum->is_null() != new_datum->is_null();
+  } else if (is_lob_storage(old_expr->datum_meta_.type_)
+             && is_lob_storage(new_expr->datum_meta_.type_)) {
+    int64_t cmp_res = 0;
+    if (OB_FAIL(ObDMLService::check_lob_column_changed(eval_ctx, *old_expr, *old_datum,
+                                                       *new_expr, *new_datum, cmp_res))) {
+      LOG_WARN("failed to compare AI LOB input column", K(ret), K(column_id));
+    } else {
+      changed = 0 != cmp_res;
+    }
+  } else {
+    changed = !ObDatum::binary_equal(*old_datum, *new_datum);
+  }
+  return ret;
+}
+
+// An UPDATE that assigns a dependency column only invalidates the derivation
+// when the stored input really changes.  If every dependency (and the row key,
+// which the persisted task addresses) keeps its bytes, the existing derivation
+// stays valid: a READY result is kept and a PENDING derivation keeps its
+// request id, so its already-queued task still publishes into this row.
+// RETRY/backfill statements must re-derive, FAILED or outdated derivations are
+// re-derived, and BEFORE ROW triggers may still rewrite the row afterwards.
+int check_ai_derivation_kept(ObTableModifyOp &op,
+                             const ObUpdCtDef &upd_ctdef,
+                             const ObTableSchema &table_schema,
+                             const ObAIColumnSchema &ai_schema,
+                             bool &keep)
+{
+  int ret = OB_SUCCESS;
+  ObSQLSessionInfo *session = op.get_exec_ctx().get_my_session();
+  ObEvalCtx &eval_ctx = op.get_eval_ctx();
+  keep = false;
+  if (OB_ISNULL(session)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("AI DML session is null", K(ret));
+  } else if (OB_INVALID_ID != session->get_ai_column_backfill_column_id()
+             || upd_ctdef.trig_ctdef_.all_tm_points_.has_before_row()
+             || upd_ctdef.old_row_.empty()) {
+    // Keep the unconditional invalidation.
+  } else {
+    ObArray<uint64_t> rowkey_ids;
+    bool changed = false;
+    if (OB_FAIL(table_schema.get_rowkey_info().get_column_ids(rowkey_ids))) {
+      LOG_WARN("failed to get AI rowkey columns", K(ret));
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && !changed && i < rowkey_ids.count(); ++i) {
+      if (OB_FAIL(check_ai_input_changed(eval_ctx, upd_ctdef, rowkey_ids.at(i), changed))) {
+        LOG_WARN("failed to compare AI rowkey column", K(ret), K(i));
+      }
+    }
+    const ObIArray<uint64_t> &deps = ai_schema.get_dependency_column_ids();
+    for (int64_t i = 0; OB_SUCC(ret) && !changed && i < deps.count(); ++i) {
+      if (OB_FAIL(check_ai_input_changed(eval_ctx, upd_ctdef, deps.at(i), changed))) {
+        LOG_WARN("failed to compare AI dependency column", K(ret), K(i));
+      }
+    }
+    if (OB_SUCC(ret) && !changed) {
+      ObExpr *old_expr = NULL;
+      ObExpr *new_expr = NULL;
+      ObDatum *state = NULL;
+      ObDatum *spec = NULL;
+      ObDatum *request = NULL;
+      ObDatum *unused = NULL;
+      if (OB_FAIL(eval_ai_old_new_datums(eval_ctx, upd_ctdef, ai_schema.get_state_column_id(),
+                                         old_expr, new_expr, state, unused))) {
+        LOG_WARN("failed to read old AI state", K(ret));
+      } else if (OB_FAIL(eval_ai_old_new_datums(eval_ctx, upd_ctdef,
+                                                ai_schema.get_result_spec_column_id(),
+                                                old_expr, new_expr, spec, unused))) {
+        LOG_WARN("failed to read old AI result spec", K(ret));
+      } else if (OB_FAIL(eval_ai_old_new_datums(eval_ctx, upd_ctdef,
+                                                ai_schema.get_request_column_id(),
+                                                old_expr, new_expr, request, unused))) {
+        LOG_WARN("failed to read old AI request", K(ret));
+      } else if (!state->is_null() && !spec->is_null()
+                 && !request->is_null() && 16 == request->len_) {
+        const int64_t old_state = state->get_int();
+        keep = (static_cast<int64_t>(AI_COLUMN_VALUE_STATE_READY) == old_state
+                || static_cast<int64_t>(AI_COLUMN_VALUE_STATE_PENDING) == old_state)
+            && static_cast<uint64_t>(ai_schema.get_spec_version()) == spec->get_uint();
+      }
+    }
+  }
+  return ret;
+}
+
+// Publish the old value of column_id as the new value of this row.
+int keep_ai_old_datum(ObEvalCtx &eval_ctx,
+                      const ObDMLBaseCtDef &dml_ctdef,
+                      const uint64_t column_id)
+{
+  int ret = OB_SUCCESS;
+  ObExpr *old_expr = NULL;
+  ObExpr *new_expr = NULL;
+  ObDatum *old_datum = NULL;
+  ObDatum *new_datum = NULL;
+  if (OB_FAIL(eval_ai_old_new_datums(eval_ctx, dml_ctdef, column_id, old_expr, new_expr,
+                                     old_datum, new_datum))) {
+    LOG_WARN("failed to evaluate AI column to keep", K(ret), K(column_id));
+  } else if (old_expr != new_expr) {
+    new_expr->locate_datum_for_write(eval_ctx) = *old_datum;
+    new_expr->get_eval_info(eval_ctx).evaluated_ = true;
+  }
+  return ret;
+}
+
 int prepare_ai_column_row(ObTableModifyOp &op,
                           const ObDMLBaseCtDef &dml_ctdef,
                           const bool is_insert)
@@ -462,6 +619,27 @@ int prepare_ai_column_row(ObTableModifyOp &op,
         && ai_schema->get_column_id()
                != session->get_ai_column_backfill_column_id()) {
       affected = false;
+    }
+    if (OB_SUCC(ret) && affected && !is_insert) {
+      // The resolver assigns the derivation whenever a dependency is named in
+      // SET; whether this row really invalidates it depends on the values.
+      bool keep = false;
+      if (OB_FAIL(check_ai_derivation_kept(
+              op, static_cast<const ObUpdCtDef &>(dml_ctdef), *table_schema,
+              *ai_schema, keep))) {
+        LOG_WARN("failed to check AI dependency change", K(ret), K(i));
+      } else if (keep) {
+        const uint64_t kept_ids[] = {ai_schema->get_column_id(),
+                                     ai_schema->get_state_column_id(),
+                                     ai_schema->get_request_column_id(),
+                                     ai_schema->get_result_spec_column_id()};
+        for (int64_t k = 0; OB_SUCC(ret) && k < static_cast<int64_t>(ARRAYSIZEOF(kept_ids)); ++k) {
+          if (OB_FAIL(keep_ai_old_datum(op.get_eval_ctx(), dml_ctdef, kept_ids[k]))) {
+            LOG_WARN("failed to keep AI derivation", K(ret), K(i), K(k));
+          }
+        }
+        affected = false;
+      }
     }
     if (OB_SUCC(ret) && affected
         && OB_FAIL(affected_ai_columns.push_back(ai_schema))) {
@@ -569,6 +747,43 @@ int read_ai_request_hex(const ObDMLModifyRowNode &modify_row,
                  stored_row->cells()[stored_index], request_hex))) {
     LOG_WARN("failed to encode AI request StoredRow datum", K(ret),
              K(stored_index), K(request_column_id));
+  }
+  return ret;
+}
+
+// prepare_ai_column_row gives every invalidated derivation a fresh request id
+// and leaves a kept derivation with its old one, so an unchanged request id
+// means there is no stale task to drop and no new task to queue.
+int check_ai_request_renewed(const ObDMLModifyRowNode &modify_row,
+                             const ObAIColumnSchema &ai_schema,
+                             bool &renewed)
+{
+  int ret = OB_SUCCESS;
+  const ObDMLBaseCtDef *dml_ctdef = modify_row.dml_ctdef_;
+  ObExpr *old_expr = NULL;
+  ObDatum *old_datum = NULL;
+  char old_hex[33] = {'\0'};
+  char new_hex[33] = {'\0'};
+  renewed = true;
+  if (OB_ISNULL(dml_ctdef) || OB_ISNULL(modify_row.dml_op_)) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid AI DML row", K(ret), KP(dml_ctdef));
+  } else if (dml_ctdef->old_row_.empty()) {
+    // Nothing to compare with.
+  } else if (OB_FAIL(find_ai_row_expr(*dml_ctdef, dml_ctdef->old_row_,
+                                      ai_schema.get_request_column_id(), old_expr))) {
+    LOG_WARN("failed to find old AI request expression", K(ret));
+  } else if (OB_FAIL(old_expr->eval(modify_row.dml_op_->get_eval_ctx(), old_datum))) {
+    LOG_WARN("failed to evaluate old AI request", K(ret));
+  } else if (OB_ISNULL(old_datum) || old_datum->is_null() || 16 != old_datum->len_) {
+    // A derivation without a request id is always renewed.
+  } else if (OB_FAIL(ai_request_datum_to_hex(*old_datum, old_hex))) {
+    LOG_WARN("failed to encode old AI request", K(ret));
+  } else if (OB_FAIL(read_ai_request_hex(modify_row, ai_schema.get_request_column_id(),
+                                         new_hex))) {
+    LOG_WARN("failed to read new AI request", K(ret));
+  } else {
+    renewed = 0 != MEMCMP(old_hex, new_hex, 32);
   }
   return ret;
 }
@@ -2774,6 +2989,10 @@ int process_ai_column_row_impl(ObDMLModifyRowNode &modify_row,
       // The resolver marks an invalidated derivation by adding its otherwise
       // non-writable AI result column as an implicit assignment.
       affected = is_ai_column_assigned(upd_ctdef, ai_schema->get_column_id());
+      if (affected
+          && OB_FAIL(check_ai_request_renewed(modify_row, *ai_schema, affected))) {
+        LOG_WARN("failed to check AI request renewal", K(ret), K(i));
+      }
     }
     if (OB_SUCC(ret)
         && OB_INVALID_ID != session->get_ai_column_backfill_column_id()
