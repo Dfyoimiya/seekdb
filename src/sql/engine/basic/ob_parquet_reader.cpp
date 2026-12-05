@@ -1188,7 +1188,9 @@ int ObParquetReader::Impl::load_row_group()
     ret = OB_ITER_END;
   } else {
     const RowGroupMeta &group = meta_.row_groups_[row_group_idx_];
-    for (size_t i = 0; OB_SUCC(ret) && i < columns_.size(); ++i) {
+    // A row group without rows (e.g. a file written from an empty table) has
+    // empty column chunks whose page offsets may be unset; there is nothing to decode.
+    for (size_t i = 0; OB_SUCC(ret) && group.num_rows_ > 0 && i < columns_.size(); ++i) {
       if (!projected_columns_[i]) {
         // The row group cursor is driven by metadata; no bytes from this column
         // chunk are read when the column is not referenced by the SQL plan.
