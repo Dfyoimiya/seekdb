@@ -90,6 +90,7 @@ int ObVariableSetExecutor::execute(ObExecContext &ctx, ObVariableSetStmt &stmt)
       ObPhysicalPlanCtx phy_plan_ctx(ctx.get_allocator());
       ObExprCtx expr_ctx;
       ObValidatePasswordCtx password_ctx;
+      bool password_ctx_initialized = false;
       phy_plan_ctx.set_phy_plan(&phy_plan);
       phy_plan_ctx.set_last_insert_id_session(session->get_local_last_insert_id());
       const int64_t cur_time = plan_ctx->has_cur_time() ?
@@ -103,7 +104,6 @@ int ObVariableSetExecutor::execute(ObExecContext &ctx, ObVariableSetStmt &stmt)
       if (OB_ISNULL(expr_ctx.exec_ctx_)) {
         ret = OB_ERR_UNEXPECTED;
         LOG_ERROR("expr_ctx.exec_ctx_ is NULL", K(ret));
-      } else if (OB_FAIL(password_ctx.init())) {
       } else {
         expr_ctx.exec_ctx_->set_sql_proxy(sql_proxy);
       }
@@ -191,9 +191,15 @@ int ObVariableSetExecutor::execute(ObExecContext &ctx, ObVariableSetStmt &stmt)
                          || node.variable_name_ == OB_SV_VALIDATE_PASSWORD_MIXED_CASE_COUNT
                          || node.variable_name_ == OB_SV_VALIDATE_PASSWORD_NUMBER_COUNT
                          || node.variable_name_ == OB_SV_VALIDATE_PASSWORD_SPECIAL_CHAR_COUNT) {
-                if (OB_FAIL(process_validate_password_hook(password_ctx,
-                                                           node.variable_name_,
-                                                           value_obj))) {
+                // Ordinary SETs do not need the global password configuration.
+                // Preserve one context across all password assignments in this statement.
+                if (!password_ctx_initialized && OB_FAIL(password_ctx.init())) {
+                } else {
+                  password_ctx_initialized = true;
+                  if (OB_FAIL(process_validate_password_hook(password_ctx,
+                                                             node.variable_name_,
+                                                             value_obj))) {
+                  }
                 }
               } else {}
 
@@ -268,7 +274,7 @@ int ObVariableSetExecutor::execute(ObExecContext &ctx, ObVariableSetStmt &stmt)
           }
         }
       }
-      if (OB_SUCC(ret)) {
+      if (OB_SUCC(ret) && password_ctx_initialized) {
         if (OB_FAIL(cascade_set_validate_password(ctx, stmt, *expr_ctx.calc_buf_,
                                                   *sql_proxy, password_ctx))) {
         }
