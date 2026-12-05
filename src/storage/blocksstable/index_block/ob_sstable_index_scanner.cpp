@@ -292,7 +292,12 @@ int ObSSTableIndexBlockLevelScanner::advance_to(const ObDatumRowkey &rowkey, con
   }
 #endif
   bool prefetched = false;
-  if (FAILEDx(last_prefetch_key_.compare(rowkey, *datum_utils_, cmp_ret))) {
+  // last_prefetch_key_ is an index endkey, which carries the multi-version columns after the rowkey,
+  // while the advance key is a schema rowkey. Compare on the rowkey columns only (as the right border
+  // check in get_next_row() does): with the datum count taken into account, an endkey whose rowkey equals
+  // the advance key would look larger, and an exclusive advance to exactly the last prefetched endkey
+  // would search the prefetched blocks for a key that none of them contains.
+  if (FAILEDx(last_prefetch_key_.compare(rowkey, *datum_utils_, cmp_ret, false/*compare_datum_cnt*/))) {
   } else if (cmp_ret > 0 || (cmp_ret == 0 && inclusive)) {
     prefetched = true;
     // advance to key is in block already prefetched
