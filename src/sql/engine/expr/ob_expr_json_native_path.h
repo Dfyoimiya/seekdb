@@ -53,6 +53,34 @@ private:
   std::vector<std::optional<Entry>> entries_;
 };
 
+// Per-execution memo of a parsed constant JSON argument (e.g. the candidate of
+// JSON_CONTAINS(col, '"group:x"')), so it is parsed once per execution instead of
+// once per row. Keyed by argument index and the exact input (bytes, text/binary,
+// depth limit), so a hit always returns what parsing the same input would return.
+// It caches parsed arguments only, never expression results.
+class JsonQueryCache
+{
+public:
+  static const uint16_t MAX_ARGS = 2;
+  const common::json::Query *find(uint16_t arg_idx, const common::ObString &doc,
+                                  bool is_text, uint32_t max_depth) const;
+  const common::json::Query *add(uint16_t arg_idx, const common::ObString &doc,
+                                 bool is_text, uint32_t max_depth,
+                                 rust::Box<common::json::Query> &&query);
+private:
+  struct Entry
+  {
+    Entry(std::string &&doc, bool is_text, uint32_t max_depth,
+          rust::Box<common::json::Query> &&query)
+      : doc_(std::move(doc)), is_text_(is_text), max_depth_(max_depth), query_(std::move(query)) {}
+    std::string doc_;
+    bool is_text_;
+    uint32_t max_depth_;
+    rust::Box<common::json::Query> query_;
+  };
+  std::optional<Entry> entries_[MAX_ARGS];
+};
+
 int query_native_json_path(const common::ObString &data,
                            common::ObJsonInType input_type,
                            const common::json::Path &path,
@@ -67,6 +95,17 @@ int get_native_json_query(const ObExpr &expr,
                           std::optional<rust::Box<common::json::Query>> &query,
                           bool &is_null,
                           bool *is_cover_by_error = nullptr);
+// Same contract as get_native_json_query(), but when args_[index] is constant for the
+// whole execution the parsed query is memoized in the expr's runtime ctx (see
+// JsonQueryCache). On success and !is_null, `query` points either into `local` or
+// into the cache; it stays valid until the execution ends.
+int get_native_json_query_cached(const ObExpr &expr,
+                                 ObEvalCtx &ctx,
+                                 MultimodeAlloctor &allocator,
+                                 uint16_t index,
+                                 std::optional<rust::Box<common::json::Query>> &local,
+                                 const common::json::Query *&query,
+                                 bool &is_null);
 int get_native_json_path(const ObExpr &expr,
                          ObEvalCtx &ctx,
                          MultimodeAlloctor &allocator,
