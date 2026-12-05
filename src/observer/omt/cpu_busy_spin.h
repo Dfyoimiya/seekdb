@@ -38,7 +38,8 @@ public:
   CpuBusySpin &operator=(const CpuBusySpin &) = delete;
 
   // Called by the runtime timer, never by request workers. Returns POSIX errno.
-  int update(uint64_t requests, int threads, int64_t min_requests, int64_t idle_us);
+  int update(uint64_t requests, uint64_t user_sessions, int threads,
+             int64_t min_requests, int64_t min_sessions, int64_t idle_us);
   // Idempotent and permanent. May race with update(); joins before returning.
   void stop();
 

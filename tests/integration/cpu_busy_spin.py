@@ -46,20 +46,22 @@ def spin_cpu(pid, seconds=1):
 
 
 @contextmanager
-def traffic(dsn):
+def traffic(dsn, clients=8):
     stop = threading.Event()
+    completed = [0] * clients
 
-    def client():
+    def client(index):
         with pymysql.connect(**dsn) as connection:
             with connection.cursor() as cursor:
                 while not stop.is_set():
                     cursor.execute('SELECT 1')
                     assert cursor.fetchone() == (1,)
+                    completed[index] += 1
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        jobs = [pool.submit(client) for _ in range(8)]
+    with ThreadPoolExecutor(max_workers=clients) as pool:
+        jobs = [pool.submit(client, index) for index in range(clients)]
         try:
-            yield
+            yield completed
         finally:
             stop.set()
             for job in jobs:
@@ -111,9 +113,34 @@ def main():
                                 raise AssertionError(f'accepted invalid thread count {invalid}')
                         configure('_cpu_busy_spin_threads', -1)
                         configure('_cpu_busy_spin_min_requests', 100)
-                        configure('_cpu_busy_spin_idle_time', '300ms')
+                        configure('_cpu_busy_spin_min_sessions', 4)
+                        configure('_cpu_busy_spin_idle_time', '100ms')
                         time.sleep(0.5)
                         assert not spin_threads(process.pid), 'idle startup created spin threads'
+                        # A busy serial client plus this control connection is
+                        # below the session threshold despite high request rate.
+                        with traffic(dsn, clients=1) as completed:
+                            eventually('serial client produces requests', lambda: completed[0] >= 200)
+                            count_before, started = completed[0], time.monotonic()
+                            time.sleep(1)
+                            measurements['low_session_qps'] = (completed[0] - count_before) / (
+                                time.monotonic() - started)
+                            assert measurements['low_session_qps'] > 100, measurements
+                            assert not spin_threads(process.pid), 'serial traffic activated spinning'
+
+                            configure('_cpu_busy_spin_min_sessions', 0)
+                            eventually('zero session threshold restores rate-only activation',
+                                       lambda: len(spin_threads(process.pid)) == 2 * len(cpus))
+                            eventually('rate-only activation consumes CPU',
+                                       lambda: spin_cpu(process.pid, 0.4) > 0.2)
+                            configure('_cpu_busy_spin_min_sessions', 4)
+                            eventually('low sessions stop deadline renewal',
+                                       lambda: spin_cpu(process.pid, 0.3) < 0.1)
+                            measurements['low_session_cpu_cores'] = spin_cpu(process.pid)
+                            assert measurements['low_session_cpu_cores'] < 0.1, measurements
+                            configure('_cpu_busy_spin_threads', 0)
+                            eventually('reset serial probe workers', lambda: not spin_threads(process.pid))
+                        configure('_cpu_busy_spin_threads', -1)
                         with traffic(dsn):
                             eventually('automatic affinity-aware thread count',
                                        lambda: len(spin_threads(process.pid)) == 2 * len(cpus))
@@ -121,13 +148,29 @@ def main():
                             assert measurements['active_cpu_cores'] > 0.2, measurements
                             configure('_cpu_busy_spin_threads', 1)
                             eventually('dynamic resize', lambda: len(spin_threads(process.pid)) == 1)
-                        time.sleep(0.8)
+                        time.sleep(0.5)
                         measurements['idle_cpu_cores'] = spin_cpu(process.pid)
                         assert measurements['idle_cpu_cores'] < 0.1, measurements
+                        with traffic(dsn, clients=1) as completed:
+                            # Disconnect accounting is asynchronous. Allow the
+                            # old concurrent sessions to retire before checking
+                            # that sustained serial traffic cannot renew spinning.
+                            def serial_has_stopped_spinning():
+                                count_before, started = completed[0], time.monotonic()
+                                measurements['post_concurrency_serial_cpu_cores'] = spin_cpu(process.pid)
+                                measurements['post_concurrency_serial_qps'] = (completed[0] - count_before) / (
+                                    time.monotonic() - started)
+                                return (measurements['post_concurrency_serial_cpu_cores'] < 0.1
+                                        and measurements['post_concurrency_serial_qps'] > 100)
+
+                            eventually('retired sessions cease renewing spinning',
+                                       serial_has_stopped_spinning)
                         with traffic(dsn):
                             eventually('traffic reactivates spinning', lambda: spin_cpu(process.pid, 0.4) > 0.2)
+                            disable_started = time.monotonic()
                             configure('_cpu_busy_spin_threads', 0)
-                            eventually('disable reclaims threads', lambda: not spin_threads(process.pid))
+                            eventually('disable reclaims threads', lambda: not spin_threads(process.pid), 2)
+                            measurements['disable_reclaim_seconds'] = time.monotonic() - disable_started
                             time.sleep(0.5)
                             assert not spin_threads(process.pid), 'disabled service recreated threads'
                         configure('_cpu_busy_spin_threads', 2)

@@ -668,9 +668,13 @@ int ObServerRuntime::timeup()
   if (!has_stopped() && OB_SUCC(try_rdlock())) {
     // it may fail during drop runtime, try next time.
     if (!has_stopped()) {
+      const int spin_threads = config::_cpu_busy_spin_threads();
+      const int64_t min_spin_sessions = config::_cpu_busy_spin_min_sessions();
+      const uint64_t user_sessions = spin_threads != 0 && min_spin_sessions > 0
+          ? OBSERVER.get_conn_res_mgr().get_current_user_connections() : 0;
       const int spin_error = cpu_busy_spin_.update(ATOMIC_LOAD(&recv_mysql_cnt_),
-          config::_cpu_busy_spin_threads(), config::_cpu_busy_spin_min_requests(),
-          config::_cpu_busy_spin_idle_time());
+          user_sessions, spin_threads, config::_cpu_busy_spin_min_requests(),
+          min_spin_sessions, config::_cpu_busy_spin_idle_time());
       if (spin_error != 0) {
         LOG_WARN("failed to start CPU busy-spin workers; retry in five seconds", K(spin_error));
       }

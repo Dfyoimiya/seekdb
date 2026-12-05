@@ -107,6 +107,12 @@ void ObConnectResourceMgr::release_server_conn_resource()
   }
 }
 
+uint64_t ObConnectResourceMgr::get_current_user_connections()
+{
+  ObLatchRGuard rd_guard(server_res_.rwlock_, ObLatchIds::DEFAULT_MUTEX);
+  return rd_guard.get_ret() == OB_SUCCESS ? server_res_.cur_connections_ : 0;
+}
+
 // get user resource from hash map, insert if not exist.
 int ObConnectResourceMgr::get_or_insert_user_resource(const uint64_t user_id,
       const uint64_t max_user_connections,

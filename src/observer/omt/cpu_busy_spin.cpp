@@ -51,10 +51,18 @@ void *CpuBusySpin::run(void *arg)
          && !self.stopped_.load(std::memory_order_relaxed)) {
     if (now_us() < self.busy_until_us_.load(std::memory_order_relaxed)) {
       // Stay runnable without locks, allocator traffic, I/O or sched_yield.
-      // Batch clock/stop checks; the compiler barrier keeps the loop present
-      // even with LTO. Each batch is bounded, so shutdown remains responsive.
-      for (int i = 0; i < 65536; ++i) {
+      // A processor spin hint keeps this thread runnable while reducing
+      // competition for execution resources with useful SMT siblings. It is
+      // not a scheduler yield. Keep batches short because hint latency varies
+      // across processors; deadline and shutdown checks must stay responsive.
+      for (int i = 0; i < 4096; ++i) {
+#if defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#else
         __asm__ __volatile__("" ::: "memory");
+#endif
       }
     } else {
       const struct timespec delay = {0, 10 * 1000 * 1000};
@@ -99,7 +107,8 @@ int CpuBusySpin::create_workers(int count)
 }
 #endif
 
-int CpuBusySpin::update(uint64_t requests, int threads, int64_t min_requests, int64_t idle_us)
+int CpuBusySpin::update(uint64_t requests, uint64_t user_sessions, int threads,
+                        int64_t min_requests, int64_t min_sessions, int64_t idle_us)
 {
   int error = 0;
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -111,6 +120,7 @@ int CpuBusySpin::update(uint64_t requests, int threads, int64_t min_requests, in
   const int64_t elapsed = now - last_sample_us_;
   const uint64_t received = requests >= last_requests_ ? requests - last_requests_ : 0;
   const bool high = last_sample_us_ != 0 && elapsed > 0
+      && (min_sessions == 0 || user_sessions >= static_cast<uint64_t>(min_sessions))
       && static_cast<double>(received) * 1000000.0 >= static_cast<double>(min_requests) * elapsed;
   last_sample_us_ = now;
   last_requests_ = requests;
@@ -140,8 +150,10 @@ int CpuBusySpin::update(uint64_t requests, int threads, int64_t min_requests, in
   }
 #else
   (void)requests;
+  (void)user_sessions;
   (void)threads;
   (void)min_requests;
+  (void)min_sessions;
   (void)idle_us;
 #endif
   return error;

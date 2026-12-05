@@ -180,6 +180,14 @@
   edit_level: DYNAMIC_EFFECTIVE
   description: "Minimum MySQL requests per second in two consecutive runtime timer samples to activate/refresh CPU busy spinning. Includes authentication; excludes lock retries."
 
+- name: _cpu_busy_spin_min_sessions
+  type: INT
+  default: "4"
+  range: "[0,1000000]"
+  section: OBSERVER
+  edit_level: DYNAMIC_EFFECTIVE
+  description: "Minimum logged-in user sessions holding server connection resources to activate/refresh CPU busy spinning; the request-rate threshold must also be met. Includes idle user sessions but excludes internal SQL sessions. Disconnect accounting may be delayed. 0 disables this session filter."
+
 - name: _cpu_busy_spin_idle_time
   type: TIME
   default: "1s"
