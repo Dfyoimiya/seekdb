@@ -97,6 +97,16 @@ public:
                        common::ObArray<ObString> &contents,
                        common::ObIJsonBase *&config,
                        common::ObIJsonBase *&body) = 0;
+  // Builds a request from normalized AI_EMBED inputs (see
+  // ObAIFuncUtils::normalize_embed_input): a JSON string is a text input and a
+  // JSON object is a typed input such as {"type":"image_uri","image_uri":"..."}.
+  // The default serves text-only wire formats: it sends typed text as plain
+  // text and rejects every other typed input.
+  virtual int get_typed_body(common::ObIAllocator &allocator,
+                             common::ObString &model,
+                             const common::ObIArray<common::ObIJsonBase *> &inputs,
+                             common::ObIJsonBase *&config,
+                             common::ObIJsonBase *&body);
 private:
   DISALLOW_COPY_AND_ASSIGN(ObAIFuncIEmbed);
 };

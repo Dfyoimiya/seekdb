@@ -66,15 +66,18 @@ static const char *AI_TASK_GMT_MODIFIED = "gmt_modified";
 struct ObAIWorkerTaskResult
 {
   ObAIWorkerTaskResult()
-      : column_id_(OB_INVALID_ID), stale_(false), schema_(NULL), retry_count_(0), eval_ret_(OB_SUCCESS), result_hex_()
+      : column_id_(OB_INVALID_ID), stale_(false), schema_(NULL), retry_count_(0), eval_ret_(OB_SUCCESS),
+        result_is_null_(false), result_hex_()
   {}
   uint64_t column_id_;
   bool stale_;
   const schema::ObAIColumnSchema *schema_;
   int64_t retry_count_;
   int eval_ret_;
+  // The expression succeeded with SQL NULL, e.g. AI_EMBED on a missing input.
+  bool result_is_null_;
   ObString result_hex_;
-  TO_STRING_KV(KP_(schema), K_(retry_count), K_(eval_ret),
+  TO_STRING_KV(KP_(schema), K_(retry_count), K_(eval_ret), K_(result_is_null),
                "result_hex_length", result_hex_.length());
 };
 
@@ -454,6 +457,7 @@ int evaluate_ai_task(observer::ObInnerSQLConnection &conn,
   int ret = OB_SUCCESS;
   ObSqlString sql;
   stale = false;
+  task.result_is_null_ = false;
   if (OB_ISNULL(task.schema_)) {
     ret = OB_INVALID_ARGUMENT;
   }
@@ -547,7 +551,14 @@ int evaluate_ai_task(observer::ObInnerSQLConnection &conn,
     } else {
       ObString result_hex;
       if (OB_FAIL(result->get_varchar("__ai_result", result_hex))) {
-        LOG_WARN("failed to read AI result", K(ret));
+        if (OB_ERR_NULL_VALUE == ret) {
+          // A NULL result is final: the expression made no model call, so
+          // there is nothing to retry. Publish NULL as a ready value.
+          ret = OB_SUCCESS;
+          task.result_is_null_ = true;
+        } else {
+          LOG_WARN("failed to read AI result", K(ret));
+        }
       } else if (!is_ai_hex_value(result_hex)) {
         ret = OB_ERR_UNEXPECTED;
         LOG_WARN("AI result is not valid hex", K(ret), K(result_hex.length()));
@@ -758,12 +769,12 @@ int update_ai_results(observer::ObInnerSQLConnection &conn,
     } else if (OB_FAIL(append_ai_identifier(
                    update_sql, result_column->get_column_name_str()))) {
       LOG_WARN("failed to append AI result column", K(ret));
-    } else if (OB_SUCCESS == task.eval_ret_
+    } else if (OB_SUCCESS == task.eval_ret_ && !task.result_is_null_
                && OB_FAIL(update_sql.append_fmt(
                       " = CONVERT(X'%.*s' USING utf8mb4), ",
                       task.result_hex_.length(), task.result_hex_.ptr()))) {
       LOG_WARN("failed to append AI result value", K(ret));
-    } else if (OB_SUCCESS != task.eval_ret_
+    } else if ((OB_SUCCESS != task.eval_ret_ || task.result_is_null_)
                && OB_FAIL(update_sql.append(" = NULL, "))) {
       LOG_WARN("failed to append terminal AI null result", K(ret));
     } else if (OB_FAIL(append_ai_identifier(

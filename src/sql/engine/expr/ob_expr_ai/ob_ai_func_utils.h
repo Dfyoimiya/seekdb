@@ -63,10 +63,17 @@ public:
                            common::ObString &api_key,
                            common::ObArray<ObString> &headers) override;
     virtual int get_body(common::ObIAllocator &allocator,
-                         common::ObString &model, 
+                         common::ObString &model,
                          common::ObArray<ObString> &contents,
                          common::ObIJsonBase *&config,
                          common::ObIJsonBase *&body) override;
+    // OpenAI-compatible gateways take a mixed "input" array: plain strings
+    // and typed objects are forwarded unchanged, extra members included.
+    virtual int get_typed_body(common::ObIAllocator &allocator,
+                               common::ObString &model,
+                               const common::ObIArray<common::ObIJsonBase *> &inputs,
+                               common::ObIJsonBase *&config,
+                               common::ObIJsonBase *&body) override;
     virtual int parse_output(common::ObIAllocator &allocator,
                              common::ObIJsonBase *http_response,
                              common::ObIJsonBase *&result) override;
@@ -349,6 +356,19 @@ public:
   static int get_ai_func_info(ObIAllocator &allocator, const ObString &model_id,
                               share::schema::ObSchemaGetterGuard &guard, ObAIFuncExprInfo *&info);
   static int get_ai_func_info(ObIAllocator &allocator, const ObString &model_id, ObAIFuncExprInfo *&info);
+  // Normalizes one non-NULL AI_EMBED input. A SQL string, or a JSON string,
+  // is a text input and becomes a JSON string. A JSON object
+  // {"type": T, T: value, ...} is a typed input and is kept unchanged, so
+  // members such as "image_revision" reach the provider. An empty text, JSON
+  // null, or a typed object whose value is absent, null or empty is a missing
+  // input: input is set to nullptr and AI_EMBED must return NULL without
+  // calling the model.
+  static int normalize_embed_input(ObIAllocator &allocator,
+                                   const ObString &content,
+                                   const bool is_json,
+                                   ObIJsonBase *&input);
+  // Reads the "type" member of a typed input and the value it names.
+  static int get_typed_embed_input(ObIJsonBase *input, ObString &type, ObIJsonBase *&value);
 private:
   DISALLOW_COPY_AND_ASSIGN(ObAIFuncUtils);
 };
@@ -370,6 +390,10 @@ public:
    int call_dense_embedding(ObString &content, ObIJsonBase *&config, ObString &result);
    int call_dense_embedding_vector(ObArray<ObString> &contents, ObIJsonBase *&config, ObArray<ObString> &results);
    int call_dense_embedding_vector_v2(ObArray<ObString> &contents, ObIJsonBase *&config, ObArray<ObString> &results);
+   // One request for inputs normalized by ObAIFuncUtils::normalize_embed_input.
+   int call_dense_embedding_inputs(const ObIArray<ObIJsonBase *> &inputs,
+                                   ObIJsonBase *&config,
+                                   ObArray<ObString> &results);
    // rerank
    int call_rerank(ObString &query, ObIJsonBase *contents, ObIJsonBase *&results);
  private:
@@ -377,6 +401,16 @@ public:
    bool is_dense_embedding_type() {return info_.type_ == share::EndpointType::DENSE_EMBEDDING;}
    bool is_rerank_type() {return info_.type_ == share::EndpointType::RERANK;}
    const ObString get_request_model_name();
+   int prepare_dense_embedding(ObIJsonBase *config,
+                               int64_t &dimension,
+                               ObAIFuncIEmbed *&embed_provider,
+                               ObArray<ObString> &headers);
+   int send_dense_embedding(ObAIFuncIEmbed &embed_provider,
+                            ObArray<ObString> &headers,
+                            ObIJsonBase *body,
+                            const int64_t input_count,
+                            const int64_t dimension,
+                            ObArray<ObString> &results);
    ObIAllocator *allocator_;
    const ObAIFuncExprInfo &info_;
    const share::ObAiModelEndpointInfo &endpoint_info_;
