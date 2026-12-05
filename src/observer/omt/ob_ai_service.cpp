@@ -1132,6 +1132,14 @@ static int64_t g_ai_backfill_resume_retry_ts = 0;
 static int64_t g_ai_backfill_resume_failures = 0;
 static const int64_t AI_BACKFILL_RESUME_RETRY_US = 1000 * 1000;
 static const int64_t AI_BACKFILL_RESUME_MAX_FAILURES = 60;
+// One backfill statement (and its transaction) may not hold a worker longer.
+static const int64_t AI_BACKFILL_RESUME_TIMEOUT_US = 30 * 1000 * 1000;
+// Tables whose last attempt failed; only these are retried.  The state is only
+// touched by the thread that owns g_ai_backfill_resume_running.
+static const int64_t AI_BACKFILL_RESUME_MAX_RETRY_TABLES = 256;
+static bool g_ai_backfill_resume_listed = false;
+static int64_t g_ai_backfill_resume_retry_count = 0;
+static uint64_t g_ai_backfill_resume_retry_tables[AI_BACKFILL_RESUME_MAX_RETRY_TABLES];
 
 // The column assigned to itself, chosen as enumerate_ai_column_rows() does.
 const schema::ObColumnSchemaV2 *get_ai_backfill_trigger_column(
@@ -1191,6 +1199,7 @@ int resume_ai_column_backfill(observer::ObInnerSQLConnection &conn,
   } else if (OB_FAIL(sql.append(" IS NULL OR "))) {
   } else if (OB_FAIL(append_ai_identifier(sql, spec_column->get_column_name_str()))) {
   } else if (OB_FAIL(sql.append_fmt(" < %ld", ai_schema.get_spec_version()))) {
+  } else if (FALSE_IT(conn.set_user_timeout(AI_BACKFILL_RESUME_TIMEOUT_US))) {
   } else if (OB_FAIL(conn.start_transaction())) {
     LOG_WARN("failed to start AI backfill resume transaction", K(ret));
   } else {
@@ -1206,7 +1215,64 @@ int resume_ai_column_backfill(observer::ObInnerSQLConnection &conn,
   return ret;
 }
 
-int resume_interrupted_ai_backfills(int64_t &affected_rows)
+// Resume the backfills of one table.  A dropped, recycled or non-base table
+// needs none and counts as done; a schema that cannot be read now is reported
+// and the table is retried.
+int resume_ai_table_backfills(observer::ObInnerSQLConnection &conn,
+                              schema::ObSchemaGetterGuard &schema_guard,
+                              const share::ObThreadPool &pool,
+                              const uint64_t table_id,
+                              int64_t &affected_rows)
+{
+  int ret = OB_SUCCESS;
+  const schema::ObTableSchema *table_schema = NULL;
+  const schema::ObDatabaseSchema *database_schema = NULL;
+  if (OB_FAIL(schema_guard.get_table_schema(table_id, table_schema))) {
+    LOG_WARN("failed to get AI column table for backfill resume", K(ret), K(table_id));
+  } else if (OB_ISNULL(table_schema)) {
+    LOG_WARN("AI column table has no schema, backfill resume skipped", K(table_id));
+  } else if (!table_schema->is_user_table() || table_schema->is_index_table()
+             || table_schema->is_in_recyclebin()
+             || table_schema->get_ai_column_schema_count() <= 0) {
+    LOG_INFO("AI column table needs no backfill resume", K(table_id),
+             "user_table", table_schema->is_user_table(),
+             "in_recyclebin", table_schema->is_in_recyclebin(),
+             "ai_columns", table_schema->get_ai_column_schema_count());
+  } else if (OB_FAIL(schema_guard.get_database_schema(
+                 table_schema->get_database_id(), database_schema))) {
+    LOG_WARN("failed to get AI column database for backfill resume", K(ret), K(table_id));
+  } else if (OB_ISNULL(database_schema)) {
+    LOG_WARN("AI column table has no database schema, backfill resume skipped", K(table_id));
+  } else if (OB_FAIL(conn.get_session().set_default_database(
+                 database_schema->get_database_name_str()))) {
+    LOG_WARN("failed to set AI backfill resume database", K(ret), K(table_id));
+  } else {
+    int first_ret = OB_SUCCESS;
+    for (int64_t j = 0; !pool.has_set_stop()
+            && j < table_schema->get_ai_column_schema_count(); ++j) {
+      const schema::ObAIColumnSchema *ai_schema = table_schema->get_ai_column_schema_by_idx(j);
+      int64_t rows = 0;
+      int tmp_ret = OB_SUCCESS;
+      if (OB_ISNULL(ai_schema)) {
+      } else if (OB_SUCCESS != (tmp_ret = resume_ai_column_backfill(
+                                    conn, *database_schema, *table_schema, *ai_schema, rows))) {
+        first_ret = OB_SUCCESS == first_ret ? tmp_ret : first_ret;
+      } else if (rows > 0) {
+        affected_rows += rows;
+        LOG_INFO("AI worker resumed an interrupted AI column backfill", K(table_id),
+                 "column_id", ai_schema->get_column_id(),
+                 "spec_version", ai_schema->get_spec_version(), K(rows));
+      }
+    }
+    ret = (OB_SUCCESS == first_ret && pool.has_set_stop()) ? OB_IN_STOP_STATE : first_ret;
+  }
+  return ret;
+}
+
+// The first attempt visits every table listed in __all_ai_column; a retry
+// visits only the tables whose previous attempt failed.  Stops early when the
+// pool stops.
+int resume_interrupted_ai_backfills(const share::ObThreadPool &pool, int64_t &affected_rows)
 {
   int ret = OB_SUCCESS;
   int first_ret = OB_SUCCESS;
@@ -1214,6 +1280,7 @@ int resume_interrupted_ai_backfills(int64_t &affected_rows)
   observer::ObInnerSQLConnection *conn = NULL;
   schema::ObSchemaGetterGuard schema_guard;
   ObSEArray<uint64_t, 16> table_ids;
+  ObSEArray<uint64_t, 16> failed_ids;
   ObSqlString sql;
   affected_rows = 0;
   if (OB_ISNULL(GCTX.schema_service_)) {
@@ -1225,12 +1292,20 @@ int resume_interrupted_ai_backfills(int64_t &affected_rows)
                                   conn_guard.get_ptr()))) {
     ret = OB_ERR_UNEXPECTED;
   } else if (FALSE_IT(conn->get_session().set_ai_column_internal_dml(false))) {
+  } else if (g_ai_backfill_resume_listed) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < g_ai_backfill_resume_retry_count; ++i) {
+      if (OB_FAIL(table_ids.push_back(g_ai_backfill_resume_retry_tables[i]))) {
+        LOG_WARN("failed to collect AI backfill retry table", K(ret));
+      }
+    }
   } else if (OB_FAIL(sql.assign_fmt("SELECT DISTINCT table_id FROM oceanbase.%s",
                                     OB_ALL_AI_COLUMN_TNAME))) {
   } else {
     ObISQLClient::ReadResult rows;
     sqlclient::ObMySQLResult *result = NULL;
     conn->get_session().set_table_name_hidden(false);
+    // Like the task probe: an unreadable tablet must not hold the worker.
+    conn->set_user_timeout(AI_WORKER_METADATA_QUERY_TIMEOUT_US);
     if (OB_FAIL(conn->execute_read(sql.string(), rows))) {
       LOG_WARN("failed to list AI column tables", K(ret), K(sql));
     } else if (OB_ISNULL(result = rows.get_result())) {
@@ -1252,38 +1327,31 @@ int resume_interrupted_ai_backfills(int64_t &affected_rows)
                  get_runtime_schema_guard_with_version_in_inner_table(schema_guard))) {
     LOG_WARN("failed to get schema for AI backfill resume", K(ret));
   }
-  for (int64_t i = 0; OB_SUCC(ret) && i < table_ids.count(); ++i) {
-    const schema::ObTableSchema *table_schema = NULL;
-    const schema::ObDatabaseSchema *database_schema = NULL;
-    int tmp_ret = OB_SUCCESS;
-    if (OB_SUCCESS != (tmp_ret = schema_guard.get_table_schema(table_ids.at(i), table_schema))
-        || OB_ISNULL(table_schema) || !table_schema->is_user_table()
-        || table_schema->is_index_table()
-        || table_schema->get_ai_column_schema_count() <= 0) {
-      // dropped or not a base table: nothing to resume
-    } else if (OB_SUCCESS != (tmp_ret = schema_guard.get_database_schema(
-                                  table_schema->get_database_id(), database_schema))
-               || OB_ISNULL(database_schema)) {
-    } else if (OB_SUCCESS != (tmp_ret = conn->get_session().set_default_database(
-                                  database_schema->get_database_name_str()))) {
-    } else {
-      for (int64_t j = 0; j < table_schema->get_ai_column_schema_count(); ++j) {
-        const schema::ObAIColumnSchema *ai_schema = table_schema->get_ai_column_schema_by_idx(j);
-        int64_t rows = 0;
-        if (OB_ISNULL(ai_schema)) {
-        } else if (OB_SUCCESS != (tmp_ret = resume_ai_column_backfill(
-                                      *conn, *database_schema, *table_schema, *ai_schema, rows))) {
-          first_ret = OB_SUCCESS == first_ret ? tmp_ret : first_ret;
-        } else if (rows > 0) {
-          affected_rows += rows;
-          LOG_INFO("AI worker resumed an interrupted AI column backfill",
-                   "table_id", table_ids.at(i), "column_id", ai_schema->get_column_id(),
-                   "spec_version", ai_schema->get_spec_version(), K(rows));
-        }
+  for (int64_t i = 0; OB_SUCC(ret) && !pool.has_set_stop() && i < table_ids.count(); ++i) {
+    const int tmp_ret = resume_ai_table_backfills(
+        *conn, schema_guard, pool, table_ids.at(i), affected_rows);
+    if (OB_SUCCESS != tmp_ret) {
+      first_ret = OB_SUCCESS == first_ret ? tmp_ret : first_ret;
+      if (OB_FAIL(failed_ids.push_back(table_ids.at(i)))) {
+        LOG_WARN("failed to remember AI backfill retry table", K(ret));
       }
     }
   }
-  return OB_SUCC(ret) ? first_ret : ret;
+  if (OB_SUCC(ret) && pool.has_set_stop()) {
+    ret = OB_IN_STOP_STATE;
+  } else if (OB_SUCC(ret)) {
+    if (failed_ids.count() <= AI_BACKFILL_RESUME_MAX_RETRY_TABLES) {
+      for (int64_t i = 0; i < failed_ids.count(); ++i) {
+        g_ai_backfill_resume_retry_tables[i] = failed_ids.at(i);
+      }
+      g_ai_backfill_resume_retry_count = failed_ids.count();
+      g_ai_backfill_resume_listed = true;
+    } else {
+      g_ai_backfill_resume_listed = false;  // too many to remember: list again
+    }
+    ret = first_ret;
+  }
+  return ret;
 }
 
 } // namespace
@@ -1434,21 +1502,29 @@ int ObAiService::process_one_round_(bool &did_work, int64_t &next_wait_us)
     }
   } else if (!ATOMIC_LOAD(&g_ai_backfill_resume_done)
              && 0 < GCTX.start_service_time_
+             && !has_set_stop()
              && ObTimeUtility::current_time() >= ATOMIC_LOAD(&g_ai_backfill_resume_retry_ts)
              && ATOMIC_BCAS(&g_ai_backfill_resume_running, false, true)) {
     // One thread, once per process; the other threads keep processing tasks.
     int64_t affected_rows = 0;
-    const int tmp_ret = resume_interrupted_ai_backfills(affected_rows);
-    if (OB_SUCCESS == tmp_ret
-        || ++g_ai_backfill_resume_failures >= AI_BACKFILL_RESUME_MAX_FAILURES) {
-      LOG_INFO("AI worker checked interrupted AI column backfills", K(tmp_ret),
+    const int tmp_ret = resume_interrupted_ai_backfills(*this, affected_rows);
+    if (OB_SUCCESS == tmp_ret) {
+      LOG_INFO("AI worker checked interrupted AI column backfills",
                K(affected_rows), K(g_ai_backfill_resume_failures));
       ATOMIC_STORE(&g_ai_backfill_resume_done, true);
       did_work = true;
+    } else if (OB_IN_STOP_STATE == tmp_ret) {
+      // stopping: run1() exits at the next has_set_stop() check
+    } else if (++g_ai_backfill_resume_failures >= AI_BACKFILL_RESUME_MAX_FAILURES) {
+      LOG_WARN("gave up resuming interrupted AI column backfills", K(tmp_ret),
+               K(affected_rows), K(g_ai_backfill_resume_failures),
+               K(g_ai_backfill_resume_retry_count));
+      ATOMIC_STORE(&g_ai_backfill_resume_done, true);
     } else {
       // e.g. the schema is not readable yet while the server boots
-      LOG_INFO("failed to resume AI column backfills, will retry", K(tmp_ret),
-               K(g_ai_backfill_resume_failures));
+      LOG_INFO("failed to resume AI column backfills, will retry the failed tables",
+               K(tmp_ret), K(g_ai_backfill_resume_failures),
+               K(g_ai_backfill_resume_listed), K(g_ai_backfill_resume_retry_count));
       ATOMIC_STORE(&g_ai_backfill_resume_retry_ts,
                    ObTimeUtility::current_time() + AI_BACKFILL_RESUME_RETRY_US);
       next_wait_us = AI_BACKFILL_RESUME_RETRY_US;
