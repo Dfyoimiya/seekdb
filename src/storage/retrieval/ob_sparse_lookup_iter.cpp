@@ -32,7 +32,8 @@ ObSRLookupIter::ObSRLookupIter()
     rangekey_size_(0),
     cached_domain_ids_(),
     cmp_func_(nullptr),
-    set_datum_func_(nullptr)
+    set_datum_func_(nullptr),
+    skip_non_candidates_(false)
 {}
 
 int ObSRLookupIter::init(
@@ -180,6 +181,9 @@ int ObSRSortedLookupIter::load_results()
     int cmp_result = 0;
     for (int64_t i = 0; OB_SUCC(ret) && i < sub_count; ) {
       if (OB_UNLIKELY(cur_idx >= rangekey_size_)) {
+        if (skip_non_candidates_) {
+          break; // all candidates resolved: the rest are postings of non-candidate docs
+        }
         ret = OB_ERR_UNEXPECTED;
       } else if (OB_FAIL(cmp_func_(
                      cached_domain_ids_[cur_idx].get_datum(),
@@ -193,6 +197,8 @@ int ObSRSortedLookupIter::load_results()
       } else if (cmp_result < 0) {
         cached_relevances_[cur_idx] = 0.0;
         ++cur_idx;
+      } else if (skip_non_candidates_) {
+        ++i; // posting of a doc between two candidates of the merged range: not asked for
       } else {
         ret = OB_ERR_UNEXPECTED;
       }

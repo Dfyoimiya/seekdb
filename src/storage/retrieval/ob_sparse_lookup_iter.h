@@ -45,6 +45,9 @@ public:
   virtual int set_hints(
       const common::ObIArray<std::pair<ObDocIdExt, int>> &virtual_rangekeys,
       const int64_t size) = 0;
+  // the inverted index ranges cover [first, last candidate] of a token, so the merged rows may
+  // contain docs that are not candidates of this batch (only the sorted lookup iter skips them)
+  void set_skip_non_candidates(const bool skip) { skip_non_candidates_ = skip; }
 protected:
   virtual int inner_init() = 0;
   virtual int load_results() = 0;
@@ -58,6 +61,7 @@ protected:
   ObFixedArray<ObDocIdExt, ObIAllocator> cached_domain_ids_; // can be sorted or unsorted by id
   common::ObDatumCmpFuncType cmp_func_;
   void (*set_datum_func_)(ObDatum &, const ObDocIdExt &);
+  bool skip_non_candidates_;
 private:
   DISALLOW_COPY_AND_ASSIGN(ObSRLookupIter);
 };
