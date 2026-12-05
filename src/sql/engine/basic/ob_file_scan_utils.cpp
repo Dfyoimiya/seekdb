@@ -301,12 +301,16 @@ void consume_csv_bom(std::istream &stream)
   }
 }
 
+// skip_blank_lines: an empty line (nothing between two line breaks, e.g. a
+// trailing "\n\n" or "\r\n\r\n") is not a record. Callers pass true unless the
+// file has a single column, where an empty line is a NULL value.
 int read_csv_record(std::istream &stream,
                     std::vector<CsvField> &fields,
                     bool &has_record,
                     const char delimiter = ',',
                     const char quote = '"',
-                    const char escape = '"')
+                    const char escape = '"',
+                    const bool skip_blank_lines = false)
 {
   int ret = OB_SUCCESS;
   fields.clear();
@@ -329,8 +333,14 @@ int read_csv_record(std::istream &stream,
       }
       break;
     }
-    has_record = true;
     const char ch = static_cast<char>(next);
+    if (skip_blank_lines && !has_record && ('\n' == ch || '\r' == ch)) {
+      if ('\r' == ch && '\n' == stream.peek()) {
+        stream.get();
+      }
+      continue;
+    }
+    has_record = true;
     if (in_quotes) {
       if (escape != quote && escape == ch) {
         const int escaped = stream.get();
@@ -442,6 +452,64 @@ bool parse_strict_datetime(const std::string &text, int64_t &datetime_value)
   return valid;
 }
 
+// A number is inferred only from text that the number prints back as: an
+// optional '-', then "0" or digits without a leading zero, an optional fraction
+// and exponent. Zero-padded codes ("007"), explicit '+', surrounding spaces and
+// hex stay text, so they reach a string column unchanged.
+bool is_plain_number_text(const std::string &text, bool &is_integer)
+{
+  const size_t n = text.length();
+  size_t i = 0;
+  if (i < n && '-' == text[i]) {
+    ++i;
+  }
+  const size_t int_begin = i;
+  while (i < n && 0 != std::isdigit(static_cast<unsigned char>(text[i]))) {
+    ++i;
+  }
+  bool valid = i > int_begin && !(i - int_begin > 1 && '0' == text[int_begin]);
+  is_integer = valid && i == n;
+  if (valid && i < n && '.' == text[i]) {
+    const size_t frac_begin = ++i;
+    while (i < n && 0 != std::isdigit(static_cast<unsigned char>(text[i]))) {
+      ++i;
+    }
+    valid = i > frac_begin;
+  }
+  if (valid && i < n && ('e' == text[i] || 'E' == text[i])) {
+    ++i;
+    if (i < n && ('+' == text[i] || '-' == text[i])) {
+      ++i;
+    }
+    const size_t exp_begin = i;
+    while (i < n && 0 != std::isdigit(static_cast<unsigned char>(text[i]))) {
+      ++i;
+    }
+    valid = i > exp_begin;
+  }
+  return valid && i == n;
+}
+
+// Header detection keeps the lenient reading: any text strtoll/strtod consume
+// whole ("007", "+5", " 5", "0x10") is a value, so a first record of such codes
+// is data, not column names, even though inference keeps it as text.
+bool is_lenient_number_text(const std::string &text)
+{
+  bool valid = !text.empty();
+  if (valid) {
+    char *end = nullptr;
+    errno = 0;
+    (void)std::strtoll(text.c_str(), &end, 10);
+    if (0 != errno || end != text.c_str() + text.length()) {
+      errno = 0;
+      end = nullptr;
+      const double double_value = std::strtod(text.c_str(), &end);
+      valid = 0 == errno && end == text.c_str() + text.length() && std::isfinite(double_value);
+    }
+  }
+  return valid;
+}
+
 ParsedValue parse_csv_value(const CsvField &field, const std::string &nullstr)
 {
   ParsedValue value;
@@ -455,17 +523,22 @@ ParsedValue parse_csv_value(const CsvField &field, const std::string &nullstr)
     value.type_ = ObFileColumnType::BOOLEAN;
     value.bool_value_ = ascii_iequal(text, "true");
   } else {
+    bool is_integer = false;
+    const bool is_number = is_plain_number_text(text, is_integer);
     char *end = nullptr;
     errno = 0;
-    const long long int_value = std::strtoll(text.c_str(), &end, 10);
-    if (0 == errno && end == text.c_str() + text.length()) {
+    const long long int_value = is_integer ? std::strtoll(text.c_str(), &end, 10) : 0;
+    if (is_integer && 0 == errno && end == text.c_str() + text.length()) {
       value.type_ = ObFileColumnType::BIGINT;
       value.int_value_ = static_cast<int64_t>(int_value);
+    } else if (is_integer) {
+      // Out of BIGINT range: a DOUBLE would drop digits of an identifier.
+      value.type_ = ObFileColumnType::VARCHAR;
     } else {
       errno = 0;
       end = nullptr;
-      const double double_value = std::strtod(text.c_str(), &end);
-      if (0 == errno && end == text.c_str() + text.length() && std::isfinite(double_value)) {
+      const double double_value = is_number ? std::strtod(text.c_str(), &end) : 0;
+      if (is_number && 0 == errno && end == text.c_str() + text.length() && std::isfinite(double_value)) {
         value.type_ = ObFileColumnType::DOUBLE;
         value.double_value_ = double_value;
       } else {
@@ -564,8 +637,16 @@ int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
       if (OB_FAIL(node.to_double(double_value)) || !std::isfinite(double_value)) {
         ret = OB_INVALID_DATA;
       } else {
+        // Shortest text that reads back as the same double (0.1, not
+        // 0.10000000000000001); it is what a text column receives.
         char buf[64];
-        const int length = std::snprintf(buf, sizeof(buf), "%.17g", double_value);
+        int length = 0;
+        for (int precision = 15; precision <= 17; ++precision) {
+          length = std::snprintf(buf, sizeof(buf), "%.*g", precision, double_value);
+          if (length > 0 && std::strtod(buf, nullptr) == double_value) {
+            break;
+          }
+        }
         value.type_ = ObFileColumnType::DOUBLE;
         value.double_value_ = double_value;
         value.text_.assign(buf, length > 0 ? static_cast<size_t>(length) : 0);
@@ -607,6 +688,119 @@ int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
   return ret;
 }
 
+void append_utf8(const uint32_t code_point, std::string &out)
+{
+  if (code_point < 0x80) {
+    out.push_back(static_cast<char>(code_point));
+  } else if (code_point < 0x800) {
+    out.push_back(static_cast<char>(0xc0 | (code_point >> 6)));
+    out.push_back(static_cast<char>(0x80 | (code_point & 0x3f)));
+  } else if (code_point < 0x10000) {
+    out.push_back(static_cast<char>(0xe0 | (code_point >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | (code_point & 0x3f)));
+  } else {
+    out.push_back(static_cast<char>(0xf0 | (code_point >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((code_point >> 12) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | (code_point & 0x3f)));
+  }
+}
+
+bool read_hex4(const std::string &text, const size_t pos, uint32_t &value)
+{
+  bool ok = pos + 4 <= text.length();
+  value = 0;
+  for (size_t i = pos; ok && i < pos + 4; ++i) {
+    const char c = text[i];
+    value <<= 4;
+    if (c >= '0' && c <= '9') value |= static_cast<uint32_t>(c - '0');
+    else if (c >= 'a' && c <= 'f') value |= static_cast<uint32_t>(c - 'a' + 10);
+    else if (c >= 'A' && c <= 'F') value |= static_cast<uint32_t>(c - 'A' + 10);
+    else ok = false;
+  }
+  return ok;
+}
+
+// Decodes the body of a JSON string literal (between the quotes).
+bool decode_json_string(const std::string &raw, std::string &out)
+{
+  bool ok = true;
+  out.clear();
+  for (size_t i = 0; ok && i < raw.length(); ++i) {
+    if ('\\' != raw[i]) {
+      out.push_back(raw[i]);
+    } else if (++i >= raw.length()) {
+      ok = false;
+    } else {
+      switch (raw[i]) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'u': {
+          uint32_t code = 0;
+          uint32_t low = 0;
+          if (!read_hex4(raw, i + 1, code)) {
+            ok = false;
+          } else {
+            i += 4;
+            if (code >= 0xd800 && code <= 0xdbff && i + 2 < raw.length()
+                && '\\' == raw[i + 1] && 'u' == raw[i + 2] && read_hex4(raw, i + 3, low)
+                && low >= 0xdc00 && low <= 0xdfff) {
+              code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+              i += 6;
+            }
+            append_utf8(code, out);
+          }
+          break;
+        }
+        default: ok = false; break;
+      }
+    }
+  }
+  return ok;
+}
+
+// The binary JSON of a parsed line keeps object members in sorted key order.
+// Recover the member order of the file from the (already validated) text:
+// top-level keys in order of appearance.
+void collect_top_level_keys(const std::string &line, std::vector<std::string> &keys)
+{
+  keys.clear();
+  int64_t depth = 0;
+  bool expect_key = false;
+  for (size_t i = 0; i < line.length(); ++i) {
+    const char ch = line[i];
+    if ('"' == ch) {
+      const size_t start = i + 1;
+      size_t end = start;
+      while (end < line.length() && '"' != line[end]) {
+        end += ('\\' == line[end]) ? 2 : 1;
+      }
+      if (1 == depth && expect_key && end <= line.length()) {
+        std::string key;
+        if (decode_json_string(line.substr(start, end - start), key)) {
+          keys.push_back(key);
+        }
+        expect_key = false;
+      }
+      i = end;
+    } else if ('{' == ch || '[' == ch) {
+      ++depth;
+      expect_key = (1 == depth && '{' == ch);
+    } else if ('}' == ch || ']' == ch) {
+      --depth;
+    } else if (',' == ch && 1 == depth) {
+      expect_key = true;
+    }
+  }
+}
+
 int parse_json_object(const std::string &line, std::vector<ParsedJsonField> &fields)
 {
   int ret = OB_SUCCESS;
@@ -643,6 +837,30 @@ int parse_json_object(const std::string &line, std::vector<ParsedJsonField> &fie
       }
     }
   }
+  if (OB_SUCC(ret) && fields.size() > 1) {
+    // Columns of a JSONL file follow the member order of the file (first
+    // appearance), as SELECT * and positional INSERT ... SELECT * expect.
+    std::vector<std::string> keys;
+    collect_top_level_keys(line, keys);
+    std::vector<ParsedJsonField> ordered;
+    std::vector<bool> used(fields.size(), false);
+    ordered.reserve(fields.size());
+    for (size_t k = 0; k < keys.size(); ++k) {
+      for (size_t f = 0; f < fields.size(); ++f) {
+        if (!used[f] && fields[f].name_ == keys[k]) {
+          used[f] = true;
+          ordered.push_back(std::move(fields[f]));
+          break;
+        }
+      }
+    }
+    for (size_t f = 0; f < fields.size(); ++f) {
+      if (!used[f]) {
+        ordered.push_back(std::move(fields[f]));
+      }
+    }
+    fields.swap(ordered);
+  }
   return ret;
 }
 
@@ -660,10 +878,29 @@ int convert_value(const ParsedValue &value, const ObFileColumnType target_type, 
         break;
       case ObFileColumnType::BIGINT:
         cell.int_value_ = value.int_value_;
+        if (ObFileColumnType::VARCHAR == value.type_) {
+          // A row past the inference sample, e.g. "007" in a column inferred
+          // from "7" and "10": read it as the number it spells.
+          char *end = nullptr;
+          errno = 0;
+          const long long int_value = std::strtoll(value.text_.c_str(), &end, 10);
+          if (0 == errno && !value.text_.empty() && end == value.text_.c_str() + value.text_.length()) {
+            cell.int_value_ = static_cast<int64_t>(int_value);
+          }
+        }
         break;
       case ObFileColumnType::DOUBLE:
         cell.double_value_ = ObFileColumnType::BIGINT == value.type_
             ? static_cast<double>(value.int_value_) : value.double_value_;
+        if (ObFileColumnType::VARCHAR == value.type_) {
+          char *end = nullptr;
+          errno = 0;
+          const double double_value = std::strtod(value.text_.c_str(), &end);
+          if (0 == errno && !value.text_.empty() && end == value.text_.c_str() + value.text_.length()
+              && std::isfinite(double_value)) {
+            cell.double_value_ = double_value;
+          }
+        }
         break;
       case ObFileColumnType::DATE:
         if (!parse_strict_date(value.text_, cell.date_value_)) {
@@ -716,7 +953,8 @@ int infer_csv_schema(const std::string &path,
   if (OB_FAIL(open_safe_input_stream(path, stream_buffer, stream))) {
     LOG_WARN("failed to safely open csv file", K(ret));
   } else if (FALSE_IT(consume_csv_bom(*stream))) {
-  } else if (OB_FAIL(read_csv_record(*stream, fields, has_record, delimiter, quote, escape))) {
+  } else if (OB_FAIL(read_csv_record(*stream, fields, has_record, delimiter, quote, escape,
+                                     true /* skip_blank_lines */))) {
     if (OB_ITER_END == ret) {
       ret = OB_INVALID_DATA;
     }
@@ -725,7 +963,8 @@ int infer_csv_schema(const std::string &path,
       // A typed value in the first record is evidence of data. For all-text
       // records prefer a header, which callers can override with header=false.
       header = std::all_of(fields.begin(), fields.end(), [&](const CsvField &field) {
-        return parse_csv_value(field, nullstr).type_ == ObFileColumnType::VARCHAR;
+        return parse_csv_value(field, nullstr).type_ == ObFileColumnType::VARCHAR
+            && !is_lenient_number_text(field.text_);
       });
       *detected_header = header;
     }
@@ -752,7 +991,8 @@ int infer_csv_schema(const std::string &path,
   while (OB_SUCC(ret)) {
     fields.clear();
     has_record = false;
-    ret = read_csv_record(*stream, fields, has_record, delimiter, quote, escape);
+    ret = read_csv_record(*stream, fields, has_record, delimiter, quote, escape,
+                          columns.size() > 1 /* skip_blank_lines */);
     if (OB_ITER_END == ret) {
       ret = OB_SUCCESS;
       break;
@@ -1271,7 +1511,8 @@ int ObFileScanReader::open_inner()
     std::vector<CsvField> header;
     bool has_record = false;
     if (OB_FAIL(read_csv_record(*stream_, header, has_record,
-                                csv_delimiter_, csv_quote_, csv_escape_))) {
+                                csv_delimiter_, csv_quote_, csv_escape_,
+                                true /* skip_blank_lines, as in infer_csv_schema */))) {
       LOG_WARN("failed to read csv header", K(ret));
     } else if (header.size() != columns_.size()) {
       ret = OB_INVALID_DATA;
@@ -1329,10 +1570,15 @@ int ObFileScanReader::get_next_csv_row(std::vector<ObFileCell> &cells)
   std::vector<CsvField> fields;
   bool has_record = false;
   cells.assign(columns_.size(), ObFileCell());
+  // Same blank-line rule as infer_csv_schema: the first record of the file is
+  // read skipping blank lines, later ones skip them unless there is one column.
+  const bool skip_blank_lines = columns_.size() > 1
+                                || (!csv_header_ && 0 == current_row_number_);
   if (!csv_header_read_) {
     ret = OB_NOT_INIT;
   } else if (OB_FAIL(read_csv_record(*stream_, fields, has_record,
-                                     csv_delimiter_, csv_quote_, csv_escape_))) {
+                                     csv_delimiter_, csv_quote_, csv_escape_,
+                                     skip_blank_lines))) {
     // return iterator end or parse error
   } else if (fields.size() > columns_.size()) {
     ret = OB_INVALID_DATA;

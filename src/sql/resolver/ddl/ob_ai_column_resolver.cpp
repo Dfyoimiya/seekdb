@@ -266,6 +266,7 @@ int resolve_safe_expr(
       break;
     }
     case T_EXPR_LIST:
+    case T_LINK_NODE:  // option lists, e.g. the ON MISMATCH clause of JSON_VALUE
     case T_OP_CNN:
     case T_OP_ADD:
     case T_OP_MINUS:
@@ -297,6 +298,11 @@ int resolve_safe_expr(
     case T_VARCHAR:
     case T_CHAR:
     case T_BOOL:
+    // Option leaves of the allowed functions: the target type of CAST (and of
+    // JSON_VALUE/JSON_QUERY ... RETURNING) and the BOTH/LEADING/TRAILING mode
+    // of TRIM. They carry no column reference and no value of their own.
+    case T_CAST_ARGUMENT:
+    case T_DEFAULT_INT:
       break;
     default:
       ret = OB_NOT_SUPPORTED;

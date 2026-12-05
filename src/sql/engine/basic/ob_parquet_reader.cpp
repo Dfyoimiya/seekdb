@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "lib/compress/ob_compress_util.h"
 #include "lib/oblog/ob_log.h"
 #include "share/ob_errno.h"
 
@@ -54,7 +55,7 @@ enum ParquetEncoding : int32_t
   PE_PLAIN = 0, PE_PLAIN_DICTIONARY = 2, PE_RLE = 3, PE_BIT_PACKED = 4,
   PE_RLE_DICTIONARY = 8
 };
-enum ParquetCodec : int32_t { PC_UNCOMPRESSED = 0, PC_SNAPPY = 1 };
+enum ParquetCodec : int32_t { PC_UNCOMPRESSED = 0, PC_SNAPPY = 1, PC_GZIP = 2, PC_ZSTD = 6 };
 enum ParquetPageType : int32_t
 {
   PP_DATA_PAGE = 0, PP_INDEX_PAGE = 1, PP_DICTIONARY_PAGE = 2, PP_DATA_PAGE_V2 = 3
@@ -1127,6 +1128,59 @@ int decode_plain_values(const uint8_t *data, const size_t size, const size_t val
   return ret;
 }
 
+// GZIP pages are gzip (RFC 1952) members; the stream decoder autodetects the
+// wrapper and continues with the next member after a member ends.
+int gzip_decompress(const uint8_t *data, const size_t size, const size_t uncompressed_size,
+                    std::vector<uint8_t> &output)
+{
+  int ret = OB_SUCCESS;
+  output.assign(uncompressed_size, 0);
+  if (uncompressed_size > 0) {
+    static const uint8_t EMPTY = 0;
+    rust::Box<compression::StreamDecoder> decoder = compression::new_stream_decoder();
+    size_t in_pos = 0;
+    size_t out_pos = 0;
+    bool done = false;
+    while (OB_SUCC(ret) && !done) {
+      const auto progress = compression::decoder_process(
+          *decoder,
+          rust::Slice<const uint8_t>(in_pos < size ? data + in_pos : &EMPTY, size - in_pos),
+          rust::Slice<uint8_t>(output.data() + out_pos, output.size() - out_pos));
+      if (compression::Code::Ok != progress.code) {
+        ret = OB_INVALID_DATA;
+      } else {
+        in_pos += progress.consumed;
+        out_pos += progress.produced;
+        if (progress.stream_end && (in_pos >= size || out_pos >= output.size())) {
+          done = true;
+        } else if (0 == progress.consumed && 0 == progress.produced && !progress.stream_end) {
+          ret = OB_INVALID_DATA;  // truncated input or more output than declared
+        }
+      }
+    }
+    if (OB_SUCC(ret) && out_pos != uncompressed_size) {
+      ret = OB_INVALID_DATA;
+    }
+  }
+  return ret;
+}
+
+int zstd_decompress(const uint8_t *data, const size_t size, const size_t uncompressed_size,
+                    std::vector<uint8_t> &output)
+{
+  int ret = OB_SUCCESS;
+  output.assign(uncompressed_size, 0);
+  if (uncompressed_size > 0) {
+    const auto result = compression::decompress(
+        static_cast<uint8_t>(common::ZSTD_COMPRESSOR), data, static_cast<int64_t>(size),
+        output.data(), static_cast<int64_t>(uncompressed_size));
+    if (compression::Code::Ok != result.code || result.size != uncompressed_size) {
+      ret = OB_INVALID_DATA;
+    }
+  }
+  return ret;
+}
+
 int decompress_page(const int32_t codec, const uint8_t *data, const size_t compressed_size,
                     const size_t uncompressed_size, std::vector<uint8_t> &output)
 {
@@ -1136,6 +1190,10 @@ int decompress_page(const int32_t codec, const uint8_t *data, const size_t compr
     else output.assign(data, data + compressed_size);
   } else if (PC_SNAPPY == codec) {
     ret = snappy_decompress(data, compressed_size, uncompressed_size, output);
+  } else if (PC_GZIP == codec) {
+    ret = gzip_decompress(data, compressed_size, uncompressed_size, output);
+  } else if (PC_ZSTD == codec) {
+    ret = zstd_decompress(data, compressed_size, uncompressed_size, output);
   } else {
     ret = OB_NOT_SUPPORTED;
   }
@@ -1188,7 +1246,9 @@ int ObParquetReader::Impl::load_row_group()
     ret = OB_ITER_END;
   } else {
     const RowGroupMeta &group = meta_.row_groups_[row_group_idx_];
-    for (size_t i = 0; OB_SUCC(ret) && i < columns_.size(); ++i) {
+    // A row group without rows (e.g. a file written from an empty table) has
+    // empty column chunks whose page offsets may be unset; there is nothing to decode.
+    for (size_t i = 0; OB_SUCC(ret) && group.num_rows_ > 0 && i < columns_.size(); ++i) {
       if (!projected_columns_[i]) {
         // The row group cursor is driven by metadata; no bytes from this column
         // chunk are read when the column is not referenced by the SQL plan.

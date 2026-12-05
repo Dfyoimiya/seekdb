@@ -8513,6 +8513,18 @@ COPY '(' select_no_parens ')' copy_to_clause
     $$->children_[PARSE_SELECT_INTO_EXTRA] = $5;
   }
 }
+| COPY '(' with_select ')' copy_to_clause
+{
+  // COPY (WITH cte AS (...) SELECT ...) TO ...
+  $$ = $3;
+  if (OB_NOT_NULL($$->children_[PARSE_SELECT_INTO])
+      || OB_NOT_NULL($$->children_[PARSE_SELECT_INTO_EXTRA])) {
+    yyerror(&@5, result, "COPY query must not contain INTO\n");
+    YYERROR;
+  } else {
+    $$->children_[PARSE_SELECT_INTO_EXTRA] = $5;
+  }
+}
 | COPY relation_factor copy_to_clause
 {
   ParseNode *star_node = NULL;
