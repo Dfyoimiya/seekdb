@@ -34,9 +34,9 @@ Interface: `CpuBusySpin::update(uint64_t requests, int threads, int64_t min_requ
 
 ## Task 2: Performance evidence
 
-- [ ] Run original official throughput stack with candidate spinning disabled and enabled, alternate order for repeats.
-- [ ] Save raw results outside the repository, add a concise performance report and usage documentation under docs/competition/.
-- [ ] Review concurrency/lifetimes and final diff, commit only task files to the new branch.
+- [x] Run original official throughput stack with candidate spinning disabled and enabled, alternate order for repeats.
+- [x] Save raw results outside the repository, add a performance report and usage documentation under docs/competition/.
+- [x] Review final evidence/diff and commit the validation report; implementation and concurrency review were committed in 1a01b5e33.
 
 Pre-flight: Task 2 consumes the real binary and dynamic parameters from Task 1; interface names match the spec.
 
@@ -45,3 +45,5 @@ Execution update: the user selected finley-win for development/testing and expli
 Review: an independent reviewer found the Android macro overlap; excluded Android explicitly. Increased pthread stack reservation to 256KiB to leave space for executable static TLS. No remaining confirmed Major/Blocker in the reviewed code. Fault injection for partial creation failure, delayed timer and controlled stop/update overlap remains outside the measured coverage.
 
 Validation corrections: seekdb intentionally maps SIGTERM to SIGKILL; use SIGUSR1 and include prepare_stop's existing five-second grace. The mysqltest client needs MYSQLTEST_VARDIR/MYSQL_TMP_DIR for fixture cleanup. The benchmark CSV record endings were recovered in an external copy to exactly match the unmodified manifest hashes; no official Python logic or expected outputs changed.
+
+Performance outcome: Python 3.14 off/auto/auto/off plus explicit 24-worker tuning produced throughput gains but no valid overall score. A failed DELETE was verified on a copy of the persisted database: its original row remained and no commit event existed. Python 3.12 with the same PyMySQL 1.0.2 was available in a prior environment, so a separate off/24/default-auto comparison was added. Its off group passed with score 195.55; default auto delivered 308.05 diagnostic QPS (+57.53%) but failed query_error_rate, while the 24-worker run stopped at a checkpoint after a failed DELETE, also verified on its own database copy. All eight rounds, failures and incomplete results are retained. Final source/binary/official-fixture integrity and process cleanup passed. These checks execute the plan; they do not establish that the optimization passes the competition gate. Detailed evidence and scoring limitations are in docs/competition/cpu-busy-spin-validation.md.
