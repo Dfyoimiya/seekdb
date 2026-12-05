@@ -9,7 +9,7 @@
    "提测分支": "2026-competition-final（HEAD 提交）",
    "空转引入": "1a01b5e33（perf: add load-triggered CPU busy-spin workers）",
    "空转门控": "ac87f39b6（perf: gate CPU busy spinning on user session concurrency）",
-   "相对基线": "49 files changed, 4318 insertions(+), 154 deletions(-)（其中 src/ + tests/ 为 27 files, +1924）",
+   "相对基线": "代码 27 files changed, 1924 insertions(+), 154 deletions(-)（src/ 与 tests/）；连同 docs、learning-report、agent/ 共 49 个文件，其中 agent/conversation.json 即本文件，行数随材料大小变化，不单列",
    "说明": "本材料与提测代码在同一个提交中提交；提交号以仓库 2026-competition-final 分支 HEAD 为准（本文件不能包含自身 commit 的 sha）。空转随本次提测一起提交，+56.05% 与重置次数为本机实测，评测机未复测前不作交付结论。"
   },
   "时间范围": "08:01–23:57",
