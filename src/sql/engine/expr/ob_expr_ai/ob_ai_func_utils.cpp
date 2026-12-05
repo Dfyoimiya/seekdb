@@ -294,6 +294,72 @@ int ObOpenAIUtils::ObOpenAIEmbed::get_body(common::ObIAllocator &allocator,
   return ret;
 }
 
+int ObAIFuncIEmbed::get_typed_body(common::ObIAllocator &allocator,
+                                   common::ObString &model,
+                                   const common::ObIArray<common::ObIJsonBase *> &inputs,
+                                   common::ObIJsonBase *&config,
+                                   common::ObIJsonBase *&body)
+{
+  int ret = OB_SUCCESS;
+  ObArray<ObString> contents;
+  for (int64_t i = 0; OB_SUCC(ret) && i < inputs.count(); ++i) {
+    ObIJsonBase *input = inputs.at(i);
+    ObString type;
+    ObIJsonBase *value = nullptr;
+    if (OB_ISNULL(input)) {
+      ret = OB_INVALID_ARGUMENT;
+    } else if (ObJsonNodeType::J_STRING == input->json_type()) {
+      ret = contents.push_back(ObAIFuncJsonUtils::string_value(input));
+    } else if (OB_FAIL(ObAIFuncUtils::get_typed_embed_input(input, type, value))) {
+    } else if (0 == type.case_compare("text") && OB_NOT_NULL(value)
+               && ObJsonNodeType::J_STRING == value->json_type()) {
+      ret = contents.push_back(ObAIFuncJsonUtils::string_value(value));
+    } else {
+      ret = OB_NOT_SUPPORTED;
+      LOG_WARN("provider accepts only text embedding input", K(ret), K(type));
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, "non-text typed ai_embed input for this provider is");
+    }
+  }
+  if (OB_SUCC(ret) && OB_FAIL(get_body(allocator, model, contents, config, body))) {
+  }
+  return ret;
+}
+
+int ObOpenAIUtils::ObOpenAIEmbed::get_typed_body(common::ObIAllocator &allocator,
+                                                 common::ObString &model,
+                                                 const common::ObIArray<common::ObIJsonBase *> &inputs,
+                                                 common::ObIJsonBase *&config,
+                                                 common::ObIJsonBase *&body)
+{
+  int ret = OB_SUCCESS;
+  if (model.empty() || inputs.empty()) {
+    ret = OB_INVALID_ARGUMENT;
+  } else {
+    // {"model": "*", "input": ["text", {"type": "image_uri", "image_uri": "*", ...}]}
+    JsonContainerBuilder builder(false);
+    ObIJsonBase *body_obj = nullptr;
+    ObIJsonBase *model_str = nullptr;
+    ObIJsonBase *input_array = nullptr;
+    for (int64_t i = 0; OB_SUCC(ret) && i < inputs.count(); ++i) {
+      if (OB_ISNULL(inputs.at(i))) {
+        ret = OB_INVALID_ARGUMENT;
+      } else if (OB_FAIL(ObAIFuncJsonUtils::append_value(allocator, builder, inputs.at(i)))) {
+      }
+    }
+    if (OB_FAIL(ret)) {
+    } else if (OB_FAIL(ObAIFuncJsonUtils::finish_array(allocator, builder, input_array))) {
+    } else if (OB_FAIL(ObAIFuncJsonUtils::get_json_object(allocator, body_obj))) {
+    } else if (OB_FAIL(ObAIFuncJsonUtils::get_json_string(allocator, model, model_str))) {
+    } else if (OB_FAIL(ObAIFuncJsonUtils::object_set(allocator, body_obj, "model", model_str))) {
+    } else if (OB_FAIL(ObAIFuncJsonUtils::object_set(allocator, body_obj, "input", input_array))) {
+    } else if (OB_FAIL(ObAIFuncJsonUtils::compact_json_object(allocator, config, body_obj))) {
+    } else {
+      body = body_obj;
+    }
+  }
+  return ret;
+}
+
 int ObOpenAIUtils::ObOpenAIEmbed::parse_output(common::ObIAllocator &allocator, 
                                                common::ObIJsonBase *http_response,
                                                common::ObIJsonBase *&result) 
@@ -1554,6 +1620,68 @@ int ObAIFuncUtils::get_ai_func_info(ObIAllocator &allocator, const ObString &mod
   return ret;
 }
 
+int ObAIFuncUtils::get_typed_embed_input(ObIJsonBase *input, ObString &type, ObIJsonBase *&value)
+{
+  int ret = OB_SUCCESS;
+  ObIJsonBase *type_node = nullptr;
+  type.reset();
+  value = nullptr;
+  if (OB_ISNULL(input) || ObJsonNodeType::J_OBJECT != input->json_type()
+      || OB_ISNULL(type_node = ObAIFuncJsonUtils::get_value(input, "type"))
+      || ObJsonNodeType::J_STRING != type_node->json_type()
+      || 0 == type_node->get_data_length()) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("typed embedding input needs a string type member", K(ret));
+    LOG_USER_ERROR(OB_INVALID_ARGUMENT,
+                   "ai_embed, JSON input must be a string or an object with a string \"type\" member");
+  } else {
+    type = ObAIFuncJsonUtils::string_value(type_node);
+    value = ObAIFuncJsonUtils::get_value(input, type);
+  }
+  return ret;
+}
+
+int ObAIFuncUtils::normalize_embed_input(ObIAllocator &allocator,
+                                         const ObString &content,
+                                         const bool is_json,
+                                         ObIJsonBase *&input)
+{
+  int ret = OB_SUCCESS;
+  ObIJsonBase *j_base = nullptr;
+  input = nullptr;
+  if (!is_json) {
+    ObString text = content;
+    if (!text.empty() && OB_FAIL(ObAIFuncJsonUtils::get_json_string(allocator, text, input))) {
+      LOG_WARN("failed to build text embedding input", K(ret));
+    }
+  } else if (OB_FAIL(ObJsonBaseFactory::get_json_base(&allocator, content,
+                                                      ObJsonInType::JSON_BIN, j_base))) {
+    LOG_WARN("failed to read JSON embedding input", K(ret));
+  } else if (OB_ISNULL(j_base)) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (ObJsonNodeType::J_NULL == j_base->json_type()) {
+    // missing input
+  } else if (ObJsonNodeType::J_STRING == j_base->json_type()) {
+    if (j_base->get_data_length() > 0) {
+      input = j_base;
+    }
+  } else {
+    ObString type;
+    ObIJsonBase *value = nullptr;
+    if (OB_FAIL(get_typed_embed_input(j_base, type, value))) {
+    } else if (OB_ISNULL(value) || ObJsonNodeType::J_NULL == value->json_type()) {
+      // missing input, e.g. {"type":"image_uri","image_uri":null}
+    } else if (ObJsonNodeType::J_STRING != value->json_type()) {
+      ret = OB_INVALID_ARGUMENT;
+      LOG_WARN("typed embedding input value must be a string", K(ret), K(type));
+      LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_embed, typed input value must be a string");
+    } else if (value->get_data_length() > 0) {
+      input = j_base;
+    }
+  }
+  return ret;
+}
+
 int ObAIFuncModel::call_completion(ObString &prompt, ObIJsonBase *&config, ObString &result)
 {
   int ret = OB_SUCCESS;
@@ -1722,13 +1850,47 @@ int ObAIFuncModel::call_dense_embedding_vector_v2(ObArray<ObString> &content, Ob
   int ret = OB_SUCCESS;
   ObArray<ObString> headers;
   ObIJsonBase *body = nullptr;
-  ObIJsonBase *response = nullptr;
-  ObIJsonBase *result_base = nullptr;
   ObAIFuncIEmbed *embed_provider = nullptr;
-  ObString result_str;
-  ObAIFuncClient client;
-  client.set_max_concurrency(endpoint_info_.get_max_concurrency());
   int64_t dimension = 0;
+  ObString request_model_name = get_request_model_name();
+  if (OB_FAIL(prepare_dense_embedding(config, dimension, embed_provider, headers))) {
+  } else if (OB_FAIL(embed_provider->get_body(*allocator_, request_model_name, content, config, body))) {
+  } else if (OB_FAIL(send_dense_embedding(*embed_provider, headers, body, content.count(),
+                                          dimension, results))) {
+  }
+  return ret;
+}
+
+int ObAIFuncModel::call_dense_embedding_inputs(const ObIArray<ObIJsonBase *> &inputs,
+                                               ObIJsonBase *&config,
+                                               ObArray<ObString> &results)
+{
+  int ret = OB_SUCCESS;
+  ObArray<ObString> headers;
+  ObIJsonBase *body = nullptr;
+  ObAIFuncIEmbed *embed_provider = nullptr;
+  int64_t dimension = 0;
+  ObString request_model_name = get_request_model_name();
+  if (inputs.empty()) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(prepare_dense_embedding(config, dimension, embed_provider, headers))) {
+  } else if (OB_FAIL(embed_provider->get_typed_body(*allocator_, request_model_name, inputs,
+                                                    config, body))) {
+  } else if (OB_FAIL(send_dense_embedding(*embed_provider, headers, body, inputs.count(),
+                                          dimension, results))) {
+  }
+  return ret;
+}
+
+int ObAIFuncModel::prepare_dense_embedding(ObIJsonBase *config,
+                                           int64_t &dimension,
+                                           ObAIFuncIEmbed *&embed_provider,
+                                           ObArray<ObString> &headers)
+{
+  int ret = OB_SUCCESS;
+  ObString unencrypted_access_key;
+  dimension = 0;
+  embed_provider = nullptr;
   if (OB_NOT_NULL(config)) {
     ObIJsonBase *dimension_node = ObAIFuncJsonUtils::get_value(config, "dimensions");
     if (OB_ISNULL(dimension_node)) {
@@ -1739,24 +1901,38 @@ int ObAIFuncModel::call_dense_embedding_vector_v2(ObArray<ObString> &content, Ob
       dimension = dimension_node->get_int();
     }
   }
-  
-  ObString unencrypted_access_key;
-  ObString request_model_name = get_request_model_name();
-  if (!is_dense_embedding_type()) {
+  if (OB_FAIL(ret)) {
+  } else if (!is_dense_embedding_type()) {
     ret = OB_INVALID_ARGUMENT;
     LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_embed, info type is not dense embedding");
   } else if (OB_FAIL(ObAIFuncUtils::get_embed_provider(*allocator_, endpoint_info_.get_provider(), embed_provider))) {
   } else if (OB_FAIL(endpoint_info_.get_unencrypted_access_key(*allocator_, unencrypted_access_key))) {
   } else if (OB_FAIL(embed_provider->get_header(*allocator_, unencrypted_access_key, headers))) {
-  } else if (OB_FAIL(embed_provider->get_body(*allocator_, request_model_name, content, config, body))) {
-  } else if (OB_FAIL(client.send_post(*allocator_, endpoint_info_.get_url(), headers, body, response))) {
-  } else if (OB_FAIL(embed_provider->parse_output(*allocator_, response, result_base))) {
+  }
+  return ret;
+}
+
+int ObAIFuncModel::send_dense_embedding(ObAIFuncIEmbed &embed_provider,
+                                        ObArray<ObString> &headers,
+                                        ObIJsonBase *body,
+                                        const int64_t input_count,
+                                        const int64_t dimension,
+                                        ObArray<ObString> &results)
+{
+  int ret = OB_SUCCESS;
+  ObIJsonBase *response = nullptr;
+  ObIJsonBase *result_base = nullptr;
+  ObString result_str;
+  ObAIFuncClient client;
+  client.set_max_concurrency(endpoint_info_.get_max_concurrency());
+  if (OB_FAIL(client.send_post(*allocator_, endpoint_info_.get_url(), headers, body, response))) {
+  } else if (OB_FAIL(embed_provider.parse_output(*allocator_, response, result_base))) {
   } else if (OB_ISNULL(result_base) || result_base->json_type() != ObJsonNodeType::J_ARRAY) {
     ret = OB_INVALID_DATA;
   } else {
     ObIJsonBase *result_array = result_base;
     int64_t count = result_array->element_count();
-    if (content.count() != count) {
+    if (input_count != count) {
       ret = OB_ERR_UNEXPECTED;
     } else {
       for (int64_t i = 0; OB_SUCC(ret) && i < count; i++) {
@@ -1767,9 +1943,8 @@ int ObAIFuncModel::call_dense_embedding_vector_v2(ObArray<ObString> &content, Ob
                              *allocator_, j_base, dimension))) {
           LOG_USER_ERROR(OB_INVALID_ARGUMENT, "ai_embed, invalid embedding result");
         } else if (OB_FAIL(ObAIFuncJsonUtils::print_json_to_str(*allocator_, j_base, result_str))) {
-        } else {
-          results.push_back(result_str);
-        } 
+        } else if (OB_FAIL(results.push_back(result_str))) {
+        }
       }
     }
   }

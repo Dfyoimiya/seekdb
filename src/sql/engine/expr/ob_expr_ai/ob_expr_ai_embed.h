@@ -46,6 +46,16 @@ public:
                       ObExpr &rt_expr) const override;
   virtual bool need_rt_ctx() const override { return true; }
 private:
+  // Reads and normalizes a non-NULL content datum; input is nullptr when the
+  // input is missing (see ObAIFuncUtils::normalize_embed_input).
+  static int get_embed_input(const ObExpr &expr,
+                             ObEvalCtx &ctx,
+                             common::ObIAllocator &allocator,
+                             const ObDatum &content,
+                             common::ObIJsonBase *&input);
+  static int build_embed_config(common::ObIAllocator &allocator,
+                                const int64_t dimension,
+                                common::ObIJsonBase *&config);
   static constexpr int MODEL_IDX = 0;
   static constexpr int CONTENT_IDX = 1;
   static constexpr int DIM_IDX = 2;
