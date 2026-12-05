@@ -490,6 +490,26 @@ bool is_plain_number_text(const std::string &text, bool &is_integer)
   return valid && i == n;
 }
 
+// Header detection keeps the lenient reading: any text strtoll/strtod consume
+// whole ("007", "+5", " 5", "0x10") is a value, so a first record of such codes
+// is data, not column names, even though inference keeps it as text.
+bool is_lenient_number_text(const std::string &text)
+{
+  bool valid = !text.empty();
+  if (valid) {
+    char *end = nullptr;
+    errno = 0;
+    (void)std::strtoll(text.c_str(), &end, 10);
+    if (0 != errno || end != text.c_str() + text.length()) {
+      errno = 0;
+      end = nullptr;
+      const double double_value = std::strtod(text.c_str(), &end);
+      valid = 0 == errno && end == text.c_str() + text.length() && std::isfinite(double_value);
+    }
+  }
+  return valid;
+}
+
 ParsedValue parse_csv_value(const CsvField &field, const std::string &nullstr)
 {
   ParsedValue value;
@@ -943,7 +963,8 @@ int infer_csv_schema(const std::string &path,
       // A typed value in the first record is evidence of data. For all-text
       // records prefer a header, which callers can override with header=false.
       header = std::all_of(fields.begin(), fields.end(), [&](const CsvField &field) {
-        return parse_csv_value(field, nullstr).type_ == ObFileColumnType::VARCHAR;
+        return parse_csv_value(field, nullstr).type_ == ObFileColumnType::VARCHAR
+            && !is_lenient_number_text(field.text_);
       });
       *detected_header = header;
     }
