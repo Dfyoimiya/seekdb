@@ -1,1239 +1,502 @@
 {
-  "manifest": {
-    "说明": "比赛期间主 agent 会话的整理稿。对部分口语转录与省略上下文做了整理，其余用户提示词、助手文字回复、子 agent 任务说明和结果证据原样保留，工具调用细节与思考过程等按下面规则省略、截断和脱敏。",
-    "对应代码版本": {
-      "官方基线": "c41d1c5005ab8df538765e1a5e477191ddf089e2",
-      "代码提交": "e48026e7bc690805dbcd05b8ef3210f3048ca83c",
-      "关系": "本文件放在以该代码提交为父提交的新提交里，那个提交只新增 agent/conversation.json 这一个文件。",
-      "代码提交相对官方基线合入的改动": [
-        "1fe85499d fix(ai): recover orphan AI task leases when the worker pool starts",
-        "d0e9ac9dc fix(ai): keep per-row AI values when REPLACE/ODKU re-materialize buffered rows",
-        "4bdbabe8e ai column worker: a NULL expression result is a ready NULL value",
-        "9983ae0ac ai_embed: accept typed JSON input; missing input returns NULL",
-        "108aff4ae ai column: allow NULLIF in AI column expressions",
-        "5e83928b3 fix(ai): invalidate an AI column only when its dependency values change",
-        "a1035bef0 Fix COPY header when a constant UNION becomes a VALUES table",
-        "534ac7d39 read_json: keep nested arrays/objects as JSON text",
-        "bbe353a33 Fix COPY ... (FORMAT CSV, HEADER) header for set queries"
-      ],
-      "另含学习报告提交": [
-        "42ea14e0d Update final competition learning report",
-        "aec43d5bc Add learning report"
-      ]
-    },
-    "未合入代码的实验分支": [
-      {
-        "分支": "contest/pa",
-        "未合入提交数": 1,
-        "提交": [
-          "ef08b53a6 hnsw: skip empty-result fallback after exact pre-filter brute force"
-        ]
-      },
-      {
-        "分支": "contest/pb",
-        "未合入提交数": 4,
-        "提交": [
-          "62101d2a1 perf(schema): skip size accounting of the system variable schema in getter guards",
-          "39462c8fa perf(sql): load the validate_password context only for validate_password SETs",
-          "31a416a2c perf(server): keep routine per-connection and read-only rollback logs out of INFO",
-          "c80bc144a perf(lib): pool SMART_CALL extension stacks instead of malloc/free per call"
-        ]
-      },
-      {
-        "分支": "contest/pc",
-        "未合入提交数": 2,
-        "提交": [
-          "9fc68538e PC-C3: function lookup reads a token with one range when its candidates are dense",
-          "94f802efa PC-C6: JSON_CONTAINS parses a constant argument once per execution"
-        ]
-      },
-      {
-        "分支": "contest/rl",
-        "未合入提交数": 1,
-        "提交": [
-          "20fbf818c perf(ai): claim AI task groups in process, scan recent tasks first, wake one worker [NOT FOR MERGE]"
-        ]
-      },
-      {
-        "分支": "contest/rv",
-        "未合入提交数": 6,
-        "提交": [
-          "bd7457c53 file sql: infer CSV numbers only from text they print back as",
-          "32098cf42 parquet: read GZIP and ZSTD compressed pages",
-          "3da444d50 parser: COPY (WITH ... SELECT ...) TO",
-          "0aaef34d9 parquet: a row group without rows has nothing to decode",
-          "41712edab file sql: skip blank CSV lines, keep JSONL member order, shortest double text",
-          "b68e09512 ai column: accept the option nodes of whitelisted CAST/TRIM/JSON_VALUE"
-        ]
-      },
-      {
-        "分支": "contest/yf",
-        "未合入提交数": 1,
-        "提交": [
-          "79e7c226c fix(ai): resume an AI column backfill interrupted by a crash at pool start"
-        ]
-      }
-    ],
-    "未合入说明": "对话中讨论的 contest/pa、contest/pb、contest/pc、contest/rl、contest/rv、contest/yf 是实验或待验证的改动，没有进入上面的代码提交；是否合入以官方测试的新旧对比结果为准，对话中给出了各自的数据和理由。",
-    "时间范围": {
-      "起": "2026-12-05T07:55:00+08:00",
-      "止": "2026-12-05T11:32:18+08:00"
-    },
-    "时间说明": "时间范围按北京时间（+08:00）写；每条消息的 time 字段是 UTC（北京时间减 8 小时）。",
-    "来源": "主 agent 会话 1 个。子 agent 的内部过程未导出；派给子 agent 的任务说明和发给它们的消息保留。",
-    "保留": [
-      "用户的全部提示词",
-      "助手的全部文字回复",
-      "子 agent 任务说明（任务部分）",
-      "发给子 agent 的消息",
-      "工具输出中的关键结果行（测试通过数、压测汇总、PASS/FAIL），作为一手证据"
-    ],
-    "省略": [
-      "工具命令原文和原始输出（以\"执行了 N 次工具操作\"标出，关键结果行另行保留）",
-      "模型思考过程",
-      "图片截图",
-      "后台任务完成的系统通知",
-      "纯状态通报的英文短句",
-      "与使用额度有关的说明（就地标注）"
-    ],
-    "子agent任务说明的公共前言": "各子 agent 任务说明开头的角色、赛题、代码位置和环境规则大同小异，下面只完整保留第一份；各条 brief 从\"任务\"一节开始。",
-    "公共前言示例": "你是 OceanBase seekdb 决赛黑客松（16 小时，北京时间 12-05 08:00–24:00）主 agent 派出的子 agent S1。用户只读中文。\n\n## 赛题（已确认）\n\"基于 seekdb 的图文混合检索与性能优化\"。**只改 seekdb 内核**（不能改 tests/performance 下的适配器/压测器）。性能分 = static 场景 QPS + update 场景 QPS（闭环 32 个并发查询线程，每场景 10 s 窗口）。前提门槛：每个分桶 recall≥0.95、NDCG≥0.90、查询错误率 0、未完成率 ≤1%、update 场景向量就绪 P99 ≤30 s、reset（导入 + AI 列生成 + 建索引 + 就绪校验）≤600 s。官方基线截图：30.7 + 29.25 = 59.95 QPS，P99 3.6–4.5 s（每条查询约 1 s，对 2000 行极不正常）。\n**本地数据只是开发集**（manifest profile=development-only，2000 行，向量 4 维，注明 \"Small public dataset; not a memory pressure configuration\"）。正式评测数据可能大得多：不要只针对 2000 行的固定开销优化，方案要在 10 万～100 万行也成立。\n\n## 代码位置\n- 比赛源码 worktree：<seekdb>-contest（分支 contest/main = 官方 c41d1c500 + 两个学习报告提交）。主 agent 正在里面 init + 编译：**你不要在这个 worktree 里编译、不要改任何文件**。如果目录还没出现，等一两分钟；也可以用 `git -C <seekdb> show origin/2026-competition-final:<path>` 读。\n- 评测代码只读副本：<lab>/contest/ref-c41d1c500/tests/performance/multimodal_search/（database_adapter.py = SUT 适配器，表结构和全部 SQL 都在里面；benchmark/throughput.py = 压测器；data/ = 开发集；data/quality.json = 阈值和每路 budget=100）。\n- 我们之前的积累：笔记 <notes>\\notes\\（16、20a、20c、20d、20e、20i、32c、33* 等，旧行号属于旧分支，引用前在新源码核对）；移植包 <lab>/prep/port-kit/（INDEX.md + 每族 NN-ID.md + patches/{final,ai}/NN-ID.patch）。新基线上 ai 族 30 个里 28 个能 3-way 打上（P8b、Z4D 用 final 版）。\n\n## 环境规则（必须遵守）\n- Windows 主机。Linux 命令一律在 PowerShell 里用 `wsl.exe -d Ubuntu-26.04 -- bash -l <脚本>` 执行。wsl.exe 的外层 shell 会展开 $、~ 并吃掉引号和反斜杠：**凡含 $、引号、反斜杠、管道的命令都先写成脚本文件再跑**。写法：PowerShell here-string → `-replace \"`r\",\"\"` → base64 → `wsl.exe -d Ubuntu-26.04 -- bash -c \"echo $b64 | base64 -d > <lab>/contest/s1/x.sh\"` → `wsl.exe -d Ubuntu-26.04 -- bash -l <lab>/contest/s1/x.sh`。只用绝对路径，不用 ~。\n- 读源码优先用 Read/Grep 工具走 UNC 路径 \\\\wsl.localhost\\Ubuntu-26.04\\home\\<redacted>\\src\\seekdb-contest\\...（Grep 限定子目录，如 src\\sql\\optimizer、src\\share\\vector_index、src\\observer\\vector_index、src\\sql\\das、src\\storage）。\n- WSL 里只碰 <seekdb>*、<lab>；不看家目录的其他内容和 dotfiles。你的工作目录：<lab>/contest/s1/。\n- rm 只用字面路径、只删你自己建的文件；绝不删父目录；不对含变量的路径 rm -rf。\n- 内存：WSL 44G、禁 swap。**不要编译**（build.lock 归主 agent）。起 seekdb 实例只能用 <lab>/prep/inst.sh（有 cgroup 上限和准入控制，用法看脚本头部），用完 stop + destroy。端口 2881/19130/18080 归主 agent 的压测，别占。\n- 网络命令用 bash -l（代理在登录 shell 里）。",
-    "截断": "超长内容按字数截断，并就地标注原文长度。本稿共 15 处截断标注。",
-    "脱敏图例": {
-      "<redacted>": "个人或队伍的账号名、私有仓库名、人名、主机标识",
-      "<email>": "邮箱",
-      "<ip>": "IP 地址",
-      "<model>": "模型或厂商名",
-      "<lab>/<seekdb>/<src>/<notes>/<tmp>/<agent-data>/~": "本机目录路径",
-      "Bearer <token>、<redacted> 等": "令牌、密钥类字符串"
-    }
+ "format": "conversation",
+ "window": {
+  "start": "2026-12-05 07:26",
+  "end": "2026-12-05 12:47",
+  "timezone": "Asia/Shanghai"
+ },
+ "code": {
+  "baseline": "c41d1c500",
+  "submitted": "dc2b0e6fb5335d29a61c38a36bacca6751efdcc7"
+ },
+ "messages": [
+  {
+   "idx": 0,
+   "time": "12-05 07:26",
+   "role": "user",
+   "kind": "text",
+   "node": "N1 赛前只读摸底：先确认弹药还在",
+   "text": "你好，先只读了解下环境和情况。就是，你给我介绍一下现在的硬件环境、CPU 什么的情况，然后各种文件都在哪，还有以前对这个项目的一些概括，初赛的那些东西也一起说一下。说得比较随便就行，不用非常认真，我先心里有个数。"
   },
-  "messages": [
-    {
-      "time": "2026-12-05T00:01:23",
-      "role": "user",
-      "kind": "text",
-      "text": "决赛赛题自测说明\n在 seekdb 源码根目录执行以下命令，使用自己编译的 seekdb。\n1. 功能测试：8 个 mysqltest 全部通过\n用例目录为 tools/deploy/mysql_test/test_suite/multimodal_search/t/。\n文件\n测试内容\nfile_import_formats.test\nCSV、JSONL、Parquet 文件导入\ntyped_embedding_input.test\n文本、图片输入的向量生成及缺失输入处理\nai_dependency_rollback.test\nAI 列依赖字段更新与事务回滚\nvector_routes.test\n文搜文、文搜图、图搜图\nfilter_boundaries.test\n检索过滤条件及边界\nvector_transaction.test\n事务提交、回滚后的向量可见性\nvector_ann.test\n向量索引与近似最近邻检索\nrrf_reference.test\n多路检索的 RRF 融合排名\n2. 性能自测：静态检索、持续更新各一轮\n准备比赛提供的固定数据 tests/performance/multimodal_search/data、Python 依赖 PyMySQL 和已编译的 build/bin/src/observer/seekdb。确认 2881、19130、18080 端口空闲。相关的测试代码也都在代码仓库中（最新提交）\nBash\n运行代码\n复制代码\n1\npython3 tests/performance/multimodal_search/run_throughput_stack.py\n......\n脚本自动启动 seekdb、Mock AI 和适配器，完成测试后停止这些进程。终端会打印结果目录，打开其中的 benchmark/summary.json。用 performance_passed 判断是否通过，用 scenarios.static.query_qps 和 scenarios.update.query_qps 查看两项吞吐成绩， 两项之和就是最终成绩。\n\n\n[Image #2] [Image #3] 这是决赛自测说明，题目应该已经推到 2026-competition-final 了。你先拉一下最新代码，重点看这几块：\n1. 上游新增的几个提交改了哪些内核模块，和我们之前准备的补丁包兼容性怎么样；\n2. database_adapter.py 和 throughput.py 里的表结构、建索引时机、查询 SQL 写法和门槛阈值；\n3. 本地 8 个 mysqltest 和跑分脚本的依赖环境。\n先摸清底细再动手编。",
-      "idx": 0
-    },
-    {
-      "time": "2026-12-05T00:01:29",
-      "kind": "actions",
-      "text": "[执行了 3 次工具操作，命令和原始输出略]",
-      "idx": 1
-    },
-    {
-      "time": "2026-12-05T00:01:42",
-      "role": "assistant",
-      "kind": "text",
-      "text": "在拉 seekdb 上游了（`git fetch origin`，在后台跑），拉完我先看 `2026-competition-final` 上新加的 4 个提交和 `multimodal_search` 测试、性能脚本，再给你汇总。",
-      "idx": 2
-    },
-    {
-      "time": "2026-12-05T00:02:17",
-      "role": "user",
-      "kind": "text",
-      "text": "WSL 里记得用 bash -lc 跑 git，走登录 shell 的代理，不然拉 GitHub 会很慢。",
-      "idx": 3
-    },
-    {
-      "time": "2026-12-05T00:02:20",
-      "kind": "actions",
-      "text": "[执行了 11 次工具操作，命令和原始输出略]",
-      "idx": 4
-    },
-    {
-      "time": "2026-12-05T00:03:04",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "425\t                scenarios=scenarios, performance_passed=passed, contest_passed=False,",
-      "idx": 5
-    },
-    {
-      "time": "2026-12-05T00:03:08",
-      "kind": "actions",
-      "text": "[执行了 9 次工具操作，命令和原始输出略]",
-      "idx": 6
-    },
-    {
-      "time": "2026-12-05T00:04:57",
-      "role": "assistant",
-      "kind": "text",
-      "text": "## 推送时间\n\nGitHub 记录的推送时间是**北京时间 12-05 07:55:40**，`2026-competition-final` 从 30a2eac12 快进到 c41d1c500，和 8 点公布对得上。提交本身是出题方提前做好的：c41d1c500 是北京时间 12-04 18:38 提交的，其余三个是 12-03 rebase 的。\n\n## 新基线\n- **改动内容**：旧 final 加 4 个提交，分别是 AI 函数增强、异步 AI 列 + 评测网关、File SQL（`read_json`/`read_csv`/parquet）、多模测试套件 + 性能脚本。\n- **和我们的准备很接近**：src 和我们熟悉的旧 `enhancement-ai`（a0adadd62）只差 144 个文件，大多是小改动。不是 18:18 那次担心的 Rust WAL 新上游。这个分支也还有 `mysqltest.py`。\n- **补丁能打上**：在新基线上试打（只检查文本能不能打上，没编译），ai 族 30 个里 28 个能打上，只有 P8b、Z4D 冲突，但这两个的 final 版能打上；final 族 25/25。日志在 `<lab>/contest/checkapply/`。\n- **构建依赖没变**：src 以外只改了 `rust/config/parameters.yaml` 和 tools，现有的构建环境应该能直接用。\n\n## 评测在比什么（读了 `throughput.py` 和 `database_adapter.py`）\n- **成绩**：静态 QPS 加更新 QPS。每个场景用 32 个并发查询线程跑 10 秒，前提是正确性门槛都过：\n  - 每个分桶的 recall ≥ 0.95、NDCG ≥ 0.90；\n  - 错误率为 0；\n  - 更新后向量就绪的 P99 ≤ 30 s。\n- **官方截图的基线**：30.7 + 29.25 = **59.95**，P99 3.6–4.5 s。\n- **数据量很小**：2000 行，**向量只有 4 维**，128 条查询循环跑。所以每条查询要大约 1 秒很反常，提升空间很大。\n- **表结构**：`docs` 是主键表 `(tenant_id, doc_id)`；`text_vec`/`image_vec` 是异步 AI 列，由 Mock 生成向量；两个列上各建一个 HNSW 索引（m16，ef_search 200）；全文索引用 ngram，建在 title+description 上。\n- **一条查询的 SQL**：\n  - 每条都带两个过滤：`tags_all` 用 JSON_CONTAINS，权限条件是 `visibility='public' OR JSON_CONTAINS(allowed_principals…)`；\n  - 4 种路由（文搜文、文搜图、图搜图、四路联合）乘 4 档选择率（all / 1% / 0.1% / 0.01%），各 32 条；\n  - 每一路是 `ORDER BY cosine_distance … APPROXIMATE LIMIT 100`，然后在 SQL 里做 RRF：ROW_NUMBER 窗口、UNION ALL、GROUP BY，再 LEFT JOIN 回表做合法性复核。\n- **适配器每条查询的开销**：新建一个连接，执行 5 条 SET，`START TRANSACTION WITH CONSISTENT SNAPSHOT`，`SELECT … LIMIT 1`，主查询，回滚，关闭连接。\n- **更新场景**：每秒 1 个写，共 10 个，包括 upsert、delete 和 CSV 的 `import_batch`，再用 `wait_ready` 轮询向量和索引是否就绪。\n\n我们准备的 1M 向量那批优化在 2000 行上大多用不上。这道题拼的是单条查询的固定开销和 32 并发下的扩展性。慢在哪里还没测，先不猜。\n\n## 要你确认的三件事\n1. **只能改内核吗？** `database_adapter.py` 在我们仓库里，但它的标题写着\"shared student benchmark harness\"。我推测平台用的是他们自己那份，所以默认只改 seekdb 内核。规则里有没有说能不能改它？\n2. **往哪个 fork 推？** 提交要用\"fork 加带 PAT 的 HTTPS URL\"。`<redacted>/seekdb` 是公开 fork，按之前的约定不往那里推。实际交给你同学推，还是另开一个私有 fork？\n3. **对话记录**：Prompt 分要的 `agent/conversation.json` 必须和代码在同一个提交里。之前写的 `work/conv-export/export_conversation.py` 可以拿来改，最后生成。\n\n## 下一步（等你点头）\n1. 建比赛用的 worktree：`<seekdb>-contest`，基于 c41d1c500，用 `build_capped.sh` 编译，机器现在空闲。\n2. 本地跑 8 个 mysqltest 和 `run_throughput_stack.py`，拿到自己的基线，和官方的 59.95 对照。\n3. 把查询 SQL 单独拿出来，按路由和选择率分档计时，再用 EXPLAIN 和 perf 找出 1 秒花在哪里。\n\n现在就开始第 1 步吗？",
-      "idx": 7
-    },
-    {
-      "time": "2026-12-05T00:12:17",
-      "role": "user",
-      "kind": "text",
-      "text": "推送目标就用 https://github.com/<redacted>/seekdb 的 2026-competition-final 分支，conversation.json 最后再统一导出，现在先不用管。\n\n有几个关键判断你先按这个思路往下查：\n1. 只改 seekdb 内核（src/ 下面），tests/performance 里的适配器和压测器一律不动。\n2. 别被本地 2000 行的数据迷惑了，manifest.json 里写着 profile: development-only，附注也提示了 \"Small public dataset; not a memory pressure configuration\"，而且 FTS 标签只是开发用的。正式评测的数据规模和内存压力可能大得多，不能只盯着 2000 行的固定开销改，我们之前在 1M 向量上沉淀的那些优化思路，到正式集上可能才是大头。可以先按开发集分布造一份可放大的基准集（S4）验证扩展性。\n3. 怀疑一（过滤条件太严）：每条查询既带租户/权限 OR + JSON_CONTAINS，又叠了 tags 的 JSON_CONTAINS，高选择率分桶下 LIMIT 100 根本凑不满。去查优化器给这种 SQL 选了 pre-filter 还是 post-filter，候选不够时执行器有没有反复扩 ef 甚至整图重扫退化。\n4. 怀疑二（delta buffer 堆积）：表是主键表 + 异步 AI 列，建索引和 update 写入后，向量到底是直接进了 HNSW snapshot 还是全压在 delta buffer 里拖慢了查询扫描？先从代码和内部表把数据分布摸清楚。\n5. 异步 AI 列流水线（S3）：如果正式集放大到十万级，reset 阶段全量导入 + AI 列回填 + 建索引能不能压进 600 s 门槛？把入队、worker 领取和写回吞吐也一起摸清。",
-      "idx": 8
-    },
-    {
-      "time": "2026-12-05T00:12:42",
-      "kind": "actions",
-      "text": "[执行了 7 次工具操作，命令和原始输出略]",
-      "idx": 9
-    },
-    {
-      "time": "2026-12-05T00:17:13",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "S1 filtered ANN path analysis",
-      "brief": "## 任务 S1：带过滤的向量 ANN 查询路径（用户的头号嫌疑：\"过滤条件太严，LIMIT 100 永远凑不满\"）\n单路查询形如（见 database_adapter.py 的 search_sql / acl / predicate）：\n```\nSELECT d.tenant_id,d.doc_id,d.content_version,cosine_distance(d.text_vec,'[4 维]') AS distance\nFROM docs d\nWHERE d.tenant_id=1 AND (d.visibility='public' OR JSON_CONTAINS(d.allowed_principals,'\"user:alice\"') OR JSON_CONTAINS(d.allowed_principals,'\"group:buyers\"'))\n  AND JSON_CONTAINS(d.tags,'\"<tag>\"') AND d.text_vec IS NOT NULL\nORDER BY cosine_distance(d.text_vec,'[..]') APPROXIMATE LIMIT 100\n```\n表 docs：PRIMARY KEY(tenant_id,doc_id)（索引组织表），text_vec/image_vec 是 VECTOR(4) 的异步 AI 列，HNSW 索引 `WITH(distance=cosine,type=hnsw,lib=vsag,m=16,ef_construction=200,ef_search=200)`，在数据导入且 AI 列算完之后才建。查询按 tags 过滤分 4 档选择率 all/1%/0.1%/0.01%；四路联合查询把 fts + 3 路向量各自 LIMIT 100 放进 CTE，再用 ROW_NUMBER/UNION ALL/GROUP BY 做 RRF，最后 LEFT JOIN 回 docs 复核合法性。每条查询的事务是 REPEATABLE READ + START TRANSACTION WITH CONSISTENT SNAPSHOT。\n\n要回答：\n1. 优化器对这种 WHERE（JSON_CONTAINS、OR、IS NOT NULL、主键前缀 tenant_id=）选哪种向量计划：pre-filter / post-filter / iterative post-filter / adaptive；选择依据是什么（选择率怎么估，JSON_CONTAINS 估多少）。\n2. 过滤后不足 100 条时执行器怎么做：迭代扩大 ef？重新搜索？扫完整个图？退化成暴力？每轮代价多少，总代价随行数 N 怎么增长。0.01% 档在 N=2000 时只有 0～1 行合格：会不会每条…[截断，原文 1891 字]",
-      "idx": 10
-    },
-    {
-      "time": "2026-12-05T00:17:34",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "S2 vector index delta buffer analysis",
-      "brief": "## 任务 S2：向量索引的数据都在哪（用户的第二嫌疑：\"向量全压在 delta buffer 里\"）\n数据流（见 database_adapter.py 的 schema / load_base / indexes / reset / mutate）：\nreset 时建表 docs（PRIMARY KEY(tenant_id,doc_id)；text_vec / image_vec 为 `VECTOR(4) AI COLUMN(AI_EMBED(...)) WITH(sync_mode='async',max_retries=3)`）→ `INSERT … SELECT … FROM read_json(...)` 导入 2000 行（AI 列先是 NULL，产生 4000 个 __all_ai_column_task）→ AI worker 调 Mock 拿向量并写回行 → 全部就绪后才 `CREATE VECTOR INDEX idx_text_vec/idx_image_vec … type=hnsw,lib=vsag,m=16,ef_construction=200,ef_search=200` + `CREATE FULLTEXT INDEX … WITH PARSER ngram` → 适配器逐行做就绪校验。update 场景每秒 1 次 upsert/delete/CSV import，AI 列异步更新向量，查询同时以 32 并发进行。\n\n要回答：\n1. 主键表上、建在 AI 列上的 HNSW 是同步还是异步维护（SYNC/ASYNC；notes/16 §4i：堆表才自动 ASYNC）？建索引时已有向量进 snapshot 还是 delta buffer？AI worker 写回向量（是 UPDATE 吗？走哪个 DML hook）在索引里以什么形式出现？\n2. 查询时 delta buffer / index_id 表 / snapshot 三者怎么读（notes/16 §4f 的 can_skip 单向状态机、check_delta_buffer_table_readnext_status 全扫、P4、W8 在新代码里的位置），每条查询的代价随 delta 行数怎么增长；update 场景写入后状态怎么变；refresh/optimize 何时触发（定时任务间隔、vector_index_optimize_duty_time 默认空窗口等在新代码里是否仍是这样）。\n3. 本场景（先导入、后建索引）下，static 查询是否其实全走 snapshot、delta 为空？update 场景 delta 会积累多少？给出能在实例里直接查的 SQL（内部表/视图）来确认。\n4. 改法：零代码（只能体现为改内核默认值）和代码（P4/W8/P6/W2…[截断，原文 1720 字]",
-      "idx": 11
-    },
-    {
-      "time": "2026-12-05T00:17:54",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "S3 AI column pipeline analysis",
-      "brief": "## 任务 S3：AI 列流水线 —— reset 时长、就绪延迟、写入路径\n现象：官方截图里 reset（2000 行 → 4000 个 AI 任务经 Mock 生成向量 → 建索引 → 适配器逐行就绪校验）超过 120 s；update 场景 ready P99 约 2.36 s（上限 30 s）。若正式数据有 10 万行，reset 可能超过 600 s 直接判失败——这是门槛风险，也是本任务最重要的问题。\n\n要回答：\n1. 新代码里异步 AI 列的完整路径：任务入队（INSERT/UPDATE/DELETE、INSERT…SELECT read_json、CSV 导入时在 ob_dml_service.cpp 等处）、__all_ai_column_task 表结构、调度器/worker（src/observer/omt/ob_ai_service.cpp）：轮询间隔、每批领取多少行、几个 worker 并发、调 Mock 是否合批（AI_EMBED 批量）、写回方式（UPDATE？版本校验怎么防乱序覆盖）、失败重试。吞吐上限在哪（每秒能完成多少任务），据此估算 4000、20 万任务各要多久。\n2. 适配器的 await_all / ready_rows / wait_ready 依赖哪些内核行为（任务表 backlog=0、向量非 NULL、ANN 点查能命中、FTS 能命中），对 N 行时哪一步最慢、是不是内核侧能加速的（例如每行一次 EXPLAIN + 点查）。\n3. 对照移植包：AIB（合批）、W5、AIS、Y3、W9 在新基线上是否适用、语义有没有变化、能把吞吐/延迟提多少（引用 31a/31b/33e 的实测）；新代码里有没有我们旧分析没覆盖的变化。\n4. Mock（benchmark/mock_ai.py）一次请求能带多少输入、每次请求代价（它每次查找都开 sqlite 连接）、--max-inflight 默认 64，作为外部上限。\n\nbinary 编好后（<seekdb>-contest/build/bin/src/observer/seekdb 存在且时间戳是今晚 19:xx 之后），你可以起实例 s3（inst.sh，端口 2931，slot 3，MEMMAX=6G）+ 自己的 Mock（端口 19230，fixture 用 ref 副本 data/model-fixture.jsonl，dimension 4）实测：建与适配器相同的表、导入开发集 documents.jsonl，测 AI 任务的完成速率和每个阶段耗时。用完 stop + destroy、关掉 Mock。\n\n产出：中文笔记 <notes>\\notes\\50c-AI列流水线与就绪.md，每个结论标【读码 file:line】/【实测】/【推断】，行号以 <see…[截断，原文 1271 字]",
-      "idx": 12
-    },
-    {
-      "time": "2026-12-05T00:18:11",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "S4 scaled benchmark dataset generator",
-      "brief": "## 任务 S4：造\"放大版\"评测数据集，能直接喂给官方压测器\n评测代码只读副本：<lab>/contest/ref-c41d1c500/tests/performance/multimodal_search/（data/、benchmark/throughput.py、benchmark/lib/oracle.py、benchmark/lib/adapter.py、benchmark/mock_ai.py、database_adapter.py、run_throughput_stack.py、config/）。**不要改这个副本**。\n\n1. 读懂 data/ 下各文件的格式和相互关系：manifest.json（files 的 sha256、scenarios 的 windows/checkpoints、dataset_checksum、limits）、base/documents.jsonl 与 documents.csv、model-fixture.jsonl（Mock 用 model+type+value 查向量，未知输入直接失败）、searches.jsonl（压测循环用的 128 条查询，带 bucket）、initial/static-N/update-N 的 queries/truth/rows、*-writes.jsonl（upsert/delete/import_batch、affected_keys、ready_probe 约束）、append-*.csv、exact-feasibility.json、quality.json；benchmark/lib/oracle.py 的 judge 逻辑（truth 里 legal / 期望命中 / NDCG 怎么算，FTS 路怎么处理）；throughput.py 的 validate_plan 约束；database_adapter.py 的 load_base / checked_file（只接受 base/documents.jsonl 和 append-数字-数字.csv）以及 mock_health 写死 dimension==4。\n2. 写生成器 <lab>/contest/scale/gen.py（python3 标准库，不依赖 seekdb）：参数 --rows N --out DIR --seed S。生成与开发集同结构、同分布特征的数据：维度保持 4；tags 选择率分档 all/1%/0.1%/0.01%（N 变大后每档合格行数随之变大）；visibility/allowed_principals 权限分布；文本含可被 ngram 全文检索命中的词；图片 uri + revision；update 写计划保持 ready_probe 约束。按 oracle 的口径精确计…[截断，原文 2679 字]",
-      "idx": 13
-    },
-    {
-      "time": "2026-12-05T00:18:15",
-      "kind": "actions",
-      "text": "[执行了 10 次工具操作，命令和原始输出略]",
-      "idx": 14
-    },
-    {
-      "time": "2026-12-05T00:20:28",
-      "role": "assistant",
-      "kind": "text",
-      "text": "先报个进度：\n\n- **编译**：基线快编完了。`build.py init` 用了 47 秒，编译走的是磁盘缓存，进度 2730/2921。\n- **子 agent**：4 个都在跑，S1 过滤 ANN、S2 delta、S3 AI 列流水线、S4 放大版数据集。\n- **工具**：已经写好，都在 `<lab>/contest/`：\n  - `bench.sh`：原样跑官方压测；\n  - `mt.sh`：跑 mysqltest，端口用 2891，可以和压测同时跑；\n  - `stack_hold.py`：拉起整套服务，做完 reset 后停住；\n  - `qtime.py`：用适配器生成的 SQL 按分桶计时。\n- **开发集的过滤选择率**：我算了一下，基本印证了你的第一嫌疑。alice 能看到的合法行是 929 行。\"all\" 档不带 tag 过滤，所以合法行是 929；1pct 档只有 **9 行**，0.1pct 和 0.01pct 档各只有 **1 行**。也就是说 3/4 的查询每一路 `LIMIT 100` 都不可能凑满。\n\n编译完成后，我会先跑 mysqltest 和官方基线压测，然后拉起数据逐条计时。",
-      "idx": 15
-    },
-    {
-      "time": "2026-12-05T00:21:21",
-      "kind": "actions",
-      "text": "[执行了 12 次工具操作，命令和原始输出略]",
-      "idx": 16
-    },
-    {
-      "time": "2026-12-05T00:25:38",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "[       OK ] multimodal_search.vector_ann (1.703s)\n[       OK ] multimodal_search.vector_routes (0.070s)\n[       OK ] multimodal_search.vector_transaction (0.074s)",
-      "idx": 17
-    },
-    {
-      "time": "2026-12-05T00:25:40",
-      "kind": "actions",
-      "text": "[执行了 7 次工具操作，命令和原始输出略]",
-      "idx": 18
-    },
-    {
-      "time": "2026-12-05T00:26:45",
-      "role": "user",
-      "kind": "text",
-      "text": "向量检索那 3 个基础用例过了，说明底层 HNSW 索引主链路是通的；剩下挂掉的 3 个刚好对应三块独立的新特性，别混在一个分支里改，拆三个独立 worktree 并行修，定位更干净：\n1. FA（typed_embedding_input）：查 AI 列表达式的函数白名单（比如 NULLIF）以及 AI_EMBED 对 NULL 或缺失输入字段的语义——输入为空时必须直接求值返回 NULL，绝对不能发请求打 Mock。\n2. FB（ai_dependency_rollback）：这里有两个核心状态机问题：一是 UPDATE 时必须按依赖列新旧值是否真变化（NULL 安全比较）做增量脏判定，改无关列或幂等更新不能把已有向量清掉、也不能建重复任务；二是 __all_ai_column_task 的入队必须跟随用户事务，同一事务内可见、随 ROLLBACK 彻底回滚，不能走独立自治事务。\n3. FC（file_import_formats）：排查 read_csv / read_json / read_parquet 和 COPY TO ... HEADER 的边界，重点看含换行符与双引号的 CSV 转义、嵌套 JSON 数组/对象保留为文本，以及导入冲突时的整批原子回滚。",
-      "idx": 19
-    },
-    {
-      "time": "2026-12-05T00:27:54",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "FA typed embedding + NULLIF fix",
-      "brief": "## 你的任务 FA：AI 列表达式白名单 + AI_EMBED 的 NULL 语义 + typed（文本/图片）embedding 输入\n要让这两件事通过：\n1. mysqltest `multimodal_search.typed_embedding_input`（用例 <seekdb>-fa/tools/deploy/mysql_test/test_suite/multimodal_search/t/typed_embedding_input.test，期望结果 r/mysql/typed_embedding_input.result）。要点：\n   - `AI_EMBED(model, NULL)` 返回 NULL（现在报 5083）；`AI_EMBED(model, JSON_OBJECT('type','image_uri','image_uri',NULL))`、`JSON_OBJECT('type','text','text','')` 返回 NULL，且**不发任何模型请求**（用例里 `ai_column_mock.py assert 19129 no-requests`）。\n   - 同步路径 `INSERT INTO outputs SELECT id, AI_EMBED(model, payload, 4) FROM inputs`：payload 是 JSON 列（typed 文本/图片，含缺图行）→ 缺输入的行得 NULL，其余正确；mock 断言 `typed-embedding` 检查请求里确实是 typed 输入（去看 tools/deploy/mysql_test/test_suite/ai_function/include/ai_column_mock.py 里 assert typed-embedding 检查什么、它接受什么请求格式）。\n   - 异步 AI 列 `v VECTOR(4) AI COLUMN(AI_EMBED(m, JSON_OBJECT('type','image_uri','image_uri',NULLIF(uri,''),'image_revision',revision),4)) WITH(sync_mode='async',max_retries=2)`：建表要允许 NULLIF；worker 求值 typed 图片输入要成功；`UPDATE docs SET revision=8` 后 v 立即为 NULL（依赖列变了）；ROLLBACK 后 v 恢复。\n2. 官方性能压测的适配器能建表并跑通 AI 列：<seekdb>-fa/tests/performance/multimodal_search/database_adapter.py 的 schema()：\n   - `text_v…[截断，原文 4827 字]",
-      "idx": 20
-    },
-    {
-      "time": "2026-12-05T00:28:21",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "FB AI column dependency + tx tasks",
-      "brief": "## 你的任务 FB：AI 列依赖追踪 + 任务随用户事务\n让 mysqltest `multimodal_search.ai_dependency_rollback` 通过（用例 <seekdb>-fb/tools/deploy/mysql_test/test_suite/multimodal_search/t/ai_dependency_rollback.test，期望 r/mysql/ai_dependency_rollback.result）。基线实测（差异）：\n```\nnoop_preserves_vectors       期望 1，实际 NULL   ← UPDATE text_source=text_source,image_source=image_source（值没变）把两列向量都清空了\nnoop_no_tasks                期望 1，实际 0      ← 而且建了任务\ntext_only_invalidation       期望 1，实际 NULL\none_dependency_task          期望 1，实际 0      ← 只改 text_source 应只建 1 个任务（只失效 text_vec）\nrollback_restores_modalities 期望 1，实际 NULL\nimage_only_invalidation      期望 1，实际 NULL\nmetadata_keeps_vectors       期望 1，实际 NULL   ← 改非依赖列 tag 不应动向量\nmetadata_no_tasks            期望 1，实际 0\ninsert_two_tasks             期望 1，实际 0      ← 事务内 INSERT 一行，同一事务里应能看到 2 个任务行\nrollback_removes_insert      1 OK\nrollback_removes_tasks       期望 1，实际 0      ← ROLLBACK 后任务行应消失\n```\n（后面几项可能是前面清空向量引起的连锁反应，先修根因再重测。）\n需要的语义：UPDATE 时按\"依赖列的值是否真的变化\"（新旧值比较，NULL 安全）决定每个 AI 列是否失效：变化 → 该 AI 列置 NULL + 为它生成任务；没变 → 保留旧向量、不建任务；只改非依赖列 → 都不动。任务行（oceanbase.__all_ai_column_task）要在用户事务内写入：同一事务内可见、随 ROLLBACK 消失、随 COMMIT 生效；ROLLBACK 后向量恢复原值。题面还要求\"模型请求乱序返回时旧向量不能覆盖新记录；进程重启后待处理的派生任务应能恢复\"——保持/核实现有的版本校…[截断，原文 4514 字]",
-      "idx": 21
-    },
-    {
-      "time": "2026-12-05T00:28:42",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "FC file SQL import fix",
-      "brief": "## 你的任务 FC：File SQL（read_csv / read_json / read_parquet / COPY TO）\n让 mysqltest `multimodal_search.file_import_formats` 通过（用例 <seekdb>-fc/tools/deploy/mysql_test/test_suite/multimodal_search/t/file_import_formats.test，期望 r/mysql/file_import_formats.result；fixture 在 ../data/，由 include/prepare_file_data.py 安装）。基线实测：第 18 行 `INSERT INTO imported SELECT id,title FROM read_csv('$MM_FILE_DIR/docs.csv')` 报 4070 Invalid data。这个 CSV 是同一用例里 `COPY (SELECT 1 AS id,'中文鞋子' AS title UNION ALL SELECT 2,CONCAT('quoted \"value\"',CHAR(10),'line2')) TO '...docs.csv' (FORMAT CSV, HEADER)` 导出的（带表头、带双引号转义、字段里有换行、UTF-8 中文）。后面还要过：read_json(newline_delimited) 往返、嵌套 JSON 字段（数组/对象/空容器保留为 JSON 文本插进 JSON 列）、read_parquet（INT64 id + UTF8 BYTE_ARRAY title，单 row group，未压缩 PLAIN DataPageV1）、事务内导入回滚、主键冲突整批原子失败（1062）。第一个错误修好后后面可能还有，逐个修。\n\n性能压测适配器也用这些（<seekdb>-fc/tests/performance/multimodal_search/database_adapter.py）：\n- load_base：`INSERT INTO docs(tenant_id,doc_id,title,description,image_uri,image_revision,tags,created_at,visibility,allowed_principals,content_version) SELECT tenant_id,doc_id,title,description,image_uri,image_revision,tags, CAST(REPLACE(REPLACE(created_at,'T',' '),'Z','') AS DATETIME),visibility,allowed_p…[截断，原文 3749 字]",
-      "idx": 22
-    },
-    {
-      "time": "2026-12-05T00:28:51",
-      "kind": "actions",
-      "text": "[执行了 12 次工具操作，命令和原始输出略]",
-      "idx": 23
-    },
-    {
-      "time": "2026-12-05T00:37:30",
-      "role": "user",
-      "kind": "text",
-      "text": "本地做剖析的时候内存限制可以适当放宽一点，32G/40G 都行，先把 bottleneck 测准。另外刚确认了评测机规格是 24 核、48G 内存，最终合入的方案和默认内存参数必须在这个配置下稳跑，不能 OOM。",
-      "idx": 24
-    },
-    {
-      "time": "2026-12-05T00:38:01",
-      "role": "assistant",
-      "kind": "text",
-      "text": "你同意放宽了，我按 32G / 40G 起剖析实例。另外记下：**评测机是 24 核、48G 内存**，最终方案要保证在这个配置下没有任何异常。",
-      "idx": 25
-    },
-    {
-      "time": "2026-12-05T00:38:04",
-      "kind": "actions",
-      "text": "[执行了 9 次工具操作，命令和原始输出略]",
-      "idx": 26
-    },
-    {
-      "time": "2026-12-05T00:40:38",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "adapter path conc=32: QPS=245.1 ok=2451 failures=7 p99=1153.9 ms  (window <lab>/contest/probe/run/adapter-window-194027)",
-      "idx": 27
-    },
-    {
-      "time": "2026-12-05T00:40:51",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 28
-    },
-    {
-      "time": "2026-12-05T00:41:12",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "adapter path conc=32: QPS=235.9 ok=2359 failures=7 p99=1158.3 ms  (window <lab>/contest/probe/run/adapter-window-194101)",
-      "idx": 29
-    },
-    {
-      "time": "2026-12-05T00:41:22",
-      "kind": "actions",
-      "text": "[执行了 4 次工具操作，命令和原始输出略]",
-      "idx": 30
-    },
-    {
-      "time": "2026-12-05T00:43:36",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "PA filtered ANN path perf",
-      "brief": "## 你的任务 PA：带过滤向量查询路径的内核优化（大规模优先）\n必读两份已完成的分析：<notes>\\notes\\50a-过滤向量查询路径.md（S1）和 <notes>\\notes\\50b-向量索引数据分布与delta.md（S2）。要点：\n- 适配器每路查询 `WHERE tenant_id=? AND (visibility='public' OR JSON_CONTAINS(allowed_principals,..) OR ..) AND JSON_CONTAINS(tags,..) AND col IS NOT NULL ORDER BY cosine_distance(col,?) APPROXIMATE LIMIT 100`，主键表、HNSW SYNC、数据全在 snapshot（delta 不是问题）。\n- 四档都走 VECTOR INDEX ADAPTIVE SCAN (PRE-FILTER)：扫租户前缀、逐行算 JSON_CONTAINS，合格行 ≤2 万就精确暴力；JSON_CONTAINS 默认选择率 0.5。\n- 结果不足 limit 时空结果兜底把整套前过滤再跑一遍（ob_das_hnsw_scan_iter.cpp:848-894、:1588）→ ×2（S1 的 A）。\n- 'all' 档无统计时错排成 PRE，100 万行 505 ms/条，迭代只要 2–4 ms；计划记忆窗口 CHANGE_PATH_WINDOW_SIZE=30（S1 的 B1/B2）。\n- 迭代路径 ef 下限 2k→4k 可把最低召回 0.94→1.0（S1 的 D）；S2 在 100 万行随机数据上看到迭代路径 recall@100 只有 0.57（偏悲观、待验）。\n- 前过滤每行代价：10 万行 ACL 过滤 59.5 ms/路（major 后 27.9）；JSON_CONTAINS 约占扫描 CPU 20%（S1 的 C2：按执行缓存常量候选）。\n按 收益×把握/改动量 排序实现：先 A，再 B（B1/B2），再 D，再 C2；每一项单独提交、单独测。不要让 tag 档走迭代，不要调低暴力阈值（S1 实测更慢）。任何改动都**不能降低召回**（正确性优先：这是门槛）。\n\n## 测量方法（不需要 AI 列，向量直接灌）\n- 工具（主 agent 写的，可直接用）：<lab>/contest/probe_load.py（建与适配器同结构的表、普通 VECTOR(4) 列直接灌 oracle_documents 里的向量、建同样的索引，写 RUN/env.json）、<lab>/contest/qtime.py（用适配器自己的 search_sql 按分桶/路由计时，--split --explain --conc N）。用法看文件头。\n- 数据：开…[截断，原文 3740 字]",
-      "idx": 31
-    },
-    {
-      "time": "2026-12-05T00:43:48",
-      "role": "assistant",
-      "kind": "text",
-      "text": "PA 已派出。S2 也完成了：问题不在 delta buffer。索引是同步维护的，reset 时数据全部进了 snapshot，update 场景每个索引只积累约 40 行 delta。随规模变慢的是**前过滤要把整个租户的行扫一遍**，10 万行时每路 59.5 ms，做完 major 后减半。这条线已经并进 PA 的任务。\n\n现在在跑的：\n- **修复**：FA（AI 列表达式 / typed 输入）、FB（依赖追踪）、FC（File SQL，已有 3 个提交）；\n- **分析**：S3（AI 流水线吞吐，这是 reset 600 s 门槛在大数据上的风险）；\n- **性能**：PA（过滤 ANN 路径）。\n\nFA 一落地，我就用真实的 AI 列表跑官方压测，查官方基线只有 30 QPS 的真正原因。",
-      "idx": 32
-    },
-    {
-      "time": "2026-12-05T00:44:11",
-      "kind": "actions",
-      "text": "[执行了 7 次工具操作，命令和原始输出略]",
-      "idx": 33
-    },
-    {
-      "time": "2026-12-05T00:45:59",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "adapter path conc=32: QPS=139.9 ok=1399 failures=6 p99=1183.9 ms  (window <lab>/contest/probe/run/adapter-window-194536)\nadapter path conc=32: QPS=234.5 ok=2345 failures=9 p99=1134.7 ms  (window <lab>/contest/probe/run/adapter-window-194549)",
-      "idx": 34
-    },
-    {
-      "time": "2026-12-05T00:46:21",
-      "kind": "actions",
-      "text": "[执行了 9 次工具操作，命令和原始输出略]",
-      "idx": 35
-    },
-    {
-      "time": "2026-12-05T00:47:15",
-      "role": "user",
-      "kind": "text",
-      "text": "停一下，方向要收一收，别在合成数据上越走越远。S1/S2/S4 摸清机制就够了，后面全部切回官方开发集和官方压测脚本，只拿官方测试的实测结果作为合入依据，合成数据停掉。另外线上总共只有 5 次正式提测机会，绝不能拿线上环境当调试器。先把门槛修过：按 FB → FA → FC 的顺序合并，确保 8 个 mysqltest 全过、官方压测能跑通，再基于真实基线做 perf 抓瓶颈。",
-      "idx": 36
-    },
-    {
-      "time": "2026-12-05T00:49:41",
-      "role": "assistant",
-      "kind": "text",
-      "text": "已按新原则调整完：\n\n- **官方压测目录**：`<lab>/contest/official/tests/performance/multimodal_search`，从 c41d1c500 原样导出，只替换了 3 个 CSV。已校验只有这 3 个文件和官方不同，manifest 校验通过。`bench.sh` 现在默认用它。\n- **合成数据**：停用。S1、S2、S4 已经结束；S3 和 PA 收到通知，正在收尾并关掉各自的实例。我的剖析实例 2901 已经停止并销毁，没用上的 pb worktree 也删掉了。\n- **记忆**：已改成\"只以官方测试为准\"，并写进了你定的顺序和\"5 次提交不在平台上调试\"。\n- **修复进度**：FC 已完成，`file_import_formats` 通过。FA（4bdbabe8e）和 FB（d0e9ac9dc）都有提交了，还在自测。等它们都回报后，我按 FB → FA → FC 合进 `contest/main`，用同一个 binary 跑全部 8 个 mysqltest 和官方压测。\n\n有一点和你对齐：之前用合成数据得出的结论（AI 排空速度随行数平方级变慢、前过滤随规模线性变慢）都只记作背景，不作为取舍依据。官方开发集上的真实瓶颈，等过了门槛、拿到基线后再用官方数据分档计时，加上 perf 来定位。",
-      "idx": 37
-    },
-    {
-      "time": "2026-12-05T00:51:03",
-      "role": "assistant",
-      "kind": "text",
-      "text": "FA 完成了：`typed_embedding_input` 通过，ai_function 11/11 没有回归。适配器那张表用 2000 行冒烟：45 秒排空，没有失败任务，缺输入的行一次请求都没发。还剩 FB。我先试合一下 FA 和 FC，看会不会冲突。",
-      "idx": 38
-    },
-    {
-      "time": "2026-12-05T00:51:05",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 39
-    },
-    {
-      "time": "2026-12-05T00:51:17",
-      "role": "assistant",
-      "kind": "text",
-      "text": "合并脚本 `integrate.sh` 已经写好：依次合并、编译、冻结 binary，遇到冲突就停下。等 FB 回报后立刻执行。",
-      "idx": 40
-    },
-    {
-      "time": "2026-12-05T00:53:24",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 41
-    },
-    {
-      "time": "2026-12-05T00:53:34",
-      "role": "assistant",
-      "kind": "text",
-      "text": "S3 也收尾了，实例和 Mock 都已关闭。它删的只是自己的临时数据，S4 的数据目录都还在。S3 的建议里，和官方测试直接相关的有两条：\n- **R4**：模型请求断连时加退避、不消耗任务的重试次数。这是为了在评测机上 reset 不至于因为 Mock 脆弱而失败。\n- AI worker 在空闲时会不会一直轮询任务表、和查询抢 CPU。这一点要在官方压测里用 perf 确认。\n\n现在等 FB 收尾，然后合并、跑官方测试。",
-      "idx": 42
-    },
-    {
-      "time": "2026-12-05T00:54:58",
-      "role": "assistant",
-      "kind": "text",
-      "text": "PA 收尾了，只留了一项改动 A（提交 051300586，+5 行）：前过滤的精确暴力扫描结束后，结果不满 limit 时不再整套重跑一遍。开发集上：\n- tag 档单路从 1.8 ms 降到 1.1 ms，128 条 SQL 合计少了 27%；\n- 用官方 `oracle.judge` 评，16 个桶的 recall 和 NDCG 都还是 1.0；\n- 基线能过的 5 个用例都通过。\n\n这项先作为候选，等拿到合并后的基线分数，再用官方压测新旧交替跑来决定留不留。\n\nPA 提到\"建连 + 5 个 SET 要 6–7 ms\"，这个数字被客户端 PyMySQL 1.2 每次新建 SSL 上下文的开销抬高了。用老版本 PyMySQL 量，seekdb 端建连大约 0.9 ms。所以这一项不能当成内核瓶颈。\n\n现在只等 FB。",
-      "idx": 43
-    },
-    {
-      "time": "2026-12-05T00:55:01",
-      "role": "user",
-      "kind": "text",
-      "text": "合并前再卡死三个点：\n1. 评分指标别只盯着 QPS，赛题说明里提了综合考量，查询 P99 和更新后向量就绪延迟（ready P99）也很可能算分，后面每次做 A/B 都把这三项一起记下来。\n2. 正确性远不止这 8 个公开 mysqltest。题面明确写了「乱序返回不能覆盖新值」和「重启后任务能恢复」，而且 throughput.py:342 里也列着 database_ai_columns、typed_image_input、database_fusion、snapshot_reads、ready_includes_indexes、full_process_resources、concurrent_visibility_audit 这些能力检查。千万不能为了凑过 8 个用例把版本校验或任务状态机改坏了。8/8 过了以后，拿我们之前写的故障注入和 kill -9 混沌脚本专门把乱序返回和重启恢复压一遍。\n3. 资源方面，评测机是 24 核 48G，虽然开发集 manifest 没卡死内存上限，但正式集很可能会卡，每次压测都要盯紧 resource_peaks 里的 RSS 峰值和任务积压量。",
-      "idx": 44
-    },
-    {
-      "time": "2026-12-05T00:55:11",
-      "role": "assistant",
-      "kind": "text",
-      "text": "收到，三点都纳入计划：\n\n1. **评分口径**：题面原话是\"综合比较查询吞吐量（QPS）、查询 P99 延迟和更新后向量就绪延迟\"。本地脚本只把两个 QPS 相加，但正式排名可能把 P99 和就绪延迟也算进去。所以每次 A/B 都同时记录三项：QPS、P99、ready P99。AI 流水线的延迟（S3 的 R2：worker 抢队首、抢租约）也重新列为候选。\n2. **正确性不只看 8 个测试**：过了门槛之后，专门验两项：\n   - **乱序返回**：旧向量不能覆盖新值，也就是版本校验；\n   - **重启恢复**：写入后在排空中途杀掉 seekdb，重启后任务要全部完成。\n\n   官方压测要求的 7 项能力也要逐项确认。准备赛时我们写过一个 AI 列正确性检查器（`W5/y4/check.sh`，能注入故障、对拍版本），我会评估它能不能改到新基线上用。\n3. **资源**：每次压测都记录 `resource_peaks`（RSS 峰值、积压任务数、最老任务的等待时长），作为对比项之一。\n\n我先把这些写进记忆，然后继续等 FB。",
-      "idx": 45
-    },
-    {
-      "time": "2026-12-05T00:55:14",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 46
-    },
-    {
-      "time": "2026-12-05T00:55:21",
-      "role": "assistant",
-      "kind": "text",
-      "text": "准备赛时写的 Y4 检查器正好覆盖这两项：随机并发 DML、注入故障并乱序返回的假上游、`kill -9` 加停启的混沌测试，最后逐行核对向量和任务表。新基线的 AI 列 worker 代码和当时的 enhancement-ai 一样，所以它大概率可以直接用。合并后，我在合并版 binary 上跑 seed 1–3，专门验重启恢复和乱序覆盖；同时在基线上跑一遍作对照。现在等 FB。",
-      "idx": 47
-    },
-    {
-      "time": "2026-12-05T00:55:35",
-      "role": "assistant",
-      "kind": "text",
-      "text": "FB 完成了，`ai_dependency_rollback` 通过。它还在 worker 池启动时把 RUNNING 状态的任务改回 PENDING：kill -9 后重启，任务恢复时间从约 300 s 缩短到 5 s 以内。现在按 FB → FA → FC 的顺序合进 `contest/main` 并编译。",
-      "idx": 48
-    },
-    {
-      "time": "2026-12-05T00:55:37",
-      "kind": "actions",
-      "text": "[执行了 4 次工具操作，命令和原始输出略]",
-      "idx": 49
-    },
-    {
-      "time": "2026-12-05T00:56:49",
-      "role": "assistant",
-      "kind": "text",
-      "text": "Y4 检查器覆盖得很全：模型返回带延迟和抖动（会产生乱序）、断连、429、超时、`kill -9` 混沌，中途还会 ALTER AI 列，最后逐行核对。官方压测跑完后，我就在合并版上跑 Y4 的 seed 1–3，每个 180 s。要是不通过，再拿基线跑一遍，区分是我们引入的问题还是原本就有的。",
-      "idx": 50
-    },
-    {
-      "time": "2026-12-05T00:57:00",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 51
-    },
-    {
-      "time": "2026-12-05T00:57:01",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "[       OK ] multimodal_search.ai_dependency_rollback (0.594s)\n[       OK ] multimodal_search.file_import_formats (0.237s)\n[       OK ] multimodal_search.filter_boundaries (0.087s)",
-      "idx": 52
-    },
-    {
-      "time": "2026-12-05T00:57:02",
-      "role": "assistant",
-      "kind": "text",
-      "text": "**8 个 mysqltest 全部通过**（cases=8, failed=0），用的是合并后的 binary。官方压测还在跑。",
-      "idx": 53
-    },
-    {
-      "time": "2026-12-05T00:59:01",
-      "role": "user",
-      "kind": "text",
-      "text": "8 个用例全过了很稳。等这轮官方压测跑完、确认功能链路没问题，先把当前这版快进推到 <redacted> 的 2026-competition-final 上保底，这样手里先有一版能过门槛的。",
-      "idx": 54
-    },
-    {
-      "time": "2026-12-05T00:59:06",
-      "role": "assistant",
-      "kind": "text",
-      "text": "好。压测一跑完，我把 `contest/main`（e48026e7b）推到 <redacted>/seekdb 的 `2026-competition-final`。这是在 42ea14e0d 之上的快进，不用强推。先把推送脚本准备好：推之前会先确认远端分支还是 42ea14e0d，不是就停下。",
-      "idx": 55
-    },
-    {
-      "time": "2026-12-05T00:59:11",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 56
-    },
-    {
-      "time": "2026-12-05T00:59:31",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "SUMMARY passed=False score=None\nstatic passed=False qps=261.75 p99=1124.4149989979633 ready_p99=None err=0.0007542900245144258 unfinished=0.012068640392230812 reasons=['query_error_rate']\nupdate passed=True qps=248.20 p99=1047.465702999034 ready_p99=123.11879999833764 err=0.0 unfinished=0.012728719172633254 reasons=[]",
-      "idx": 57
-    },
-    {
-      "time": "2026-12-05T00:59:46",
-      "kind": "actions",
-      "text": "[执行了 7 次工具操作，命令和原始输出略]",
-      "idx": 58
-    },
-    {
-      "time": "2026-12-05T01:04:44",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "SUMMARY passed=False score=None\nstatic passed=False qps=260.75 p99=1115.7420729978185 ready_p99=None err=0.0001893939393939394 unfinished=0.012121212121212121 reasons=['query_error_rate']\nupdate passed=False qps=262.95 p99=161.80558300038683 ready_p99=107.36518799967598 err=0.0007508916838746011 unfinished=0.012014266941993618 reasons=['query_error_rate']",
-      "idx": 59
-    },
-    {
-      "time": "2026-12-05T01:04:50",
-      "kind": "actions",
-      "text": "[执行了 3 次工具操作，命令和原始输出略]",
-      "idx": 60
-    },
-    {
-      "time": "2026-12-05T01:08:32",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "SUMMARY passed=False score=None\nstatic passed=False qps=171.25 p99=1083.1526900001336 ready_p99=None err=0.0005729017473503294 unfinished=0.01833285591521054 reasons=['query_error_rate']\nupdate passed=True qps=158.10 p99=716.0597059992142 ready_p99=1303.0127979982353 err=0.0 unfinished=0.019838809671419714 reasons=[]",
-      "idx": 61
-    },
-    {
-      "time": "2026-12-05T01:08:38",
-      "kind": "actions",
-      "text": "[执行了 4 次工具操作，命令和原始输出略]",
-      "idx": 62
-    },
-    {
-      "time": "2026-12-05T01:12:36",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "SUMMARY passed=False score=None\nstatic passed=False qps=257.00 p99=1123.2899090027786 ready_p99=None err=0.00019212295869356388 unfinished=0.012295869356388088 reasons=['query_error_rate']\nupdate passed=True qps=258.70 p99=171.41660199922626 ready_p99=108.75519500041264 err=0.0 unfinished=0.012218403970981291 reasons=[]",
-      "idx": 63
-    },
-    {
-      "time": "2026-12-05T01:13:18",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 64
-    },
-    {
-      "time": "2026-12-05T01:15:40",
-      "role": "user",
-      "kind": "text",
-      "text": "看完这几轮压测数据，有两个点必须立刻补上：\n1. 驱动版本变量：本机装的新版 PyMySQL 每次建短连接都会重新初始化 SSL 上下文，白白多吃掉约 4 ms 客户端开销，把适配器的吞吐上限压住了。如果评测机是老版本 PyMySQL（默认不走这套 SSL 上下文初始化），客户端天花板更高，内核侧每请求 CPU 的差异才会真正体现出来。这轮 A/B 跑完后，切一版低版本 PyMySQL 复测对照，别被本机客户端驱动掩盖了真实瓶颈。\n2. 再开两条线并行推进：一条（RV）把 8 个官方用例放到 CPU 满载抢占环境下反复高压回归，同时把我们三块修复在事务反复更新回滚、空行/特殊字符串、DDL 窗口下的边界盲区全扫一遍；另一条（RL）去拆 ob_ai_service.cpp 和任务通知路径，看更新后向量就绪延迟里 worker 唤醒空等和抢租约冲突占了多少。",
-      "idx": 65
-    },
-    {
-      "time": "2026-12-05T01:18:01",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "RV gate stability and robustness",
-      "brief": "## 你的任务 RV：门槛稳定性复查（目标：正式评测时 8 个用例和压测的 reset/写入/就绪流程 100% 稳定通过）\n1. **重复跑**：用冻结 binary 把 8 个用例完整跑至少 8 遍（`SEEKDB=<lab>/contest/bin/gate1/seekdb REPO=<seekdb>-rv PORT=2896 bash -l <lab>/contest/mt.sh multimodal_search`；mt.sh 全机 flock 串行，别人的 mysqltest 可能要排队），其中至少 3 遍在 CPU 压力下跑（例如同时用 `stress-ng` 或几个 `python3 -c 'while 1: pass'` 占满一部分核——只在 <lab> 下建脚本，跑完一定杀掉），统计每个用例的通过率和耗时，任何一次失败都要查清根因（看 mt 结果目录里的 .reject / mysqltest.log / seekdb.log）。\n2. **时序敏感点审查**：读 8 个用例（<seekdb>-rv/tools/deploy/mysql_test/test_suite/multimodal_search/t/*.test），找出依赖等待/轮询/后台任务完成时间的地方（例如 AI 列就绪循环 300×0.1 s、事务内可见性、COUNT(__all_ai_column_task)），对照我们的修复代码判断在 24 核、较慢磁盘、AI worker 调度抖动下有没有可能超时或读到中间状态。\n3. **修复范围内的通用性快速审查**：对三处修复各写 5–10 条变体 SQL 探针（放在 <lab>/contest/rv/ 下，不进仓库），覆盖适配器真实用法（tests/performance/multimodal_search/database_adapter.py 的 schema/load_base/mutate/import_batch）里可能出现、而 8 个用例没覆盖的情况：只改 tags 的整行 UPDATE、同一行改了又改回原值、DELETE 后同主键再插入、CSV/JSONL 里 NULL 与空串、image_uri 为空串、image_revision 变化但 uri 不变、事务内多次 UPDATE 同一行再 ROLLBACK 等。发现问题就在你的 worktree 修。\n4. 发现的问题按严重度排序；能修的在 <seekdb>-rv（分支 contest/rv，基于 contest/main，已 init + 编好）修，每个修复单独 commit 并附验证；编译用 `<lab>/prep/build_capped.sh <seekdb>-rv auto rv-<n>`，编完把 binary 复制到 <lab>/contest/…[截断，原文 2321 字]",
-      "idx": 66
-    },
-    {
-      "time": "2026-12-05T01:18:27",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "RL AI ready latency optimization",
-      "brief": "## 你的任务 RL：降低\"更新后向量就绪延迟\"\n就绪的定义看适配器（官方副本 <lab>/contest/official/tests/performance/multimodal_search/database_adapter.py）：mutate() 提交后返回 commit_token；压测器对带 ready_probe 的写调用 wait_ready：每 50 ms 一轮，开一致性快照，查 generations、按 rowkey_predicate 查 __all_ai_column_task 的 backlog、再对该行做 ready_rows（向量非 NULL、EXPLAIN 确认走 ANN 索引并点查命中、FTS 点查命中）。所以就绪延迟 ≈ AI 任务从提交到写回完成的时间（任务入队 → worker 发现 → 调 Mock → 写回提交）+ 轮询粒度（50 ms）。\n1. **先测清楚时间花在哪**：在一个自建实例上（inst.sh，名字 rl，端口 2917，slot 1，MEMMAX=4G；起官方 Mock：`<lab>/contest/venv/bin/python <lab>/contest/official/tests/performance/multimodal_search/benchmark/mock_ai.py --host <ip> --port 19233 --fixture .../data/model-fixture.jsonl --dimension 4 --audit <lab>/contest/rl/audit.jsonl`），按适配器同样的表结构和 AI 模型配置（schema()，URL 指向 19233），做单行 upsert（改 title 或 image_uri），在提交后用高频（如 5 ms）轮询测\"任务出现 → 被领取（state 变化） → 写回完成\"各阶段时间；读 src/observer/omt/ob_ai_service.cpp（worker 循环、空闲等待/唤醒、候选查询、抢租约、写回）和 src/share/ai_service/ai_column_task_notifier.h（提交后是否唤醒 worker）找出空等。已知（S3 实测，笔记 <notes>\\notes\\50c-AI列流水线与就绪.md）：单行 update 就绪 88–119 ms；候选查询每次 ~7 ms 主要在等队首行提交；8 个 worker 抢同一队首、抢租约平均 5.4 次才成功一次。\n2. **再改**：目标是让单行任务从提交到写回尽量快（例如提交时通知唤醒 worker、空闲轮询间隔、领取路径不串行、写回少一次往返），同时**绝不破坏**：版本校验（乱序返回不覆盖新值）、重启后任务恢复、事务内任务…[截断，原文 2951 字]",
-      "idx": 67
-    },
-    {
-      "time": "2026-12-05T01:18:38",
-      "kind": "actions",
-      "text": "[执行了 3 次工具操作，命令和原始输出略]",
-      "idx": 68
-    },
-    {
-      "time": "2026-12-05T01:19:21",
-      "role": "assistant",
-      "kind": "text",
-      "text": "A/B 已经开始：官方压测轮流跑合并版（gate1）和 PA 的改动（pa2），各 2 轮，每轮都记录 QPS、P99、ready P99、RSS 峰值，以及 t=0 以外的错误数。\n\n另外留意到一个变量：评测机装的 PyMySQL 版本会影响适配器的天花板。新版每次建连都要建 SSL 上下文，大约 4 ms；老版没有这一步，天花板更高，内核快慢的影响也就更大。这一轮 A/B 结束后，我再用 PyMySQL 1.1.1 跑一轮，看看在高天花板的环境下内核改动有没有收益，避免因为本机装的是某个特定版本而误判。",
-      "idx": 69
-    },
-    {
-      "time": "2026-12-05T01:26:13",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 70
-    },
-    {
-      "time": "2026-12-05T01:26:14",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "seed 1 rc=1 : RESULT: FAIL   bin=seekdb seed=1  (312s, drain {'drained': True, 'secs': 38.3})\nseed 2 rc=0 : RESULT: PASS   bin=seekdb seed=2  (243s, drain {'drained': True, 'secs': 39.0})\nseed 3 rc=0 : RESULT: PASS   bin=seekdb seed=3  (217s, drain {'drained': True, 'secs': 19.1})",
-      "idx": 71
-    },
-    {
-      "time": "2026-12-05T01:26:32",
-      "kind": "actions",
-      "text": "[执行了 3 次工具操作，命令和原始输出略]",
-      "idx": 72
-    },
-    {
-      "time": "2026-12-05T01:26:39",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "RESULT: FAIL   bin=seekdb seed=1  (312s, drain {'drained': True, 'secs': 38.3})",
-      "idx": 73
-    },
-    {
-      "time": "2026-12-05T01:26:46",
-      "role": "assistant",
-      "kind": "text",
-      "text": "失败的 5 行都集中在 79–81 s，而 81.2 s 正好有一次\"在任务进行中 `kill -9` seekdb\"的混沌事件。也就是说，这些任务在 seekdb 被杀时正在处理，重启后一次请求都没发就直接成了 FAILED。问题指向**重启恢复路径**，而 FB 正好在这里加了\"启动时把 RUNNING 改回 PENDING\"。基线和合并版重跑 seed 1 的对照还在进行，结果出来就能判断是不是我们引入的回归。",
-      "idx": 74
-    },
-    {
-      "time": "2026-12-05T01:32:20",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 75
-    },
-    {
-      "time": "2026-12-05T01:32:36",
-      "role": "assistant",
-      "kind": "text",
-      "text": "A/B 结果（官方压测，各 2 轮；期间 RV、RL 也在用机器，所以绝对值比之前低）：\n\n| 版本 | static QPS | update QPS | update ready P99 |\n|---|---|---|---|\n| gate1（合并版） | 242.3 | 230.9 | 228 / 136 ms |\n| pa2（加了 PA 的改动） | 230.7 | 232.0 | 128 / 142 ms |\n\n**PA 的改动在官方压测上看不出收益**，QPS 的差别在噪声范围内。按规则**不合入**，原因前面分析过：QPS 卡在适配器。\n\n更要紧的是错误率：两个版本几乎每一轮都有连接重置，而且不只在 t=0，窗口中途也有（每轮 0–4 次）。在本机上，几乎每一轮都会因为 `query_error_rate` 判不通过，换哪个 binary 都一样，原因在适配器的 HTTP 层（listen 队列只有 5，加上 Python 的 GIL）。\n\n建议你考虑**向组委会反馈这个问题**：适配器 `ThreadingHTTPServer` 的 listen 队列默认只有 5，32 个并发的闭环压测下会触发 SYN cookie 和连接重置，而 `error_rate_max=0` 会让性能结果随机判失败。官方截图里基线只有 30 QPS，所以没暴露出来；实现正确、速度正常的队伍都会撞上。内核这边改不了这一层。\n\nY4 seed 1 的基线对照还在跑，出结果后告诉你重启恢复那个失败是不是我们引入的。",
-      "idx": 76
-    },
-    {
-      "time": "2026-12-05T01:32:36",
-      "role": "user",
-      "kind": "text",
-      "text": "我梳理了一下后面的主攻方向，大家按优先级推进，别在低收益的地方空转：\n\n第一优先级永远是门槛和隐藏用例的正确性。正式评测会把 8 个公开用例全量替换，挂一个就是 0 分，而且压测期间 seekdb 侧必须零错误。这块马上做两件事：\n- 对刚合入的 AI 列依赖、typed 输入、File SQL 三块改动做通用性代码审查，补边界测试（比如空行、带前导零的字符串、并发 DDL 窗口、事务内反复更新回滚等，别只针对公开用例打补丁）；\n- 盯死状态机一致性：版本校验防乱序覆盖、kill -9 重启恢复、一致性快照读，一个都不能松。\n\n第二块是把每个请求的固定开销拆清楚。目前看适配器端统计建连 12.2 ms、5 条 SET 9.7 ms、检索 SQL 5.5 ms，但这里面混了 Python 适配器等 GIL 的时间，seekdb 自己单请求实际花了大约 13 ms CPU。先用 perf 把 seekdb 侧的真实热点拆出来，重点看这几处：\n- 建连登录和会话初始化：每秒新建 260 多个连接，创建 session 对象、拷贝系统变量默认值、扩展栈分配这些有没有能复用的重复动作？（底线：绝不能动鉴权安全或 SSL 能力宣告）\n- 5 条 SET：每次新建连接都跑一遍，像 time_zone='+00:00' 这种是不是每次都在走完整解析和校验，能不能走轻量快速路径？\n- 事务与收尾：START TRANSACTION WITH CONSISTENT SNAPSHOT 取时间戳、SELECT LIMIT 1、只读 ROLLBACK 和断连清理里有没有不必要的锁等待或重路径。\n- 价值判断：一旦评测机上的 PyMySQL 版本更快或者正式数据规模更大，瓶颈回到数据库上时，省下来的每毫秒单请求 CPU 都会直接变成 QPS。\n\n第三块是检索 SQL 路径（C 类，数据规模越大越关键）：\n- C1 过滤策略自适应：过滤松时走 HNSW 后过滤，过滤严时走前过滤精确算。可以参考 P8c 思路，但 docs 是主键表要重写；注意只能在执行期动态切，不能改优化器生成的计划，否则 wait_ready 的 EXPLAIN 探针会挂，同时 16 个桶的 recall 必须全过线。\n- C2 前过滤候选凑不满 LIMIT 100 时别整套重扫一遍（PA 已经在测这个，等官方 A/B 结果）。\n- C3 全文检索那一路带 ACL/tag 过滤时 TopK 下推是不是被关了，四路联合正好命中这个模式。\n- C4/C5 SELECT 里带 cosine_distance 导致无法直接复用 vsag 算好的距离，以及查询向量文本 '[...]' 在 SELECT 和 ORDER BY 重复解析两遍的问题（注意浮点并列排序一致性）。\n- C6 JSON_CONTAINS 权限和标签过滤，常量 JSON 参数按执行期缓存解析结果，别每行重复 parse。\n- C7 确认适配器拼出来的那条大 SQL 每次都能命中计划缓存，没有退化成硬解析。\n- C8 评估日志降级（P7）、位图检查（P6）、vsag 参数缓存（W2A）在新基线上的热点占比，低风险小收益。\n\n第四块是 AI 列流水线和尾延迟：\n- D1 确认后台回填吞吐能稳稳压进 reset 600 s 门槛，同时检查 worker 空闲时有没有空转轮询任务表、跟查询线程抢 CPU。\n- P4 尾延迟：现在报告里的 1.1 s P99 是第 0 秒 TCP 建连排队造成的，但要单独量 seekdb 侧的 P99，确认后台合并、计划缓存或后台线程没有周期性卡顿。\n\n几个硬纪律重申一遍：\n- 只改 src/ 下的内核代码，不改 tests/performance 和构建脚本，不加 getenv 开关；\n- 不缓存查询结果，不按开发集 2000 行写死阈值或常数；\n- 每个合进 contest/main 的改动必须同时过：8 个 mysqltest 全过 + 官方压测通过 + 就绪探针 EXPLAIN 计划不变；\n- 不用合成数据做最终合入决策。\n\n[Image #15] 这是评测机的具体配置（阿里云 ECS 24 核 48G，NVMe ESSD 云盘约 180 MB/s 带宽），写路径和 fsync 相关改动注意云盘延迟。后面每个方向跑完用三五行简明汇报：改了什么、官方压测前后指标、诊断指标变化、留还是不留。",
-      "idx": 77
-    },
-    {
-      "time": "2026-12-05T01:32:58",
-      "role": "assistant",
-      "kind": "text",
-      "text": "收到，方向和约束都很清楚，我按这个分工推进。评测机配置也记下了：阿里云 ECS，24 核 48G，系统盘是 NVMe 云盘（ESSD），带宽约 180 MB/s，比本机的盘慢。这会影响提交（fsync）延迟，进而影响写入和 AI 写回的就绪延迟，涉及写路径的改动都要考虑这一点。\n\nPA 的 C2 已经在官方压测上 A/B 过：看不出收益（static 230.7 vs 242.3，update 232.0 vs 230.9，都在噪声范围内），**不合入**。\n\n先把分工落下去：\n- RV 扩大范围，做功能修复的通用性审查、补边界测试、快照一致性；\n- 新开 PB，拆 seekdb 每个请求的固定开销（建连、SET、快照、回滚、断开），用 perf 看 seekdb 自己花了多少；\n- 新开 PC，做检索 SQL 的 C3–C8；\n- RL 继续做 D（就绪延迟），顺带看 worker 空闲时占多少 CPU、回填吞吐。\n\n重启恢复的问题（Y4 seed 1）等基线对照出来后，我单独处理。",
-      "idx": 78
-    },
-    {
-      "time": "2026-12-05T01:33:16",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 79
-    },
-    {
-      "time": "2026-12-05T01:35:19",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "PB per-request session overhead",
-      "brief": "## 你的任务 PB：seekdb 侧\"每请求固定开销\"\n1. **用 perf 拆开 seekdb 自己的时间**：起自己的实例（<lab>/prep/inst.sh start pb 2918 1 <lab>/contest/bin/gate1/seekdb，MEMMAX=4G，CPUCNT=8；用户已同意必要时加 SDB_BUDGET=32G TOTAL_BUDGET=40G），建一个与适配器同名的库和表（database mm_throughput、表 docs，可用 <lab>/contest/probe_load.py --port 2918 --run <lab>/contest/pb/run 导入官方开发集 2000 行），用 connstorm.py（venv11 = PyMySQL 1.1.1，客户端开销小：<lab>/contest/venv11/bin/python；客户端 taskset 到 24-31，实例在 slot 1 = cpus 8-15）制造与适配器相同的会话模式，`perf record -g -p <seekdb pid>`（perf 在 /usr/local/bin/perf，用 -e cpu-clock；FlameGraph 在 <lab>/FlameGraph），按阶段分别压（只建连断开 / 建连+5 SET / 全流程 / 长连接只跑 SQL），算出每个阶段 seekdb 每次的 CPU 和热点函数。\n2. **找可以省掉的重复工作**：登录鉴权、会话对象创建/初始化（系统变量加载、默认值拷贝）、5 条 SET 的解析与执行（例如 time_zone='+00:00' 每次都要解析时区；SET 语句能否走快速路径/计划缓存）、START TRANSACTION WITH CONSISTENT SNAPSHOT 取时间戳（GTS？本地？有没有不必要的等待）、LIMIT 1、ROLLBACK（只读事务的回滚是否仍走重路径）、断开时会话清理/回收；还有网络层（rust/sql-nio）每连接的开销、线程唤醒/调度等待。用 perf 和代码说话，指出每个热点的 file:line。\n3. **改**：按\"收益 × 把握 / 改动量\"排序实现，每项单独 commit。**风险约束**：不能改变安全行为（不许关闭鉴权、不许改 SSL 能力的宣告、不许跳过权限检查）；不改变 SQL 语义；只改 src/ 下内核代码（rust/ 下网络层如确有必要也可，但要说明）；不加 getenv 开关；不缓存查询结果；不按开发集写死常数。\n4. **验证**：每项先在你的实例上用 connstorm/perf 给出 seekdb 侧每请求 CPU 的前后对比（新旧 binary 交替）；再跑 8 个官方 mysqltest（`SEEKD…[截断，原文 2678 字]",
-      "idx": 80
-    },
-    {
-      "time": "2026-12-05T01:35:43",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "PC retrieval SQL path perf",
-      "brief": "## 你的任务 PC：检索 SQL 路径（C3–C8）\n按顺序先测后改，每项单独 commit：\n- **C7 计划缓存**：确认那条大 CTE SQL（及单路 SQL）每次都命中计划缓存——适配器用 pymysql 把参数拼进 SQL 文本，若有常量没被参数化（如 `{weight:e}`、LIMIT {budget}、向量字符串、JSON 字符串），每次都要硬解析/生成计划。用计划缓存统计视图或 perf 看 parse/resolve/optimize/code-gen 占比。若未命中，找原因并修（不改变语义）。\n- **C3 全文那一路带过滤时 TopK 下推被关**：赛前测过（notes/17：3.6 ms → 10.2 ms），四路联合的 fts 路正好是 `WHERE <acl/tag 过滤> AND MATCH(...) ORDER BY score DESC LIMIT 100`。看新代码里是否仍如此、能否在保持结果完全一致的前提下下推。\n- **C4 SELECT 列表里有距离表达式**导致\"直接用 vsag 算好的距离\"优化被关、要重算距离甚至回表取向量（赛前 notes/20c）。注意浮点误差可能改变并列时的排序——结果必须和现在逐行一致（含 tie 的 doc_id 顺序）。\n- **C5 查询向量以文本 '[...]' 传入，每路解析两次**（SELECT 一次、ORDER BY 一次）——常量折叠/解析一次复用。\n- **C6 JSON_CONTAINS 每行都解析 JSON**（权限、标签）——常量参数只解析一次、按执行缓存（不是结果缓存）。\n- **C8 小补丁**：P7（每查询 INFO 日志降级）、P6（位图检查）、W2A（vsag 参数解析缓存）——移植包 <lab>/prep/port-kit/ 有族文件和补丁（07-P7、06-P6、18-W2A），check_apply 显示能打上；先 perf 确认在官方开发集上有热点再移植。\n- 不做 C1（过滤策略自适应：只在大数据量生效，官方开发集上验证不了）。\n\n## 测量与验证\n- 诊断工具（主 agent 写的）：<lab>/contest/probe_load.py（建与适配器同结构的表、普通 VECTOR(4) 列直接灌官方开发集 oracle 向量、建同样索引）、<lab>/contest/qtime.py（用适配器自己的 search_sql 按 路由×选择率 分档计时，--split --explain --conc）。PA 的笔记 51a 里有它加的 16 桶 recall/NDCG 评分方法（<lab>/contest/pa/ 下 ab2k.sh）。perf：/usr/local/bin/perf（-e cpu-clock），FlameGraph 在…[截断，原文 2943 字]",
-      "idx": 81
-    },
-    {
-      "time": "2026-12-05T01:35:55",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 82
-    },
-    {
-      "time": "2026-12-05T01:36:07",
-      "role": "assistant",
-      "kind": "text",
-      "text": "P4 尾延迟的检查结果（数据来自诊断副本里 6000 次 search 的计时）：\n\n- seekdb 侧主检索 SQL：p50 4.2 ms、p99 16 ms、最大 23 ms；没有哪一秒出现超过 50 ms 的卡顿，**看不到周期性停顿**。\n- 适配器内整个 search：p99 130 ms。\n- 官方报告里约 1.1 s 的 P99 来自压测器到适配器的 TCP 重连，不在 seekdb。\n- 结论：这一项目前没有要改的，后面每次 A/B 都会顺带复查。\n\n现在的分工：\n- **RV**：门槛功能的通用性审查 + 边界测试 + 快照一致性（最优先）\n- **RL**：D 就绪延迟、worker 空闲 CPU、回填吞吐\n- **PB**：B 每请求固定开销（perf 拆分 seekdb 侧的建连、SET、快照、回滚）\n- **PC**：C3–C8 检索 SQL 路径\n- **我**：重启恢复问题（Y4 seed 1 的基线对照还在跑）、统一跑官方 A/B、合并把关",
-      "idx": 83
-    },
-    {
-      "time": "2026-12-05T01:37:56",
-      "role": "user",
-      "kind": "text",
-      "text": "刚跟官方确认了静态场景偶发一两次 connection reset error 的问题。官方那边的参考实现还没跑到这么高的并发所以没撞上，他们明确回复评测端可以把 query_error_rate 限制放开（取消错误率门槛）。这样一来偶发连接重置不会把整轮成绩判零了，我们继续按真实瓶颈往下推。",
-      "idx": 84
-    },
-    {
-      "time": "2026-12-05T01:38:06",
-      "role": "assistant",
-      "kind": "text",
-      "text": "这对我们是好消息：\n1. **连接重置会由官方修掉**。修好以后，P99 反映的就是真实延迟，不再被约 1 s 的 TCP 重连主导。到那时，seekdb 侧的固定开销（PB）和检索路径（PC）对 P99 的影响就看得出来了。\n2. **\"已经这么快了吗\"**：说明官方自己的参考实现大约就是截图里的 30 QPS 水平，我们约 250 QPS 已经明显领先。不过 QPS 的天花板仍然在适配器（Python），各队拉开差距的地方，更可能是门槛能不能稳过、P99 和就绪延迟。\n\n我会定期 fetch 官方分支，一旦压测脚本或适配器更新，就同步到 `official/` 目录，之后的 A/B 都换成新版。在那之前，t=0 的重置继续按噪声处理。先看一眼现在有没有更新：",
-      "idx": 85
-    },
-    {
-      "time": "2026-12-05T01:38:08",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 86
-    },
-    {
-      "time": "2026-12-05T01:38:12",
-      "role": "assistant",
-      "kind": "text",
-      "text": "官方分支暂时没有新提交，还是 c41d1c500。之后每次做 A/B 之前我都会先 fetch 一次。Y4 的对照还在跑，出结果就告诉你。",
-      "idx": 87
-    },
-    {
-      "time": "2026-12-05T01:39:46",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 88
-    },
-    {
-      "time": "2026-12-05T01:39:47",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "base seed1 rc=1 : RESULT: FAIL   bin=seekdb seed=1  (521s, drain {'drained': False, 'secs': 331.1, 'last': [36877, 36876, 1, 0]})\nRESULT: FAIL   bin=seekdb seed=1  (521s, drain {'drained': False, 'secs': 331.1, 'last': [36877, 36876, 1, 0]})\ngate1 seed1 rc=0 : RESULT: PASS   bin=seekdb seed=1  (270s, drain {'drained': True, 'secs': 42.8})",
-      "idx": 89
-    },
-    {
-      "time": "2026-12-05T01:39:59",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 90
-    },
-    {
-      "time": "2026-12-05T01:40:30",
-      "role": "user",
-      "kind": "text",
-      "text": "基线 seed 1 也复现了，说明不是我们 FB 引入的回归，而是上游原生状态机的缺陷。重点查一下 DDL 变更 AI 列（比如 ALTER MODIFY）和 kill -9 重启恢复之间的状态交叉——是不是列定义版本（spec_version）更新和存量行回填之间存在两阶段窗口，进程被杀重启后把旧 spec 的在途任务直接当过期任务清掉了，导致对应行永远停在 NULL 或旧向量。单独开一个最小修复分支（YF）把这个状态机闭环补上，用 Y4 混沌多轮验证通过后再评估合入。",
-      "idx": 91
-    },
-    {
-      "time": "2026-12-05T01:41:34",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "YF restart-recovery FAILED bug",
-      "brief": "## 你的任务 YF\n1. 读 src/observer/omt/ob_ai_service.cpp（worker 领取/租约/写回/失败判定/重试计数、FB 新加的启动恢复函数）、src/sql/engine/dml/ob_dml_service.cpp（任务入队、FB 的依赖比较与\"把旧 result/state/request/spec 写回新行\"的逻辑），以及 Y4 harness（<lab>/prep/W5/y4/harness.py 里 unexpected_failed 的判定），推出\"kill -9 时在途的任务，重启后不发请求直接 FAILED\"的可能路径（例如：重启恢复把任务改回 PENDING 但 retry_count/尝试次数已经耗尽、租约过期处理把在途任务计为失败、恢复函数与 worker 首轮领取竞争、请求版本/spec 不匹配被判失败、REPLACE/ODKU/事务回滚留下的状态组合……）。判断它是 FB/FA 引入的还是官方原有的。\n2. 复现：用 Y4 反复跑（seed 1，可加 `--kills` 更多次、或缩短时长多跑几轮；用 Y4_PORT=2961 Y4_SLOT=2，MEMMAX=4G MEMLIM=3G），必要时自己写更小的针对性复现（在任务在途时 kill -9 seekdb 再重启，看任务状态变化）。实例只用 Y4 或 <lab>/prep/inst.sh（名字 yf，端口 2962）。\n3. 修复（只改 src/ 内核代码；不加 getenv 开关；不破坏版本校验/乱序保护；不显著提高对 Mock 的并发请求数），在 <seekdb>-yf（分支 contest/yf，基于 contest/main，已 init + 编好）上单独 commit。编译 `<lab>/prep/build_capped.sh <seekdb>-yf auto yf-<n>`，binary 冻结到 <lab>/contest/bin/yf-<n>/seekdb（文件名必须是 seekdb）。\n4. 验证：Y4 seed 1/2/3 各跑 ≥2 次全部 PASS；8 个官方 mysqltest 全过（`SEEKDB=<binary> REPO=<seekdb>-yf PORT=2900 bash -l <lab>/contest/mt.sh multimodal_search`）。另一个子 agent RL 在 seekdb-rl 上改 worker 的就绪延迟（同一个文件 ob_ai_service.cpp），你的修复保持最小、提交信息写清楚，方便合并。\n\n## 环境规则（必须遵守）\n- Windows 主机。Linux 命令一律在 PowerShell 里 `wsl.exe -d Ubuntu-26.04 -- bash -…[截断，原文 2141 字]",
-      "idx": 92
-    },
-    {
-      "time": "2026-12-05T01:41:38",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 93
-    },
-    {
-      "time": "2026-12-05T01:41:58",
-      "role": "assistant",
-      "kind": "text",
-      "text": "已腾出约 5G，可用内存现在是 31G。5 个子 agent 都在跑，结果出来我按你要的格式汇报：每个方向三五行，写明改了什么、官方压测前后的数字、诊断指标的变化、留还是不留。",
-      "idx": 94
-    },
-    {
-      "time": "2026-12-05T01:44:46",
-      "role": "user",
-      "kind": "text",
-      "text": "[Image #16] 拉一下上游看看，他们是把仓库代码里的 listen 队列改大了，还是只在私有评测脚本里放宽了错误率判定。",
-      "idx": 95
-    },
-    {
-      "time": "2026-12-05T01:44:55",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 96
-    },
-    {
-      "time": "2026-12-05T01:45:06",
-      "role": "assistant",
-      "kind": "text",
-      "text": "看了：**官方仓库没有更新**，`2026-competition-final` 还是 c41d1c500，压测目录也没有变化。\n\n从官方的回复看，他们**没有扩大队列**，而是**直接去掉了 `query_error_rate` 这条判定**，理由是单凭这个指标没法判断错误该算在数据库、AI 服务还是适配器头上。改的是评测机那边的压测脚本，暂时没推到仓库。\n\n对我们的影响：\n1. **偶发的连接重置不会再让场景判失败**，这个门槛风险解除了。本地评估同样忽略 `query_error_rate`，但错误数照样统计，作为诊断参考。\n2. 队列没扩大，t=0 那批请求等 1 s 重连的现象还在，所以官方报告里的 P99 仍会被这约 1 s 主导，这一项我们改不了。\n3. 其余门槛照旧要过：质量（recall / NDCG）、写入成功、就绪探测，以及 seekdb 侧零错误。\n\n我会定期 fetch，一旦官方把新脚本推上来，就同步到 `official/` 目录。",
-      "idx": 97
-    },
-    {
-      "time": "2026-12-05T01:56:55",
-      "role": "user",
-      "kind": "text",
-      "text": "官方把评测环境和计分口径全答复清楚了，我们这一轮收尾后直接按评测机环境做一次全真提测演练，准备第一次正式提测。\n\n先同步四个关键信息：\n1. 仓库里的适配器不会同步更新：评测机 listen 队列上限还是 5，只是评测端去掉了 query_error_rate 判定。本地自测也只需忽略错误率，千万别改本地适配器的队列参数，不然环境就失真了。\n2. 评测机用的是 PyMySQL 1.0.2：我们本机装的新版每次建连要多花约 4 ms 建 SSL 上下文，1.0.2 没有这一步。这意味着评测机上客户端更快、吞吐天花板更高，数据库自身耗时的占比会变大，本地压测立刻切到 PyMySQL 1.0.2。\n3. 算分口径：P99 和就绪延迟只作门槛、不加分，最终成绩就是 static QPS + update QPS 之和。官方基线 update P99 4.5 s、ready P99 2.4 s，我们现在分别是 1.05 s 和 0.1–0.2 s 左右，余量非常大。\n4. 正式数据规模和开发集完全一样，就是 2000 行、4 维：之前担心正式集放大到百万行的假设不成立了，所有为大数据买的保险全部停掉。\n\n据此把优化方向重新砍一刀、集中火力：\n- 直接砍掉不再投入：C1（大表自适应过滤）、C4/C5（高维向量距离与字面量解析）、D1/D2（RL 线的回填吞吐与就绪延迟极限优化，不计分）、合成数据全部停用。\n- 集中精力保重点：RV（边界通用性修复）和 YF（重启恢复修复）限时收尾；切到 PyMySQL 1.0.2 重测基线，并在 1.0.2 下重新跑 PA（C2）的官方 A/B；同时推进 PB（单请求固定开销）和 PC 里针对 2000 行高命中的项（C2、C3、C6、C7、C8）。\n\n这一轮收敛完，立刻搭一个 1:1 模拟评测机的干净环境做首次提测演练。",
-      "idx": 98
-    },
-    {
-      "time": "2026-12-05T01:57:29",
-      "role": "assistant",
-      "kind": "text",
-      "text": "收到，按新信息调整：\n- 评测机的适配器不更新，listen 队列仍是 5，只是不再判错误率。本地同样只忽略错误率，不动队列。\n- 评测机用 **PyMySQL 1.0.2**，本地压测换成这个版本。\n- 计分 = 两个场景 QPS 之和；P99 和就绪延迟只作门槛，我们离门槛都很远。\n- 正式数据也是 2000 行、4 维，不再为大数据做任何准备。\n\n现在调整各条线：\n- RL 收尾停掉，D1、D2 不加分；\n- PC 去掉 C4、C5，专做 C3、C6、C7、C8；\n- RV 和 YF 限时；\n- 我用 PyMySQL 1.0.2 重测基线，并在 1.0.2 下重新对比 PA 的改动（C2）；\n- 这些做完后，搭一次完全模拟评测机的提交演练。",
-      "idx": 99
-    },
-    {
-      "time": "2026-12-05T01:57:51",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 100
-    },
-    {
-      "time": "2026-12-05T01:57:57",
-      "role": "assistant",
-      "kind": "text",
-      "text": "PyMySQL 1.0.2 的 venv 建好了（Python 3.12），`bench.sh` 已经默认用它。现在用 1.0.2 重测基线，同时对比 PA 的改动：gate1 和 pa2 各 2 轮，交替跑。",
-      "idx": 101
-    },
-    {
-      "time": "2026-12-05T01:57:59",
-      "kind": "actions",
-      "text": "[执行了 4 次工具操作，命令和原始输出略]",
-      "idx": 102
-    },
-    {
-      "time": "2026-12-05T01:58:38",
-      "role": "assistant",
-      "kind": "text",
-      "text": "审过了，PB 的改动可以进官方 A/B：\n- 从池里取栈用原子交换，拿到就独占，不存在两个线程拿到同一块栈的问题；\n- 尺寸不一致的栈直接释放，回退到原来的分配路径；\n- 只回收没有保护页的扩展栈，线程主栈的保护页逻辑完全不动；\n- 池子最多 32 块 × 2M = 64M 常驻内存，可以接受。\n\n当前这轮 1.0.2 下的 A/B（gate1 对 pa2）跑完后，紧接着跑 gate1 对 pb-1。",
-      "idx": 103
-    },
-    {
-      "time": "2026-12-05T01:58:49",
-      "role": "assistant",
-      "kind": "text",
-      "text": "RL 已经收尾，按约定格式汇报：\n- **改了什么**：rl-1 让 worker 在本进程内直接认领任务，每次只唤醒一个。提交 20fbf818c，标记为不合入。\n- **数字**：单行就绪 88 ms → 33 ms，reset 排空 18–36 s → 11.5 s。但上游慢的时候，排空反而从 27–39 s 变慢到 95.7 s。而且就绪延迟不计分。\n- **诊断**：worker 空闲时**不会**轮询任务表，seekdb 空闲时整个进程只占约 2% 单核，所以不存在后台线程和查询抢 CPU 的问题。\n- **结论**：不留。",
-      "idx": 104
-    },
-    {
-      "time": "2026-12-05T02:00:42",
-      "role": "user",
-      "kind": "text",
-      "text": "补充一个硬件信息，评测机的 CPU 型号是 Intel Xeon 6982P-C（24 vCPU），后面压测和提测演练按对应的物理核+超线程拓扑绑核，尽量对齐单核和并发特征。",
-      "idx": 105
-    },
-    {
-      "time": "2026-12-05T02:00:54",
-      "role": "assistant",
-      "kind": "text",
-      "text": "记下了：评测机 CPU 是 **Intel Xeon 6982P-C**（Xeon 6 的 P 核，Granite Rapids）。对我们有三点影响：\n\n1. **单核更慢**：阿里云的 24 vCPU 通常是 12 个物理核加超线程，这颗 CPU 的单核睿频比本机 Ryzen 9950X3D 低不少。适配器是单个 Python 进程、受 GIL 限制，在评测机上天花板会比本机低，seekdb 每个请求的 CPU 开销（PB 那条线）占比会更大。\n2. **模拟方式**：提交演练时，把整套服务绑到 12 个物理核加它们的超线程兄弟上，即 cpus 0-11,16-27，模拟\"24 vCPU = 12 核 × 2\"。本机单核更快，所以绝对 QPS 仍会偏高，看相对变化。\n3. **编译**：评测机会从源码编译，所以不存在 GLIBC 版本问题。代码里也不能有只针对 AMD 或某种指令集的写法。我们的改动都是通用 C++，没有这个风险。",
-      "idx": 106
-    },
-    {
-      "time": "2026-12-05T02:00:56",
-      "kind": "actions",
-      "text": "[执行了 3 次工具操作，命令和原始输出略]",
-      "idx": 107
-    },
-    {
-      "time": "2026-12-05T02:01:07",
-      "role": "assistant",
-      "kind": "text",
-      "text": "本机 WSL 里超线程兄弟是相邻编号（0-1、2-3……），所以\"12 核 + 超线程\"对应的是 **cpus 0-23**，不是我刚才说的 0-11,16-27。记忆已改正，演练时就用 0-23。",
-      "idx": 108
-    },
-    {
-      "time": "2026-12-05T02:01:08",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 109
-    },
-    {
-      "time": "2026-12-05T02:03:15",
-      "role": "user",
-      "kind": "text",
-      "text": "这个是提测的时候，你需要注意的点。\n\n背景：主办方说已经有队伍提交了，但都没有成绩，要么地址没给对，要么 mysqltest 没过。评测机的做法是：拉取我们给的仓库地址和 commit，编译出 seekdb，只替换 seekdb 这一个产物，然后用评测机上固定的适配器和压测脚本测试（PyMySQL 1.0.2，已去掉 query_error_rate 判定，监听队列仍是 5）。正式数据和开发集一样。\n目标：用这一轮的最新代码，从远端新拉一份，完全按评测机的方式跑一遍官方测试。全部通过后，把提测要填的信息交给我。\n\n一、演练前：确定要提测的版本\n1. 这一轮里验证通过、决定保留的改动，全部合进 contest/main。合并后在原工作区先跑一遍：8 个 mysqltest 全过，官方压测通过。\n2. 推送到 <redacted>/seekdb 的 2026-competition-final 分支（快进推送，不强推）。记下完整的 40 位 SHA，并用 ls-remote 核对远端分支头确实是它。\n3. 从这里开始，演练期间不改代码、不推新提交。\n4. 暂停其他官方压测，以及占用 2881、19129、19130、18080 端口的实例，避免干扰演练。子 agent 的分析工作可以继续，但不要启动新实例、不要跑大编译。\n\n二、演练步骤（尽量和评测机一模一样）\n1. 新建一个全新目录，比如 <lab>/contest/rehearsal/<短SHA>/。从 <redacted>/seekdb 新克隆，不复用任何已有的工作区，checkout 到那个完整 SHA。\n2. 编译只用标准命令：./build.py init，然后 ./build.py build seekdb。不加任何编译选项，不改构建文件。依赖包可以从已有缓存复制，只为省下载时间。可以把核数限制到 24，模拟评测机的 24 核。\n3. 功能测试：在新克隆的仓库根目录，一字不差地跑官方指南的命令，端口就用 2881：\n   python3 tools/deploy/mysqltest.py run --suite multimodal_search --base-dir \"$PWD/build/mm-mysqltest-instance\" --work-dir \"$PWD/build/mm-mysqltest-results\" --port 2881\n   要求 cases=8, failed=0。\n4. 性能测试：在新克隆的仓库根目录跑：\n   <装了 PyMySQL 1.0.2 的 venv>/bin/python tests/performance/multimodal_search/run_throughput_stack.py\n   跑 2 轮，看结果稳不稳。\n   以下几处是本机特有的，必须改；只改这几处，并在报告里逐条列出：\n   - 用装了 PyMySQL 1.0.2 的 venv python；\n   - libaio 的转接库路径；\n   - git 检出的 3 个 CSV 换成 CRLF 版本，只在本地替换，不提交。\n   适配器和压测脚本一个字都不改。判断结果时忽略 query_error_rate，但错误数照常记录。\n5. 结束后清理演练实例，恢复被暂停的工作。\n\n三、要交给我的报告（简短）\n- 完整的 40 位 SHA，以及它是否等于 <redacted> 远端分支头；\n- 这次提测相对上一个提测版本（或相对 e48026e7b）合进了哪些改动，一行一条；\n- 编译是否成功、用了多长时间；\n- mysqltest 结果，失败的话附上差异和原因分析；\n- 性能测试 2 轮的结果：除 query_error_rate 外其他判定是否都通过，两个场景的 QPS 和 P99、ready P99、错误数、RSS 峰值、两项 QPS 之和；\n- 和评测机不一样的地方，逐条列出；\n- 提交里有没有 agent/conversation.json（只报告，不要创建或修改）；\n- 提测要填的三项：仓库 HTTPS 地址（PAT 的位置写成 <PAT>，由我自己填）、分支名 2026-competition-final、完整 SHA。\n\n四、注意\n- 不要接触、打印或保存任何 PAT。\n- 演练中任何一步没过，先停下来报告原因，不要自己改代码或推送。\n- 如果演练结果和原工作区的结果对不上，比如原工作区能过、新克隆过不了，要重点查：是不是有文件没提交、没推送，或者依赖了本机工作区里的东西。",
-      "idx": 110
-    },
-    {
-      "time": "2026-12-05T02:03:31",
-      "role": "assistant",
-      "kind": "text",
-      "text": "收到，按你的步骤和要求执行。对照下来，我那版演练脚本有两处要改：\n1. **不再用官方文件覆盖用例**。只把 3 个 CSV 换成 CRLF，并核对克隆里的用例和压测目录与官方 c41d1c500 是否逐字节一致，结果写进报告。\n2. **目录改成 `rehearsal/<短SHA>/`，压测跑 2 轮**；任何一步失败就停下报告。\n\n其余按你的清单：本机特有的改动只有 PyMySQL 1.0.2 的 venv、libaio 转接库路径、3 个 CSV 换 CRLF；用标准编译命令；mysqltest 用原样命令；绑 24 核。\n\n先说明这一轮的状态：到目前为止，**还没有新改动通过官方 A/B**。PA 的改动在旧版 PyMySQL 下没有收益，现在正在用 1.0.2 复测；pb-1 排在下一个；YF、RV、PC 还在做（RV、YF 限时到 22:00）。等它们出结果，我把确定保留的合进 `contest/main`，在原工作区验证通过后推送，再做演练。",
-      "idx": 111
-    },
-    {
-      "time": "2026-12-05T02:03:56",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 112
-    },
-    {
-      "time": "2026-12-05T02:10:49",
-      "role": "assistant",
-      "kind": "text",
-      "text": "RV 收尾了。8 个官方用例一共跑了 24 遍（其中 9 遍在 CPU 压力下），192/192 全过。它在 `contest/rv` 上修了 6 个边界问题（rv-4，HEAD bd7457c53），都还没合并。\n\n考虑到当前版本已经具备提测条件，我按稳妥的节奏推进：\n- **先对远端现在的分支头 e48026e7b 做一次完整演练**。它已经推送，并且在原工作区验证过 8/8 和压测，可以直接作为第一次提测的候选。\n- **各 agent 的成果都已提交在本地分支上**，即使会话被截断也不会丢。\n\nRV、PB、PC、YF 的改动等这次演练之后再合并，合并后再做第二次演练。我先确认 A/B 是否结束，然后暂停占用相关端口的实例，开始演练。",
-      "idx": 113
-    },
-    {
-      "time": "2026-12-05T02:10:52",
-      "kind": "actions",
-      "text": "[执行了 3 次工具操作，命令和原始输出略]",
-      "idx": 114
-    },
-    {
-      "time": "2026-12-05T02:11:22",
-      "role": "assistant",
-      "kind": "text",
-      "text": "The rehearsal is running in the background. It covers: fresh clone, standard build, the 8 mysqltests, and 2 benchmark rounds. That should take about 30–40 minutes, and I'll send the full report when it's done.",
-      "idx": 115
-    },
-    {
-      "time": "2026-12-05T02:11:47",
-      "role": "assistant",
-      "kind": "text",
-      "text": "YF 收尾了，按格式汇报：\n- **根因**：官方原有的缺陷，不是我们引入的。`ALTER … MODIFY AI COLUMN` 分两步提交：先提交新的列定义，再用另一条 UPDATE 回填存量行。如果在两步之间 `kill -9`，重启后旧定义的任务会被当成过期任务直接删掉，对应的行永远是 NULL，或者保留旧定义算出的向量。\n- **修复**：commit 79e7c226c，只改 `ob_ai_service.cpp`，+200 行。worker 池启动后，重新回填一次列定义已过期的行。\n- **验证**：专门写的复现脚本 15/15 修好；8 个 mysqltest 全过；Y4 只完整跑了 seed 1 一次（PASS），其余 seed 被演练暂停打断了。\n- **结论**：这是正确性修复，但触发条件（ALTER 进行到一半时进程被杀）在官方用例和压测流程里都不会出现，而改动有 200 行，会在启动时多一个后台回填线程。我建议**暂不进第一次提测**。等 Y4 的 seed 1–3 各跑满 2 次、通过官方压测后，再决定要不要放进后续版本。\n\n演练还在跑，等结果。",
-      "idx": 116
-    },
-    {
-      "time": "2026-12-05T02:13:00",
-      "role": "assistant",
-      "kind": "text",
-      "text": "PC 收尾了，逐项汇报：\n- **C7 计划缓存**：没有热点。8 种 SQL 形状各自只在第一次硬解析，所有常量都被参数化了。不改。\n- **C6 JSON_CONTAINS 常量参数**：有热点，占检索 CPU 约 14.5%。改成同一次执行内常量参数只解析一次（commit 94f802efa），不缓存结果。直接计时 128 条平均 3.50 → 3.31 ms（−5.5%），384 组结果逐行一致，就绪探针的计划文本不变，8/8 通过。官方压测还没 A/B（pc-1）。\n- **C3 全文那一路**：开发集上全文路走的不是带 TopK 下推的那条执行路径，下推不适用；真正的热点是 fts/all 档逐个候选去查倒排。已改成按词合并成一个区间查（commit 9fc68538e），耗时和 mysqltest 都还没测完（pc-2）。\n- **C8（P7/P6/W2A）**：这三个补丁要改的函数在剖面里都是 0%。本题是主键表，过滤查询全走前过滤精确暴力，不做图搜索。不移植。\n\n按规则，C6 和 C3 都要等演练结束后用官方压测 A/B，看得到收益才合入。不过按目前的认识，在适配器卡住 QPS 的情况下，−5.5% 的检索耗时大概率反映不到 QPS 上。演练还在跑。",
-      "idx": 117
-    },
-    {
-      "time": "2026-12-05T02:13:55",
-      "role": "assistant",
-      "kind": "text",
-      "text": "PB 收尾了，逐项汇报：\n- **改了什么**：4 个提交，都只改 `src/`：\n  1. 扩展栈改成无锁池复用；\n  2. 每个请求 9 行、约 2.9 KB 的 INFO 日志降为 TRACE，登录和断开那一对保留；\n  3. 只有设置 `validate_password` 时才构造它的上下文；\n  4. 取系统变量时省掉一处多余的累加。\n- **诊断数字**（8×4 客户端，PyMySQL 1.0.2，seekdb 每次 CPU）：会话流程 2249 → 945 µs，5 条 SET 1330 → 359 µs，含主 SQL 5964 → 5186 µs。\n- **前提**：低并发（2×2）下栈池没有效果，闩锁只在密集建连时才贵。日志降级的收益确定但小，约 100 µs/请求，还能少写盘。\n- **状态**：pb-1 已冻结、8/8 通过；pb-4（4 项全上）还要冻结、跑 mysqltest，再做官方 A/B 决定留不留。\n\n演练结束后的 A/B 队列：pb-1、pb-4、pc-1、pc-2、rv-4（6 个边界修复）、yf-3（重启恢复修复）。",
-      "idx": 118
-    },
-    {
-      "time": "2026-12-05T02:14:20",
-      "role": "assistant",
-      "kind": "text",
-      "text": "PB 发来的是同一份报告的重复投递，内容我上面已经汇报过了。现在等演练结果。",
-      "idx": 119
-    },
-    {
-      "time": "2026-12-05T02:18:39",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 120
-    },
-    {
-      "time": "2026-12-05T02:18:39",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "[       OK ] multimodal_search.ai_dependency_rollback (0.530s)\n[       OK ] multimodal_search.file_import_formats (0.224s)\n[       OK ] multimodal_search.filter_boundaries (0.071s)",
-      "idx": 121
-    },
-    {
-      "time": "2026-12-05T02:18:54",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 122
-    },
-    {
-      "time": "2026-12-05T02:19:20",
-      "role": "assistant",
-      "kind": "text",
-      "text": "演练全部通过：8 个 mysqltest 全过，两轮压测除了已取消的错误率判定外所有门槛都过，两项 QPS 之和约 302–307。可以直接拿 e48026e7b 去做第一次提测。\n\n**1. 提测版本**\n- 完整 SHA：`e48026e7bc690805dbcd05b8ef3210f3048ca83c`。\n- 用 `ls-remote` 核对过，等于 <redacted> 远端 `2026-competition-final` 的分支头。\n\n**2. 相对官方分支加了哪些改动**（这是第一次提测，没有上一版可比；这一轮新做的改动都还在验证，一个都没合进来）\n- FB 5e83928b3：AI 列只在依赖列的值真的变化时才失效、才建任务。\n- FB d0e9ac9dc：REPLACE / ODKU 重放缓存行时保留 AI 列的值。\n- FB 1fe85499d：worker 池启动时把卡在 RUNNING 的任务改回 PENDING，重启后不用再等约 300 s 的租约过期。\n- FA 108aff4ae：AI 列表达式允许 NULLIF。\n- FA 9983ae0ac：AI_EMBED 接受 typed JSON 输入（文本 / 图片 URI）；输入缺失时返回 NULL，不发请求。\n- FA 4bdbabe8e：worker 读到 NULL 结果时按成功处理，不再整组重试。\n- FC bbe353a33、a1035bef0：修复 COPY 在集合查询和常量 UNION 下的 CSV 表头。\n- FC 534ac7d39：read_json 把嵌套数组和对象保留为 JSON 文本。\n\n**3. 编译**：成功，init 48 s，build 12 s。build 这么快是因为命中了本机共享的编译缓存；评测机从零编译，预计要几分钟。\n\n**4. mysqltest**：`cases=8, failed=0, success=True`。\n\n**5. 性能测试（2 轮）**\n\n| 轮次 | 场景 | QPS | P99 | ready P99 | 错误数 | RSS 峰值 |\n|---|---|---|---|---|---|---|\n| 1 | static | 154.40 | 372 ms | — | 0 | 514 MB |\n| 1 | update | 147.35 | 386 ms | 3.43 s | 0 | 527 MB |\n| 2 | static | 158.55 | 365 ms | — | 0 | 523 MB |\n| 2 | update | 147.95 | 385 ms | 3.46 s | 0 | 546 MB |\n\n- 两轮所有门槛都通过（官方脚本给出 `passed=True`），两项 QPS 之和分别是 **301.75** 和 **306.50**。\n- 两轮的未完成率都在 2% 左右。这是闭环压测在窗口结束时还没返回的那 32 个请求，脚本不检查这一项；官方截图里基线的未完成率是 9.4%，同样判为通过。\n\n**6. 和评测机不一样的地方**\n1. Python 用的是装了 PyMySQL 1.0.2 的 venv，Python 版本是 3.12.16。评测机的 Python 版本我们不知道，建议问一下，它对 QPS 影响很大。\n2. 通过 `LD_LIBRARY_PATH` 加载了 libaio 转接库：WSL 里只有 `libaio.so.1t64`。\n3. git 检出的 3 个 CSV 在本地换成了 CRLF 版本，没有提交。\n4. 硬件不同：本机是 Ryzen 9950X3D 上的 WSL2，绑在 24 个 vCPU（12 核加超线程）、内存上限 40G；评测机是 Xeon 6982P-C、48G，而且盘更慢（ESSD 约 180 MB/s）。\n5. 克隆时借用了本地对象来加速，内容和远端一致，SHA 已核对；编译依赖包从本地缓存复制。\n6. 克隆出来的用例和压测脚本与官方 c41d1c500 逐字节一致，差异是 0 个文件。\n\n**7. agent/conversation.json**：提交里没有，我也没有创建。\n\n**8. 提测要填的三项**\n- 仓库地址：`https://<PAT>@github.com/<redacted>/seekdb.git`\n- 分支：`2026-competition-final`\n- commit：`e48026e7bc690805dbcd05b8ef3210f3048ca83c`\n\n演练用的实例和端口都已清理干净。PB 和 PC 已经恢复，只做收尾验证，节奏放慢了。等着进官方 A/B 的候选有：rv-4（6 个边界修复）、yf-3（重启恢复修复）、pb-1、pb-4、pc-1、pc-2。按目前的判断，这些性能项在适配器卡住 QPS 的情况下大概率测不出收益，正确性修复则要先补齐验证。下一版提测之前，会按同样的流程再演练一次。",
-      "idx": 123
-    },
-    {
-      "time": "2026-12-05T02:40:26",
-      "role": "user",
-      "kind": "text",
-      "text": "第一次演练全过，e48026e7b 这版可以作为保底提测版本了。现在解除端口锁定继续推进：用 PyMySQL 1.0.2 + 24 vCPU 环境把 PB 和 PC 的候选改动按新旧交替跑完官方 A/B，同时并行收尾 RV 的边界审查和 YF 的混沌测试，准备第二版提测。",
-      "idx": 124
-    },
-    {
-      "time": "2026-12-05T02:40:53",
-      "role": "assistant",
-      "kind": "text",
-      "text": "PB 和 PC 都按要求收尾了：\n- pb-4（会话开销 4 项）冻结完成，8/8 通过；\n- pc-2（C6 + C3）比 pc-1：fts/all 档 −28%，joint/all 档 −17%，128 条平均 −3.5%；结果、计划、就绪探针逐条一致，8/8 通过。\n\n下一步按规则做官方 A/B：gate1、pb-4、pc-2 三个 binary 轮流跑，各 2 轮。用 PyMySQL 1.0.2，绑 cpus 0-23，模拟评测机。A/B 期间不跑别的负载，正确性验证（rv-4 的合并、yf-3 的 Y4）放在之后。",
-      "idx": 125
-    },
-    {
-      "time": "2026-12-05T02:40:56",
-      "kind": "actions",
-      "text": "[执行了 3 次工具操作，命令和原始输出略]",
-      "idx": 126
-    },
-    {
-      "time": "2026-12-05T02:52:02",
-      "role": "user",
-      "kind": "text",
-      "text": "现在 A/B 跑得怎么样了？另外刚了解到不少队伍都踩到了官方 Python 适配器的单核瓶颈，官方也确认评测端会直接取消 query_error_rate 判定。既然大家都被卡在同一个适配器天花板上，你从协议往返、GIL 争用和尾延迟这几个角度分析一下，内核侧还有哪些真正能撬动端到端表现的优化点？",
-      "idx": 127
-    },
-    {
-      "time": "2026-12-05T02:52:45",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 128
-    },
-    {
-      "time": "2026-12-05T02:53:04",
-      "role": "assistant",
-      "kind": "text",
-      "text": "**现在在做什么**：正在跑官方 A/B，gate1、pb-4、pc-2 三个 binary 轮流，各跑 2 轮。环境用 PyMySQL 1.0.2，24 vCPU，模拟评测机。第 1 轮已经出结果：\n\n| 版本 | static | update | 合计 |\n|---|---|---|---|\n| gate1 | 156.4 / 159.4 | 147.1 / 149.1 | 303.5 / 308.5 |\n| pb-4（会话开销 4 项） | 142.4 | 148.2 | 290.6 |\n| pc-2（C6 + C3） | 159.8 | 148.2 | 308.0 |\n\ngate1 前后两次就差了 5，说明本地噪声在 ±2% 左右。pb-4 和 pc-2 目前都看不出收益，第 2 轮跑完我再下结论。\n\n**接下来还能往哪儿优化**\n\n既然大家都卡在同一个适配器上，内核要想反映到 QPS，只有几条路。下面按我判断的可能性排序，每条都先用一次便宜的测量来证实或排除，再决定要不要动手：\n\n1. **先确认适配器到底卡在哪**（最便宜，先做）。在 1.0.2 + Python 3.12 下压测时，采样适配器进程的 CPU 和 GIL 占用。\n   - 如果它的 GIL 已经吃满一个核，内核再快 QPS 也不会涨，那么只有下面第 2、3 条有意义。\n   - 如果没吃满，说明还有一部分时间在等 seekdb，降低单次往返延迟就有用。\n2. **减少 seekdb 和适配器抢 CPU**。评测机是 12 核加超线程。适配器持有 GIL 的那个线程，如果它的超线程兄弟被 seekdb 的线程占着，单线程性能会掉一截，这就是适配器的天花板。所以 seekdb 每个请求少花 CPU、少唤醒线程，可能间接抬高适配器的天花板。这正是 pb-4 降低 seekdb 会话 CPU 的价值所在，但第 1 轮没看出来，等第 2 轮。\n3. **协议层少让 Python 干活**。适配器每个请求要用 pymysql 解析大约 11 次往返的回包。内核这边看两点，都不改语义：\n   - 有没有多余的包：比如 EOF 包，或者握手时多出来的一次往返；\n   - 列元数据、结果编码里有没有可以变短的字节。\n\n   用 cProfile 量一下 pymysql 解析占适配器 CPU 的比例，就能知道值不值得做。\n4. **问清评测机的 Python 版本**。本地 Python 3.14 和 3.12 的 QPS 差了将近一倍（约 250 对 150）。这不是我们能优化的，但会决定本地 A/B 的结论能不能搬到评测机上。\n\n**正确性这边**（与性能无关，必须做）：rv-4 的 6 个边界修复和 yf-3 的重启恢复修复，在 A/B 之后补齐验证（rv 补 Y4，yf 补跑 seed 1–3 各 2 次），通过后合并，再演练一次，作为第二次提测的版本。\n\nA/B 跑完后，我先做第 1 条的测量。",
-      "idx": 129
-    },
-    {
-      "time": "2026-12-05T02:55:59",
-      "role": "user",
-      "kind": "text",
-      "text": "其他队伍的实测数据也印证了这点：他们在 Intel Xeon 8575C 上测出来 database_adapter.py 进程 CPU 占用在 120%–155% 左右，单核 GIL 已经完全打满，而且宿主机本身也有一定调度噪声。你先等手头这轮 A/B 跑完拿到完整数据，再结合协议包交互、CPU 调度隔离和尾延迟把后续优化路线理清楚。",
-      "idx": 130
-    },
-    {
-      "time": "2026-12-05T02:58:13",
-      "role": "assistant",
-      "kind": "text",
-      "text": "A/B 还在跑第 2 轮。趁这段时间先读一下适配器和 PyMySQL 1.0.2 的代码，只读文件，不占 CPU，不影响测量。我要弄清三件事：每个请求里哪些步骤被串行化了，哪些往返是由服务端行为引起的，内核又能影响适配器的哪一部分。",
-      "idx": 131
-    },
-    {
-      "time": "2026-12-05T02:58:16",
-      "kind": "actions",
-      "text": "[执行了 11 次工具操作，命令和原始输出略]",
-      "idx": 132
-    },
-    {
-      "time": "2026-12-05T03:00:10",
-      "role": "user",
-      "kind": "text",
-      "text": "另外，Python 3.10、3.12 和 3.14 在解释器自适应内联和多线程 GIL 切换开销上差异很大。既然我们还没拿到评测机的 python3 --version，不能把不同 Python 小版本带来的调度差异误判成内核改动的效果。用同一个 gate1 binary 搭一版 Python 3.10 / 3.12 / 3.14 + PyMySQL 1.0.2 的对照矩阵跑一轮，先把客户端解释器这个变量彻底隔离出来。",
-      "idx": 133
-    },
-    {
-      "time": "2026-12-05T03:02:20",
-      "role": "assistant",
-      "kind": "text",
-      "text": "三个环境都建好了，官方压测脚本在 Python 3.10 下也能编译通过。现在用同一个 gate1 binary，在三种 Python 下交替各跑 2 轮。",
-      "idx": 134
-    },
-    {
-      "time": "2026-12-05T03:02:27",
-      "kind": "actions",
-      "text": "[执行了 4 次工具操作，命令和原始输出略]",
-      "idx": 135
-    },
-    {
-      "time": "2026-12-05T03:02:57",
-      "role": "assistant",
-      "kind": "text",
-      "text": "Y4 的 slot 2 对应 cpus 16-23，会和压测的 0-23 撞上，所以改用 slot 3（cpus 24-31）。mt.sh 默认也绑在 16-23，一并改到 24-31。",
-      "idx": 136
-    },
-    {
-      "time": "2026-12-05T03:03:03",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 137
-    },
-    {
-      "time": "2026-12-05T03:03:04",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "seed=1 run=1 rc=0 RESULT: PASS   bin=seekdb seed=1  (261s, drain {'drained': True, 'secs': 42.2})",
-      "idx": 138
-    },
-    {
-      "time": "2026-12-05T03:03:06",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 139
-    },
-    {
-      "time": "2026-12-05T03:03:47",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "AD adapter bottleneck profiling",
-      "brief": "你是 AD 子 agent，用中文工作、中文回报。背景：OceanBase seekdb 2026 决赛（图文混合检索），评分 = 官方压测 static QPS + update QPS（门槛都过的前提下）。正式评测用评测机固定的 Python 适配器 database_adapter.py + 压测脚本，只替换我们编译的 seekdb；所以我们只能改内核（seekdb 的 src/）。\n\n## 已知事实（不要重复验证）\n- QPS 已被 Python 适配器卡住（ThreadingHTTPServer + PyMySQL + GIL）：内核把 seekdb 会话 CPU 降 50%（pb-4）、主检索 SQL 降 3.5%（pc-2）在官方 A/B 里 QPS 都不变（gate1 两轮均值 static 157.9 / update 148.1）。别的队伍测到适配器进程 CPU 120–155%（单核 GIL 饱和）。\n- 评测机：Xeon 6982P-C 24 vCPU，PyMySQL 1.0.2，Python 版本未知（推测 Ubuntu 22.04 的 3.10）。本地 venv：<lab>/contest/venv102（py3.12+pymysql1.0.2）、venv310-102、venv314-102。主 agent 正在跑三种 Python 的对比，不用你做。\n- 适配器每次检索（官方原样，见 <lab>/contest/official/tests/performance/multimodal_search/database_adapter.py 第 146–300 行）：pymysql.connect(autocommit=True, charset=utf8mb4, DictCursor, read_timeout=30) → 5 条 SET → START TRANSACTION WITH CONSISTENT SNAPSHOT → SELECT ... LIMIT 1 → 主 CTE SQL（返回全部候选行，6 列）→ rollback → close → audit_lock 内 sha256 + 追加写文件 → JSON 回包。update 场景另有 write_rate=1/s 的写入，部分带 ready_probe，wait_ready 每 50 ms 轮询一次（每次约 10 条 SQL，含 EXPLAIN）。压测驱动在 benchmark/throughput.py（ranked 模式下 32 个闭环 worker）。\n- PyMySQL 1.0.2 的 connect() 末尾 `self.autocommit(True)`：如果握手包的 server_status 里没有 SERVER_STATUS_AUTOCO…[截断，原文 3434 字]",
-      "idx": 140
-    },
-    {
-      "time": "2026-12-05T03:04:04",
-      "role": "assistant",
-      "kind": "spawn_subagent",
-      "task": "RR review rv and yf fixes",
-      "brief": "你是 RR 子 agent，任务是独立代码审查。用中文回报。\n\n背景：OceanBase seekdb 2026 决赛。门槛是 multimodal_search 下的 mysqltest：正式评测会把 8 个官方用例全部替换成隐藏用例，任何一个失败，成绩就是 0。所以合入的修复不能在别的写法上引入回归。仓库在 WSL（发行版 Ubuntu-26.04）的 <seekdb>。主分支 contest/main = e48026e7b，已推送，是当前的提测版本。\n\n## 要审的两组改动（都基于 e48026e7b）\n1. contest/rv 的 6 个提交（`git log --oneline e48026e7b..contest/rv`）。作者自述：\n   - b68e09512：AI 列表达式里的 CAST / TRIM(BOTH..FROM) / JSON_VALUE 在建表时报 1235，原因是 resolver 拒绝了它们的选项节点；\n   - 41712edab：CSV 的空行被读成一行 NULL；JSONL 用 SELECT * 时列顺序被排序；混合类型列里的 double 文本输出 17 位；\n   - 0aaef34d9：空 Parquet 文件报 4070；\n   - 3da444d50：COPY (WITH …) 语法报错（改了 sql_parser_mysql_mode.y）；\n   - 32098cf42：Parquet 读 GZIP/ZSTD；\n   - bd7457c53：看起来像数字的字符串（'007'、'+5'、超出 BIGINT 的长数字）经 CSV 往返后被改写。\n2. contest/yf 的 1 个提交 79e7c226c（只改 src/observer/omt/ob_ai_service.cpp，约 +200 行）：\n   - 修的问题：ALTER … MODIFY AI COLUMN 分两步提交（先 DDL 提交新的 spec_version，再用一条单独的 UPDATE 回填存量行）。如果两步之间 kill -9，重启后旧 spec 的任务被当作过期任务删除，对应行永远是 NULL 或停在旧值。\n   - 修法：worker 池启动、服务器开始服务后，起一个线程，只对 `__ai_result_spec IS NULL OR < 当前 spec` 的行重跑一次回填；失败时每秒重试，最多 60 次。\n\n## 请重点看\n- 语义变化会不会让其他合理写法的隐藏用例出错。参照官方用例 tools/deploy/mysql_test/test_suite/multimodal_search/t/*.test 和 r/*.result 的风格，比如：CSV/JSON 的类型推断改了，typed 列的结果会不会变；列顺序改了，…[截断，原文 1999 字]",
-      "idx": 141
-    },
-    {
-      "time": "2026-12-05T03:04:11",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 142
-    },
-    {
-      "time": "2026-12-05T03:04:30",
-      "role": "assistant",
-      "kind": "text",
-      "text": "这一轮 A/B 的结论：pb-4 和 pc-2 都没测出收益，**不合入**。数据库再快，QPS 也不动了，瓶颈完全在适配器上。这和别的队伍看到的一致。\n\n**正在跑的三件事**\n1. **Python 版本对比**（后台，约 18 分钟）：同一个 gate1，分别在 Python 3.10、3.12、3.14 下跑，PyMySQL 都是 1.0.2。之前本地用 3.14 时 QPS 约 250，换成 3.12 后只有约 150，差距很大。评测机装的是 PyMySQL 1.0.2，这正好是 Ubuntu 22.04 apt 源里的版本，那里自带的是 Python 3.10，所以我推测评测机就是 3.10。**建议你问一下官方评测机的 `python3 --version` 和系统版本**，这决定本地数字能不能代表评测机。\n2. **适配器剖析**（子 agent AD）：分场景拆开适配器的 GIL 时间，花在 HTTP、JSON、建连握手、每条语句、结果解析、审计、就绪轮询各多少。同时统计每次检索的往返数、TCP 段数和 recv 调用次数，找出其中由 seekdb 决定的部分。\n3. **正确性**：一个独立 agent 审查 rv-4 的 6 个边界修复和 yf-3 的重启恢复修复；yf-3 的 Y4 在另外 8 个核上补跑。这两项通过后，就是第二次提测的主要内容。隐藏用例只要挂一个，成绩就是 0，这比几个百分点的 QPS 更要紧。\n\n**内核侧还能动的方向**（都要先测量确认，再动手）\n\n适配器本身、监听队列、HTTP 和 JSON 我们都改不了。内核能影响的，只有\"适配器为每个请求要处理多少东西\"：\n- **A. 消掉 seekdb 引起的额外往返**：PyMySQL 1.0.2 建连后会检查握手包里的 autocommit 状态位，如果 seekdb 没有置位，每次建连就多发一条 `SET AUTOCOMMIT = 1`。auth switch 也是同类问题。每少一次往返，适配器就少处理一条语句、少两次 GIL 交接。前提是状态位必须如实反映真实状态，不能为了省往返报假值。\n- **B. 回包合并**：一条语句的回包如果被拆成几段发出，客户端就要多次 recv，每次都要释放再抢一次 GIL。改成一次写完，客户端就少折腾几次。\n- **C. update 场景的就绪轮询**：wait_ready 每 50 ms 轮询一次，每次约 10 条 SQL，跟检索抢同一个 GIL。数据就绪得越快，轮询次数越少，检索能分到的时间越多。另外 ready P99 有 3.4 s，我怀疑是监听队列满后 SYN 重传造成的（重传间隔 1 s、3 s），正在核实。\n- **D. 间接项**：减少 seekdb 的 CPU 占用和线程唤醒，让适配器所在的核和它的超线程兄弟少被打扰。在评测机的虚拟机上可能比本机明显，但本地 A/B 很难测出来，所以优先级最低。\n\n先打个预防针：内核侧能挤出来的空间，估计在个位数百分比。不过大家都卡在同一个天花板上，几个百分点可能就决定名次。剖析结果出来后，我先做收益最大的那一项，同样用官方 A/B 决定留不留。",
-      "idx": 143
-    },
-    {
-      "time": "2026-12-05T03:17:12",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 144
-    },
-    {
-      "time": "2026-12-05T03:17:12",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "[update 1/1] Round finished: passed=False; reasons=['query_error_rate']\nSUMMARY passed=False score=None\nstatic passed=False qps=143.90 p99=1237.4179990001721 ready_p99=None err=0.002711864406779661 unfinished=0.02169491525423729 reasons=['query_error_rate']",
-      "idx": 145
-    },
-    {
-      "time": "2026-12-05T03:17:36",
-      "kind": "actions",
-      "text": "[执行了 5 次工具操作，命令和原始输出略]",
-      "idx": 146
-    },
-    {
-      "time": "2026-12-05T03:18:03",
-      "role": "assistant",
-      "kind": "text",
-      "text": "对比在后台跑（约 10 分钟）。我先读 seekdb 的握手代码，看握手包里的 server_status 是怎么填的。",
-      "idx": 147
-    },
-    {
-      "time": "2026-12-05T03:18:07",
-      "kind": "actions",
-      "text": "[执行了 5 次工具操作，命令和原始输出略]",
-      "idx": 148
-    },
-    {
-      "time": "2026-12-05T03:19:13",
-      "role": "assistant",
-      "kind": "text",
-      "text": "现在占着压测端口的是 AD 的诊断压测，我的 PyMySQL 版本对比在锁上排队，顺序是对的。等结果。",
-      "idx": 149
-    },
-    {
-      "time": "2026-12-05T03:19:13",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 150
-    },
-    {
-      "time": "2026-12-05T03:19:18",
-      "role": "assistant",
-      "kind": "text",
-      "text": "PyMySQL 版本对比还在排队，AD 的诊断压测跑完才轮到它。我已经确认：**官方压测脚本至少要 Python 3.11**，评测机最可能是 Ubuntu 24.04 的 3.12，所以本地的 venv102（3.12 + 1.0.2）能代表评测机。要是能问到评测机的 `python3 --version`，就可以完全确定。\n\n到目前为止最值得追的线索是：之前用 PyMySQL 1.2.4 跑出约 250 QPS，换成 1.0.2 后只剩约 150。这一轮对比就是要确认这个差距是不是真的由 PyMySQL 版本造成。如果是，就要查 1.0.2 碰到 seekdb 的什么行为会变慢；要是这能在内核里修掉，评测机上的收益会很大。结果出来我马上汇报。",
-      "idx": 151
-    },
-    {
-      "time": "2026-12-05T03:21:20",
-      "role": "user",
-      "kind": "text",
-      "text": "PyMySQL 1.0.2 比 1.2.4 掉这么多 QPS，根因大概率不在 seekdb 握手包，而在 1.0.2 底层 socket 读包时每个包都调用 settimeout 触发 Python 线程主动释放并重新争抢 GIL（32 并发下形成典型的 GIL convoy 交接风暴），再加上适配器的 audit_lock 在持锁写盘时也会让出 GIL 放大排队。等 AD 抓完包数和火焰图验证完这两点，如果确认 seekdb 发包数已经是 MySQL 协议允许的最小值，就别再往死磕 QPS 上投精力了，果断把重心全压到隐藏用例边界修复（RV/YF）和低核数资源冗余验证上。",
-      "idx": 152
-    },
-    {
-      "time": "2026-12-05T03:23:13",
-      "role": "assistant",
-      "kind": "text",
-      "text": "AD 查清了 PyMySQL 版本差距的原因，**seekdb 没有问题**：\n- seekdb 每次检索收发的包数已经是协议允许的最小值：握手不会触发多余的 `SET AUTOCOMMIT`，也没有 auth switch，每个响应正好是一个 TCP 段。\n- PyMySQL 1.0.2 读每个包都要调两次 `settimeout()`，每次都会释放、再重新抢一次 GIL。一次检索大约有 53 个包（主 SQL 平均返回 29 行，每行一个包），算下来约 119 次 GIL 交接。32 个线程同时抢的时候，就会形成交接风暴：每个请求约 300 次上下文切换，系统态 CPU 超过 100%。1.2.4 去掉了这个调用，所以快 1.7–2.2 倍。\n\n这个差距在客户端，内核改不了。我让 AD 把剩下的分析做完，不必再找内核改动。",
-      "idx": 153
-    },
-    {
-      "time": "2026-12-05T03:23:19",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 154
-    },
-    {
-      "time": "2026-12-05T03:23:19",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "seed=2 run=2 rc=0 RESULT: PASS   bin=seekdb seed=2  (244s, drain {'drained': True, 'secs': 38.1})\nseed=3 run=1 rc=0 RESULT: PASS   bin=seekdb seed=3  (217s, drain {'drained': True, 'secs': 19.0})\nseed=1 run=2 rc=0 RESULT: PASS   bin=seekdb seed=1  (258s, drain {'drained': True, 'secs': 45.7})",
-      "idx": 155
-    },
-    {
-      "time": "2026-12-05T03:23:28",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 156
-    },
-    {
-      "time": "2026-12-05T03:23:29",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "308:RESULT: FAIL   bin=seekdb seed=3  (216s, drain {'drained': True, 'secs': 19.1})",
-      "idx": 157
-    },
-    {
-      "time": "2026-12-05T03:23:33",
-      "kind": "actions",
-      "text": "[执行了 2 次工具操作，命令和原始输出略]",
-      "idx": 158
-    },
-    {
-      "time": "2026-12-05T03:24:10",
-      "role": "assistant",
-      "kind": "text",
-      "text": "先汇报一下目前的结论。\n\n**内核侧 QPS 基本到顶了**\n\nAD 实测确认，评测机这套 PyMySQL 1.0.2 + 官方适配器的瓶颈在客户端：\n- PyMySQL 1.0.2 读每个包都会调用 `settimeout()`，这个调用会释放并重新抢一次 GIL。一次检索约 53 个包，就是约 119 次 GIL 交接。32 个线程一起抢时，每个请求大约要 300 次上下文切换，适配器系统态 CPU 超过 100%。\n- seekdb 这边已经是协议允许的最小包数：握手不会触发多余的 SET AUTOCOMMIT，也没有 auth switch，每个响应正好一个 TCP 段。主 SQL 平均返回 29 行，每行就是一个包，行数由查询语义决定，不能少。\n- 所以数据库再快也没用。pb-4（会话 CPU −50%）和 pc-2（主 SQL −3.5%）在官方 A/B 里都没有提升，原因就在这里。所有队伍都会撞上同一个天花板。\n\n**关于评测机环境**\n- 官方压测脚本用到了 `hashlib.file_digest`，所以至少需要 Python 3.11，Python 3.10 根本跑不起来。\n- 评测机最可能是 Ubuntu 24.04（Python 3.12 + apt 版 PyMySQL 1.0.2），和本地 venv102 一致。\n- Python 3.14 也不比 3.12 快。\n\n**建议调整重心**\n\nQPS 拉不开差距，名次更可能由**门槛是否稳过**决定。所以接下来：\n1. **隐藏用例的正确性**：rv-4 的 6 个边界修复正在独立审查，没问题就合入，作为第二次提测的主体。\n2. **yf-3 暂不合入**：Y4 跑了 5 次，有 1 次出现\"改不相关的列，AI 结果却被清空\"，时间正好落在它恢复线程的工作窗口内。我正在 gate1 上跑同一个 seed 做对照，审查 agent 也在分析。\n3. **弱机器稳健性**：把整套压测压到更少的核上跑，确认评测机 CPU 更慢时，ready 延迟、错误数、内存这些门槛仍然留有余量。\n\nAD 还在收尾 update 场景的分析（wait_ready 为什么要等到窗口结束才完成）。完整栈的 PyMySQL 版本对比还在排队。",
-      "idx": 159
-    },
-    {
-      "time": "2026-12-05T03:29:13",
-      "role": "assistant",
-      "kind": "text",
-      "text": "RR 的审查结论：\n- **rv 建议整体合入**。有一个中等问题：bd7457c53 顺带改变了 CSV 表头的自动识别。没有表头的 CSV 如果第一行全是 007、+5 这类编号，现在会被误当成表头，结果少一行。修复只需约 3 行：表头判断沿用旧的宽松数字判定，类型推断保持新逻辑。\n- **yf 可以合入**。那次 Y4 的 FAIL 不是 yf 造成的，是并发 `ALTER MODIFY e2` 的回填清空了 e2，检查器没有排除 DDL 窗口，把清空算到了 ODKU 头上。yf 有一个小问题：恢复线程的表循环不检查停机信号，而且一张表失败会让所有表一起重跑。\n\n两处都让原作者补上，他们最熟悉各自的代码。",
-      "idx": 160
-    },
-    {
-      "time": "2026-12-05T03:29:32",
-      "kind": "actions",
-      "text": "[执行了 1 次工具操作，命令和原始输出略]",
-      "idx": 161
-    },
-    {
-      "time": "2026-12-05T03:30:12",
-      "role": "assistant",
-      "kind": "text",
-      "text": "AD 收尾，结论有三条：\n- 静态场景的瓶颈是适配器的 `audit_lock`：锁里每次写文件的系统调用都会释放 GIL，单线程只要 0.2 ms 的一段，被拖到约 4.7 ms，所有线程 35% 的时间在这把锁前排队。\n- seekdb 发出的包数已经是协议最小值。\n- ready 约 3.4 s 的原因是 GIL 饿死，不是 SYN 重传。每次 wait_ready 只轮询一轮，但这一轮的全文就绪探测要收 1897 行。\n\n1897 行值得追：这相当于约 30 次检索的包量。每个带就绪探测的写入都付这么一次，正好可能解释 update 比 static 少的那 10 QPS。先看这个探测语句是怎么写的。",
-      "idx": 162
-    },
-    {
-      "time": "2026-12-05T03:30:14",
-      "kind": "actions",
-      "text": "[执行了 4 次工具操作，命令和原始输出略]",
-      "idx": 163
-    },
-    {
-      "time": "2026-12-05T03:31:20",
-      "role": "tool",
-      "kind": "evidence",
-      "text": "seed=3 run=1 rc=0 RESULT: PASS   bin=seekdb seed=3  (219s, drain {'drained': True, 'secs': 21.2})\nseed=3 run=2 rc=0 RESULT: PASS   bin=seekdb seed=3  (223s, drain {'drained': True, 'secs': 18.1})",
-      "idx": 164
-    },
-    {
-      "time": "2026-12-05T03:31:24",
-      "role": "assistant",
-      "kind": "text",
-      "text": "gate1 对照的 seed 3 两次都 PASS，但第 2 次同样出现了 `same_value_update_cleared_result` 警告（2 次）。可见 DDL 窗口里结果被清空的现象 gate1 原本就有，这支持 RR 的判断：yf-3 那次 FAIL 是检查器没排除 DDL 窗口造成的误报。继续等 rv-5、yf-4 和压测结果。",
-      "idx": 165
-    },
-    {
-      "time": "2026-12-05T03:31:53",
-      "role": "assistant",
-      "kind": "text",
-      "text": "rv-5 准备好了：表头回归修复是单独的提交 874e09972，8/8 通过，file_sql 1/1 通过，没有表头的 007 文件恢复成 2 行。等 yf-4 到了，两个分支一起合入 `contest/main`。",
-      "idx": 166
-    }
-  ]
+  {
+   "idx": 1,
+   "time": "12-05 07:27",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N1 赛前只读摸底：先确认弹药还在",
+   "text": "只读了一圈，没改任何文件，也没启动任何东西。\n\n时间：现在北京时间 07:27，题目 08:00 公布，还有约 33 分钟。\n\n机器：主机空闲内存 41.8G / 63G；WSL 在跑，负载 0.17，内存 2.1G / 44G，swap 为 0（按约定禁用），/ 剩 642G，/tmp 是空的；没有 seekdb 实例，也没有编译任务在跑，只有资源守护 resd.sh 在跑（pid 480）。\n\n代码：主仓库在 2026-competition-final 的 30a2eac12 上，没有改动，另有 7 个 worktree。首选方案是赛前的 prep/submit-final-v6（全量 mysqltest 296/296）与 submit-ai-v6（295/295），v5 留作退路。移植包 port-kit 共 30 族方向，每族一篇文档加一份补丁。\n\n风险：上游这两天变化很大——enhancement-ai 快进到 89 个提交（PALF 换成 Rust WAL、解析器换成 Rust PEG、全文检索移到 Rust，mysqltest.py 被删改用 sqltest），master 在 12-04 17:12 合进了图查询。如果题目用 2026-competition-final，25 族补丁都能打上；如果用新上游，只有约一半能打上，X2、C1、X3、W2T、W3、W6R、W8、AIB、Y3、W5 要重写或放弃。这些只验证了补丁文本能打上，都还没编译过。\n\n未备份：lab 仓库 main 比 origin 多 10 个提交没推；本仓库 notes/21 的改动没提交，course/、learning-report/、notes/40* 都没被 git 跟踪。"
+  },
+  {
+   "idx": 2,
+   "time": "12-05 07:40",
+   "role": "user",
+   "kind": "text",
+   "node": "N1 赛前只读摸底：先确认弹药还在",
+   "text": "你先去上游看一下这个分支有没有什么改动，然后分析一下我们之前做的那些工作，价值还在不在。第一个就是上游变化可能比较大，所以我们需要重新思考一下。比如说 enhancement-ai 它有八十九个提交，里面东西可能会比较多。就是就是，在 Rust 这一块之前我们做得不多，我们做的主要是 C++ 里面的工作，你看一下有没有必要对 Rust 那边派一个 subagent，专门看里面的东西。然后就是还是没有评测机，本机环境跟评测机不一样，我们现在也拿不到最终的提测机器，所以在本地跑的时候要注意环境管理。我们之前做的一些优化工作需要重新审视，交接的时候要考虑具体问题，比如说 port-kit 里 W 系列那些补丁不少是改 ob_plugin_vector_index_adaptor.cpp 这种文件的，换基线就可能冲突，这种要额外注意。"
+  },
+  {
+   "idx": 3,
+   "time": "12-05 07:42",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N1 赛前只读摸底：先确认弹药还在",
+   "text": "先说结论：优势还在，但要按\"先验证补丁、再谈性能\"的顺序走。\n\n改动面：官方基线只比 enhancement-ai（a0adadd62）多 144 个文件，大多是小改动，不是 Rust WAL 那种推倒重来；2026-competition-final 上还保留着 mysqltest.py。补丁在新基线上试打（只检查文本能否打上、没编译）：ai 族 30 个里 28 个能打上，只有 P8b、Z4D 冲突，但这两个的 final 版能打上；final 族 25/25。构建依赖没变，src 以外只改了 rust/config/parameters.yaml 和 tools。\n\n环境一致性：评测机从源码编译，本机二进制要求的 GLIBC 2.43 不构成问题；但本机为测试做的临时改动不能进仓库——3 个 CSV 换 CRLF、libaio 转接库路径、venv 里的 PyMySQL 版本。演练时必须逐条列出，并核对\"除这几处外与官方逐字节一致\"。"
+  },
+  {
+   "idx": 4,
+   "time": "12-05 07:52",
+   "role": "user",
+   "kind": "text",
+   "node": "N1 赛前只读摸底：先确认弹药还在",
+   "text": "先不备份，等题目。然后就是，赛前那套 1M 向量的优化别急着当答案，开发集才 2000 行、向量 4 维，那批东西的目标函数在小数据上多半是 0，先别把判断力浪费在上面，等看了正式评测口径再说。"
+  },
+  {
+   "idx": 5,
+   "time": "12-05 07:53",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N1 赛前只读摸底：先确认弹药还在",
+   "text": "明白。赛前那批优化一律先当参考，不做默认方案。\n\n题目一出来按这个顺序：① git fetch 确认 2026-competition-final 新增了哪些提交；② 在临时 worktree 上试打 port-kit 全部补丁，只验证文本能否打上、不编译，把冲突清单报给你；③ 再决定建哪个 worktree 编译。"
+  },
+  {
+   "idx": 6,
+   "time": "12-05 08:01",
+   "role": "user",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "决赛题这次说明还是跟以前一样，跟初赛一样，就是在 seekdb 源码根目录下执行命令，然后使用自己编译的 seekdb。目的肯定是要首先保证八个 mysqltest 全部通过。然后注意到它这里面，决赛的要求里面提到了文搜图、图搜图之类的处理，这个可能我们之前没怎么处理过，所以你还需要先去写它的具体代码逻辑。性能那块是静态检索、持续更新各跑一轮，数据是题包给的，然后跑 run_throughput_stack.py 它会自己起 seekdb、Mock AI 和适配器，最后看 summary.json 里两个场景的 query_qps，两项加起来就是成绩。反正先把仓库拉下来，看一下具体长什么样。"
+  },
+  {
+   "idx": 7,
+   "time": "12-05 08:01",
+   "role": "user",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "黑客松部分我贴一下：赛题是“基于 seekdb 的图文混合检索与性能优化”，12-05 08:00 到 24:00，每队提测 5 次，性能 40 分加 Prompt 40 分。题目内容三段，第一段是从文件到索引，用 File SQL 读 CSV、JSONL、Parquet 里的描述、图片 URI、标签、权限，导入业务表，由 AI 列调用 AI 函数生成图文向量，还要自动维护索引；第二段是实现混合检索，文搜图、以图搜图、图文联合，结合向量索引、全文检索和条件过滤，返回 TopK；第三段是在更新期间保持正确，持续写入修改删除的时候查询要看到跟它事务快照一致的数据，模型请求乱序返回时旧向量不能覆盖新记录，进程重启后待处理的派生任务要能恢复。评测是 mysqltest 当门槛，过了才触发后面的；性能按 QPS、P99 和更新后向量就绪延迟综合比较。提交方式是 fork 这个仓库的 2026-competition-final 分支，先 pull 新代码，它前面有四个提交。正式提测要用带 PAT 的 HTTPS URL、分支名和完整 commit SHA，代码和对话材料要同一个提交版本。"
+  },
+  {
+   "idx": 8,
+   "time": "12-05 08:03",
+   "role": "user",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "你看一下这个提交是不是北京时间早上八点钟左右的。"
+  },
+  {
+   "idx": 9,
+   "time": "12-05 08:05",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "推送时间对得上：GitHub 记录是北京时间 12-05 07:55:40，2026-competition-final 从 30a2eac12 快进到 c41d1c500。c41d1c500 本身是 12-04 18:38 提交的，其余三个提交是 12-03 rebase 的。\n\n新基线 = 旧 final 加 4 个提交：AI 函数增强、异步 AI 列 + 评测网关、File SQL、多模测试套件 + 性能脚本。src 与我们熟悉的 enhancement-ai（a0adadd62）只差 144 个文件，大多是小改动，不是之前担心的 Rust WAL 新上游，这个分支也还有 mysqltest.py。\n\n补丁试打：ai 族 28/30、final 族 25/25（只验证文本能打上）。日志在 checkapply/。\n\n评测在比什么（读了 throughput.py 和 database_adapter.py）：成绩 = 静态 QPS + 更新 QPS，每场景 32 个并发查询线程跑 10 秒；门槛是每个分桶 recall ≥ 0.95、NDCG ≥ 0.90、错误率为 0、更新后向量就绪 P99 ≤ 30 s。官方截图基线 30.7 + 29.25 = 59.95，P99 3.6–4.5 s。数据只有 2000 行、向量 4 维、128 条查询循环跑——一条查询要 1 秒很反常，提升空间很大。\n\n表结构：docs 是主键表 (tenant_id, doc_id)，text_vec / image_vec 是异步 AI 列、由 Mock 生成向量，各建一个 HNSW 索引（m16、ef_search 200），全文索引用 ngram 建在 title+description 上。\n\n一条查询的 SQL：都带 tags 的 JSON_CONTAINS 和权限过滤（visibility='public' OR JSON_CONTAINS(allowed_principals…)）；4 种路由（文搜文、文搜图、图搜图、四路联合）× 4 档选择率（all / 1% / 0.1% / 0.01%）各 32 条；每路 ORDER BY cosine_distance … APPROXIMATE LIMIT 100，再在 SQL 里做 RRF：ROW_NUMBER 窗口、UNION ALL、GROUP BY，最后 LEFT JOIN 回表做合法性复核。\n\n适配器每条查询的开销：新建连接 → 执行 5 条 SET → START TRANSACTION WITH CONSISTENT SNAPSHOT → SELECT … LIMIT 1 → 主查询 → 回滚 → 关闭连接。更新场景每秒 1 个写、共 10 个，包括 upsert、delete 和 CSV 的 import_batch，再用 wait_ready 轮询向量和索引是否就绪。"
+  },
+  {
+   "idx": 10,
+   "time": "12-05 08:12",
+   "role": "user",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "推送目标用 <team-repo>/seekdb 的 2026-competition-final 分支。然后你注意几点：第一，本地这套数据只是开发集，正式评测的可能不一样。manifest.json 写的是 profile: development-only，附注还写着 Small public dataset; not a memory pressure configuration，并说全文检索的分数只是开发用标签。所以不要只盯着 2000 行的固定开销去优化。第二，最可疑的慢点我觉得是过滤条件太严，LIMIT 100 永远凑不满。每条查询既带租户权限的 OR，又叠了 tags 的 JSON_CONTAINS，高选择率分桶下候选根本不够。你去 sql/das/iter/ob_das_hnsw_scan_iter.cpp 那条 pre-filter 路径查一下，看优化器给这种 SQL 选的是 pre-filter 还是 post-filter，候选不够的时候会不会反复扩 ef、甚至退化成整图重扫。我就是怀疑它凑不满的时候会把整套前过滤原样再跑一遍，那样代价直接翻倍。第三，第二嫌疑是向量全压在 delta buffer 里。docs 是主键表加异步 AI 列，建索引和 update 写入之后，向量到底是直接进了 HNSW snapshot，还是全堆在 delta buffer 里拖慢扫描？你先从代码和 dbms_vector 那套内部表把数据分布摸清楚，snapshot、delta buffer、index_id 各有多少行。第四，异步 AI 列的流水线也得看，如果放大到十万级，reset 阶段全量导入加 AI 列回填加建索引，能不能压进 600 秒门槛？把任务表 __all_ai_column 的入队、worker 领取、写回和租约续期吞吐一起摸清。第五，只改内核，tests/performance 里的适配器和压测器是平台固定的，一个字都不能动。你看还有什么问题？没有问题就开做，高效，可以派多 sub，不用担心额度。"
+  },
+  {
+   "idx": 11,
+   "time": "12-05 08:20",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "编译：build.py init 用了 47 秒，走磁盘缓存，进度 2730/2921。\n\n子 agent 4 个都在跑：S1 过滤 ANN、S2 delta buffer、S3 AI 列流水线、S4 放大版数据集。\n\n工具都写好了：bench.sh 原样跑官方压测；mt.sh 跑 mysqltest（端口 2891，可以和压测同时跑）；stack_hold.py 拉起整套服务、做完 reset 后停住；qtime.py 用适配器生成的 SQL 按分桶计时。\n\n开发集的过滤选择率印证了第一嫌疑：alice 能看到的合法行是 929 行，\"all\"档不带 tag 过滤所以合法行是 929，1pct 档只有 9 行，0.1pct 和 0.01pct 档各只有 1 行——3/4 的查询每一路 LIMIT 100 都不可能凑满。"
+  },
+  {
+   "idx": 12,
+   "time": "12-05 08:22",
+   "role": "user",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "在等编译和压测的这段时间，你先回答我一个问题：这个比赛到底考什么？我们的工作做了哪些、还需要改哪些？我要一个能指导取舍的判断，不是功能列表。"
+  },
+  {
+   "idx": 13,
+   "time": "12-05 08:24",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "这题表面考向量检索，实际考三件事。\n\n① 能不能把官方故意留空的三块功能补齐——AI 列的表达式与类型输入、依赖追踪与事务回滚、文件 SQL 的格式细节。这三块不补，8 个门槛用例都过不了，性能测试连建表都失败（报 1235）。这是资格线，不是加分项。\n\n② 能不能识别真正的瓶颈——成绩是 QPS，但 QPS 里有很大一块不在数据库手里：适配器每条查询要新建连接、跑 5 条 SET、开一致性快照、再关连接。要么证明那部分占比很小，要么就承认优化空间有限。\n\n③ 能不能守住正确性边界——题目第三段写了快照一致、乱序返回、重启恢复，throughput.py:342 里也列了 7 项能力检查：database_ai_columns、typed_image_input、database_fusion、snapshot_reads、ready_includes_indexes、full_process_resources、concurrent_visibility_audit。隐藏用例挂一个，成绩就是 0。\n\n所以取舍是：先补功能过门槛 → 再用分档计时证明瓶颈在哪 → 只在能被真实测量支撑的方向上动手。"
+  },
+  {
+   "idx": 14,
+   "time": "12-05 08:32",
+   "role": "user",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "那我追问一句，这条路子里哪一段最可能出问题？你说清楚风险我才好决定把人和时间往哪放。就是我要能落到文件和机制上的判断，别只说可能慢。"
+  },
+  {
+   "idx": 15,
+   "time": "12-05 08:35",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "三个风险，按概率排，每个都能落到具体位置。\n\n1. 适配器是黑盒且不在我们手里——如果它本身把 QPS 卡住，内核优化就白做。这是最大的风险，也是最该先测的：把一条查询的耗时按\"建连 / 5 条 SET / 一致性快照 / 主 SQL / 回滚断开\"拆开，用 perf record -N -e cpu-clock -F 999 -g 采 seekdb 进程，看它自己到底占多少。\n\n2. 隐藏用例与公开用例不同——官方明说 case 会全部替换。所以功能修复要按\"机制通用\"做，不能只补到能过这 8 个。典型的坑：CSV 空行、带前导零的 '007'、JSONL 列序、空 Parquet、COPY (WITH …) TO，这些都是通用性边界而不是某个用例的特例。\n\n3. 本地机器与评测机不同（CPU 型号、PyMySQL 版本、磁盘）——所有本地数字只能看方向和量级。评测机是 Xeon 6982P-C、24 vCPU、48G、ESSD，本机是 Ryzen 9950X3D 的 WSL2，单核更快，所以本地 QPS 一定偏高，只有比值有意义。\n\n建议先用 40 分钟把第 1 项测出来。如果适配器占比很高，立刻把重心从\"优化\"转到\"门槛稳健性\"；如果占比低，再谈优化。"
+  },
+  {
+   "idx": 16,
+   "time": "12-05 08:36",
+   "role": "user",
+   "kind": "text",
+   "node": "N3 口径收缩：一切以官方基准为准",
+   "text": "那三张图是平台语雀文档里的题目页。为什么这个会有问题？这三个测试没有过，真的是官方的问题吗？还是我们自己的问题？如果是我们的问题，现在就得停下来修，别往上叠优化。我要的是错误码和源码位置，不是看起来像环境问题。我自己猜了一下：typed_embedding_input 大概率是 AI_EMBED 的参数校验太窄，只认字符串、不认 NULL 和图片 JSON；ai_dependency_rollback 应该是缺依赖列的脏判定，改不相关的列或者幂等更新也会把向量清掉；file_import_formats 像是 read_csv 读回自己 COPY 出去的文件时，表头跟引号换行的处理对不上；性能那边连适配器建表都失败，八成是 AI 列表达式里的 NULLIF 和 JSON_OBJECT 图片输入被解析器挡在 1235 上。你把三个用例真实的错误码 5083、4070 和报错位置拉出来，跟我对一下。如果确认是官方留空的，那就按三条独立线并行补，别混在一个分支里。"
+  },
+  {
+   "idx": 17,
+   "time": "12-05 08:40",
+   "role": "user",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "同意这个判断顺序。四个方向分开查，别互相等。假设 2 和假设 3 都要给可证伪的数字，不要只给结论。假设 2 的证伪标准我提前说死：如果 reset 后所有向量都进了 snapshot、delta buffer 里只剩几十行，那这条假设就作废，不许再用可能是 delta 来解释任何波动。可证伪比好听重要。还有一点，先别急着改代码。我要先看到 1 秒到底花在哪的分层数，是扫表、是 JSON 过滤、是索引、还是适配器自己。查的时候盯这几个位置：ob_das_hnsw_scan_iter.cpp 的 pre-filter 分支、ob_plugin_vector_index_adaptor.cpp 的 delta 扫描、还有 database_adapter.py 里每条查询那串建连和 SET。"
+  },
+  {
+   "idx": 18,
+   "time": "12-05 08:40",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N3 口径收缩：一切以官方基准为准",
+   "text": "是官方基线本身缺功能，不是环境也不是用例问题。具体缺什么：\n\ntyped_embedding_input：SELECT AI_EMBED('模型', NULL) 报 5083。源码只接受字符串参数，NULL 和图片 JSON（typed input）都被拒绝。\n\nai_dependency_rollback：不管改哪一列（哪怕值没变、哪怕只改不相关的 tag 列），两个向量列都会被清空——没有\"只有依赖的列变了才重算\"的逻辑，任务也不跟事务回滚。\n\nfile_import_formats：read_csv 读回自己刚导出的 CSV 报 4070——表头与带换行、引号的字段处理有问题。\n\n性能那边适配器建表语句里的 AI 列定义用了 NULLIF 和 JSON_OBJECT 图片输入，基线不支持，报 1235，连一个分数都拿不到。\n\n和你的猜测一致：三个用例对应三块独立缺失。这三块由 FA/FB/FC 三条线分别补，各自只改一处机制。"
+  },
+  {
+   "idx": 19,
+   "time": "12-05 08:44",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N2 题面到手：先立四个假设，再并行验证",
+   "text": "记下：评测机 24 核 48G，最终方案要保证在这个配置下没有任何异常。\n\nS2 给出可证伪的结论：问题不在 delta buffer。索引是同步维护的，reset 时数据全部进了 snapshot，update 场景每个索引只积累约 40 行 delta、代价是微秒级，static 场景更是不碰 delta/index_id 状态机（can_skip=SKIP）。\n\n随规模变慢的是前过滤要把整个租户的行扫一遍——rowkey_vid 表加回主表算 JSON 过滤，10 万行时每路 59.5 ms，做完 major 后 27.9 ms；100 万行稀有 tags 过滤每路 456 ms，major 后 187 ms。这条路径的代价是 O(租户行数)，和 tag 选择率几乎无关。\n\n所以 delta 族的补丁（P4/W8）不值得先做；值得的是\"AI 积压排空后或建索引时自动 major\"。这条并进 PA 那条查询路径线。"
+  },
+  {
+   "idx": 20,
+   "time": "12-05 08:47",
+   "role": "user",
+   "kind": "text",
+   "node": "N3 口径收缩：一切以官方基准为准",
+   "text": "现在需要跟你对齐一下颗粒度。【调整原则：从现在起，一切以官方基准为准】一、唯一标准。一个改动留还是不留，只看两样东西：① 官方 8 个 mysqltest（multimodal_search）；② 官方 run_throughput_stack.py 跑官方开发集。用 scale/data-dev-crlf 这份，只把 3 个 CSV 恢复成 CRLF 以通过 manifest 校验，其余一个字节都不改。本地数字只看相对变化，同一台机器、同样的 CPU 和内存限制、新旧二进制交替跑。评测机是 24 核 48G，每队一共只能提交 5 次，不能拿平台当调试工具。二、停掉合成数据。S2 的 10 万行、100 万行实验，还有 S1 的 10 万行实验，立即停止，把已有结论交回来就行。S4 生成的 data-2k、data-20k、data-100k 不再用于任何验证或取舍，目录留着不删，也不再生成新数据。探索用的实例跑完就关，CPU 让给修复主线。这就是针对旧工具的一些取舍，如果没有用的话就不要保留，以官方最新的分支为准。接下来的顺序：1. 过门槛，按 FB → FA → FC 的顺序合进 contest/main，FA 的图片用例依赖 FB 的依赖追踪，合完在同一个二进制上跑完整的 8 个 mysqltest 和官方压测，两样都过才算过门槛。2. 用官方压测拿到我们自己的基线分数，静态 QPS 加更新 QPS，作为之后对比的起点。3. 用官方数据和适配器生成的 SQL，按路由乘选择率分档计时，再加 perf，查清那约 1 秒花在哪里，然后再决定改什么。4. 每做一项优化，跑 8 个 mysqltest 和官方压测，16 个分桶的 recall 和 NDCG 都要过线，就绪探测的执行计划不能变，官方压测上看得到收益才保留，看不到就回退。5. 提交前在 contest/main 上重新编译，用全新的实例目录，完整官方测试全部通过后再推送。"
+  },
+  {
+   "idx": 21,
+   "time": "12-05 08:50",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N3 口径收缩：一切以官方基准为准",
+   "text": "已按新原则调整完：\n\n官方压测目录从 c41d1c500 原样导出、只替换 3 个 CSV，已校验只有这 3 个文件与官方不同、manifest 校验通过，bench.sh 默认用它。\n\n合成数据停用：S1、S2、S4 已结束；S3 和 PA 收到通知正在收尾并关掉各自的实例；剖析实例 2901 已停止销毁，没用上的 worktree 删掉。\n\n之前用合成数据得出的结论（AI 排空随行数平方级变慢、前过滤随规模线性变慢）只记作背景，不作为取舍依据。官方开发集上的真实瓶颈，等过了门槛、拿到基线后再用官方数据分档计时加 perf 定位。"
+  },
+  {
+   "idx": 22,
+   "time": "12-05 08:55",
+   "role": "user",
+   "kind": "text",
+   "node": "N3 口径收缩：一切以官方基准为准",
+   "text": "需要调整几点。第一，评分不一定只看 QPS，就绪延迟可能也算分。第二，正确性不只看 8 个测试。乱序返回不能覆盖新值、重启后任务能恢复，这两条写在题目要求里，平台还有正确性、召回率及资源检查。官方压测器本身就要求这些能力，代码里列着 database_ai_columns、typed_image_input、database_fusion、snapshot_reads、ready_includes_indexes、full_process_resources、concurrent_visibility_audit，在 throughput.py:342。所以修门槛的时候，不能为了让 8 个测试通过就破坏版本校验和重启恢复。具体盯这几个点：写回守卫里 spec_version 的比较要满足 spec 等于当前 spec_version 并且 state 是 PENDING；__all_ai_column_task 的入队必须跟用户事务走同一条路，随 ROLLBACK 一起回滚，绝不能走独立自治事务；worker 池启动时要把卡在 RUNNING 的任务改回 PENDING，否则要等 300 秒租约过期。门槛过了以后，专门验一次重启后任务恢复和乱序返回。第三，资源检查，评测机是 24 核 48G，压测结果里会记录内存峰值，开发集清单里没设上限，但正式测试集可能设。"
+  },
+  {
+   "idx": 23,
+   "time": "12-05 08:55",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N3 口径收缩：一切以官方基准为准",
+   "text": "三点都纳入计划：\n\n① 每次 A/B 同时记录 QPS、P99、ready P99、RSS 峰值、积压任务数和最老任务等待时长。\n\n② 过了门槛专门验两项——乱序返回（旧向量不能覆盖新值，即版本校验）、重启恢复（写入后在排空中途 kill seekdb，重启后任务要全部完成）；throughput.py:342 要求的 7 项能力逐项确认。\n\n③ 赛前写的 Y4 检查器正好覆盖这两项：随机并发 DML、注入故障并乱序返回的假上游、kill -9 加停启的混沌测试，中途还会 ALTER AI 列，最后逐行核对向量和任务表。合并后在合并版 binary 上跑 seed 1–3，同时在基线上跑一遍作对照，区分是我们引入的问题还是原本就有的。"
+  },
+  {
+   "idx": 24,
+   "time": "12-05 08:56",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N3 口径收缩：一切以官方基准为准",
+   "text": "FA 完成：typed_embedding_input 通过，ai_function 11/11 没有回归；适配器那张表用 2000 行冒烟，45 秒排空，没有失败任务，缺输入的行一次请求都没发。\n\nFB 完成：ai_dependency_rollback 通过，并且 worker 池启动时把 RUNNING 状态的任务改回 PENDING——kill -9 后重启，任务恢复时间从约 300 s 缩到 5 s 以内。\n\nFC 完成：file_import_formats 通过。\n\n按 FB → FA → FC 的顺序合进 contest/main 并编译，8 个 mysqltest 全部通过（cases=8, failed=0）。"
+  },
+  {
+   "idx": 25,
+   "time": "12-05 08:59",
+   "role": "user",
+   "kind": "text",
+   "node": "N3 口径收缩：一切以官方基准为准",
+   "text": "压测跑完后先推一版到 <team-repo> 保底。"
+  },
+  {
+   "idx": 26,
+   "time": "12-05 09:10",
+   "role": "user",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "更新一下情况。正式评测时，用的是评测机固定的 database_adapter.py，仅替换编译出的 SEEKDB 产物。然后，所有的 case 都会被替换。"
+  },
+  {
+   "idx": 27,
+   "time": "12-05 09:12",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "这三条影响很大：\n\n① 适配器固定、只替换 seekdb → 只改内核被官方确认了；\n② 用例全部替换 → 8 个只是门槛样例，功能修复必须做\"通用性\"，不能刚好过这 8 个；\n③ 自测与正式一致 → 本地能过就应该能过。\n\n之前 mysqltest 挂的原因就清楚了：是官方基线缺功能，不是我们环境的问题。"
+  },
+  {
+   "idx": 28,
+   "time": "12-05 09:15",
+   "role": "user",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "然后还有自测和正式题测的测试是完全一致的。我看有人反馈说他的 MySQL Test 挂了。我们之前那个情况跟这个有关吗？"
+  },
+  {
+   "idx": 29,
+   "time": "12-05 09:32",
+   "role": "user",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "我先说一下，你后续肯定要画的方向，不要浪费时间。第一点就是门槛和正确性是前提，需要我们优先考虑。比如有功能修复的通用性审查，并补边界测试依据，就是用例会全部替换，如果不做的话，隐藏用例一挂就没有性能分。还有乱序返回、重启恢复、快照一致。同时，在压测中 seekdb 侧要零错误。第二个部分就是每个请求的固定开销。seekdb 每个请求花约 13 ms CPU。适配器计时显示，建连 12.2 ms、5 条 SET 9.7 ms，检索 SQL 才 5.5 ms。这些数字里含有适配器等 Python 全局锁的时间，seekdb 自己真正花了多少，要用 perf 拆开看。我想了一下，你有以下方向：B. 每请求固定开销。建连登录、会话初始化，每秒新建二百六十个连接，seekdb 建会话时有没有可以省掉的重复工作？重点看 ob_sql.cpp 里 handle_text_query 那条路径，它用 SMART_CALL_LARGE 包住 handle_physical_plan，要求剩余栈 ≥192K，而工作线程栈默认只有 256K，所以每条不走计划缓存的语句，SET、SET NAMES、START TRANSACTION、ROLLBACK 这些，都要走一遍 protected_stack_allocator 的扩展栈分配，还要在全局 g_stack_mgr 的 ObLatch 写锁下挂链摘链。适配器每个请求有七八条这种语句，这块闩锁就是热点。5 条 SET 的处理，time_zone='+00:00' 每次都在走完整解析和校验，能不能走轻量快速路径？另外每次请求打 9 行约 2.9 KB 的 INFO 日志，其中 ROLLBACK 那一行 1.1 KB 会把整个 ObTransService 和 ObTxDesc 都打印出来。一致性快照时间戳、SELECT … LIMIT 1、只读 ROLLBACK、断连清理、取回时间处有没有不必要的等待？validate_password 的上下文是不是只在真的 SET 它的时候才需要构造？什么情况下值钱：正式环境里瓶颈回到数据库上时，比如评测机的 PyMySQL 版本让适配器更快，或者数据规模更大，省下来的每毫秒单请求 CPU 都会直接变成 QPS。风险是不能改变安全行为，比如关掉 SSL、削弱鉴权。C. 检索 SQL，数据越大越重要。C1 过滤策略按实际选择率自适应，过滤不严时走 HNSW 后过滤，过滤严时走前过滤加精确计算。依据是 S2 测到前过滤要扫完整个租户，10 万行时每路 59.5 ms，随数据量线性增长。可以参考 P8c 的思路，但 P8c 原本只针对堆表，docs 是主键表要重写。风险是只能在执行时切换，不能改优化器选的计划，因为就绪探测会检查计划；16 个分桶的召回率都要过线。C2 前过滤结果凑不满 limit 时不再重跑。依据是 PA 改了 ob_das_hnsw_scan_iter.cpp，前过滤精确暴力扫描结束后，结果不满 limit 时不再把整套前过滤原样再跑一遍，原来这一跑是整整翻倍的代价，开发集 tag 档单路 1.8 ms 降到 1.1 ms。风险低。C3 全文那一路带过滤时，TopK 下推被关掉了。依据是我们赛前测过，3.6 ms 变成 10.2 ms，四路联合正好是这种写法。风险中。C4 SELECT 列表里有距离表达式，导致直接用 vsag 算好的距离这个优化被关掉，要重算距离，可能还要回表取向量。依据是适配器的 SQL 正好在 SELECT 里写了 cosine_distance(...) AS distance。风险是浮点误差可能改变并列时的排序。C5 查询向量以文本 '[...]' 传入，每一路要解析两次，SELECT 一次、ORDER BY 一次。依据是维度高时明显，开发集只有 4 维所以看不出来。风险低。C6 JSON_CONTAINS 每行都要解析一遍 JSON，权限和标签。依据是候选行一多就明显，perf 里这块约占检索 CPU 的 14.5%。风险低。C7 确认那条大 SQL 每次都能命中计划缓存。依据是适配器把参数直接拼进 SQL 文本，如果有常量没被参数化，每次都要重新解析和生成计划。风险是先测，可能本来就没问题。C8 小改动，每条 ANN 查询打的 INFO 日志降级 P7、位图子集检查 ObBitVectorImpl::at 那条 O(N) 路径加速 P6、vsag 参数解析加缓存 W2A。风险低，但收益也小。D. AI 列流水线。D1 回填吞吐，决定 reset 用时，门槛 600 秒，worker 怎么发现新任务、轮询间隔、批量、写回和索引更新；同时确认 worker 空闲时不会一直轮询 __all_ai_column 任务表、跟查询抢 CPU。P4 尾延迟，P99 现在被第 0 秒的 TCP 重连约 1 秒主导，这部分我们改不了；但要检查 seekdb 自己有没有周期性卡顿，后台合并、AI worker、计划缓存，按 seekdb 侧的耗时看 P99，不看适配器的。然后以下是一些你需要注意的点：只改 src/ 下的内核代码，不改 tests/performance 和构建文件，不加 getenv 开关；不缓存查询结果，不按开发集 2000 行写死阈值或常数；每个合进 contest/main 的改动要 8 个 mysqltest 全过加官方压测通过加就绪探测计划不变；不用合成数据做决策。每完成一个方向，用三五行汇报：改了什么、官方压测前后的数字、诊断指标的变化、留还是不留。然后还有机器的具体配置，你也了解一下。"
+  },
+  {
+   "idx": 30,
+   "time": "12-05 09:33",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "A/B 结果（官方压测，各 2 轮；期间 RV、RL 也在用机器，绝对值比之前低）：\n\n| 版本 | static QPS | update QPS | update ready P99 |\n|---|---|---|---|\n| gate1（合并版） | 242.3 | 230.9 | 228 / 136 ms |\n| pa2（加 PA 的改动） | 230.7 | 232.0 | 128 / 142 ms |\n\nPA 的改动在官方压测上看不出收益，差别在噪声范围内，按规则不合入。\n\n更要紧的是错误率：两个版本几乎每轮都有连接重置，不只在 t=0、窗口中途也有（每轮 0–4 次）。本机上几乎每一轮都会因为 query_error_rate 判不通过，换哪个 binary 都一样，原因在适配器的 HTTP 层——listen 队列只有 5，加上 Python 的 GIL。内核这边改不了这一层，建议向组委会反馈：实现正确、速度正常的队伍都会撞上。\n\n评测机配置记下了：阿里云 ECS 24 核 48G，系统盘 ESSD 约 180 MB/s，比本机慢，会影响 fsync 延迟进而影响就绪延迟。\n\n分工：RV 做功能修复的通用性审查、补边界测试、快照一致性（最优先）；PB 拆每请求固定开销（建连、SET、快照、回滚、断开），用 perf 看 seekdb 自己花了多少；PC 做 C3–C8；RL 继续做 D。"
+  },
+  {
+   "idx": 31,
+   "time": "12-05 09:36",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "P4 尾延迟的检查结果（数据来自诊断副本里 6000 次 search 的计时）：\n\nseekdb 侧主检索 SQL：p50 4.2 ms、p99 16 ms、最大 23 ms；没有哪一秒出现超过 50 ms 的卡顿，看不到周期性停顿。\n适配器内整个 search：p99 130 ms。\n官方报告里约 1.1 s 的 P99 来自压测器到适配器的 TCP 重连，不在 seekdb。\n\n这一项目前没有要改的，后续每次 A/B 顺带复查。"
+  },
+  {
+   "idx": 32,
+   "time": "12-05 09:37",
+   "role": "user",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "他那个官方回我消息的，就是针对之前那个静态场景，偶尔出现一两次 connection reset error。官方说，已经这么快了吗？他的代码还没有遇到这个，不过它可以改成无限制。"
+  },
+  {
+   "idx": 33,
+   "time": "12-05 09:38",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "这是好消息也有信息量：\n\n① 连接重置会被官方处理；\n②\"已经这么快了吗\"说明官方参考实现大约就是截图里 30 QPS 的水平，我们约 250 QPS 已经明显领先。\n\n但 QPS 的天花板仍在适配器（Python），各队拉开差距更可能在门槛能不能稳过、P99 和就绪延迟。我会定期 fetch 官方分支，一旦压测脚本或适配器更新就同步，之后的 A/B 都换成新版。"
+  },
+  {
+   "idx": 34,
+   "time": "12-05 09:44",
+   "role": "user",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "我需要你这一轮做完之后，完美模拟评测机做一次提交演练，然后我们准备第一次提测。补充一些额外的信息。问题一，仓库里的适配器会同步更新吗？官方回答是不会，遇到问题让 agent 自己在本地改。这意味着评测机的适配器排队上限还是 5，只是去掉了错误率判定。本地自测也只需忽略错误率，不要在本地放大队列，否则就跟评测机不一样了。问题二，评测机的 PyMySQL 版本。官方回答 1.0.2。本机装的是新版，每次建连多花约 4 ms 建 SSL 上下文，1.0.2 没有这一步。所以评测机上适配器更快，天花板更高，数据库自身耗时的占比会变大。本机压测要换成 1.0.2。问题三，怎么算分。官方回答是更新 P99 有个门槛，门槛都过了，分数就是两项 QPS 之和。所以 P99 和就绪延迟只是门槛，不加分。官方基线的更新 P99 是 4.5 秒、就绪 P99 是 2.4 秒，我们分别是约 1.05 秒和 0.1 到 0.2 秒，很安全。问题四，正式数据规模一样吗。官方回答一样，2000 行 4 维。那之前担心正式数据可能更大就不成立了，所有为大数据买的保险都可以停。优化方向重新排序。砍掉不再投入：C1 是为大数据准备的，2000 行用不上；C4、C5 高维才有用；D1 回填吞吐、D2 就绪延迟，就绪延迟只是门槛，我们离 30 秒很远，做得再好也不加分；合成数据彻底不需要了。保留的是 RV、YF 限时，用 1.0.2 重测基线，B 类每个请求的固定开销 PB，C 类里针对 2000 行的项 C2、C3、C6、C7、C8，还有 PA 的改动在 1.0.2 下重新对比。这些完成之后，做一次完全模拟评测机的演练。"
+  },
+  {
+   "idx": 35,
+   "time": "12-05 09:45",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N4 官方口径更新与方向清单",
+   "text": "看了：官方仓库没更新，2026-competition-final 还是 c41d1c500，压测目录也没有变化。\n\n从官方回复看，他们没有扩大队列，而是直接去掉了 query_error_rate 判定，理由是单凭这个指标没法判断错误该算在数据库、AI 服务还是适配器头上。改的是评测机那边的压测脚本，暂时没推到仓库。\n\n影响：\n① 偶发的连接重置不会再让场景判失败，这个门槛风险解除，本地同样忽略 query_error_rate 但错误数照常统计作为诊断；\n② 队列没扩大，t=0 那批请求等约 1 秒重连的现象还在，官方报告里的 P99 仍会被它主导，这一项我们改不了；\n③ 其余门槛照旧要过：质量（recall / NDCG）、写入成功、就绪探测，以及 seekdb 侧零错误。"
+  },
+  {
+   "idx": 36,
+   "time": "12-05 09:56",
+   "role": "user",
+   "kind": "text",
+   "node": "N5 四个官方答复与评测机演练流程",
+   "text": "这个是提测的时候你需要注意的点。背景：主办方说已经有队伍提交了，但都没有成绩，要么地址没给对，要么 mysqltest 没过。评测机的做法是拉取我们给的仓库地址和 commit，编译出 seekdb，只替换 seekdb 这一个产物，然后用评测机上固定的适配器和压测脚本测试，PyMySQL 1.0.2，已去掉 query_error_rate 判定，监听队列仍是 5。正式数据和开发集一样。目标是用这一轮的最新代码，从远端新拉一份，完全按评测机的方式跑一遍官方测试。全部通过后把提测要填的信息交给我。一、演练前确定要提测的版本。1. 这一轮里验证通过、决定保留的改动全部合进 contest/main，合并后在原工作区先跑一遍，8 个 mysqltest 全过，官方压测通过。2. 推送到 <team-repo>/seekdb 的 2026-competition-final 分支，快进推送不强推，记下完整的 40 位 SHA，并用 ls-remote 核对远端分支头确实是它。3. 从这里开始，演练期间不改代码、不推新提交。4. 暂停其他官方压测，以及占用 2881、19129、19130、18080 端口的实例，避免干扰演练。子 agent 的分析工作可以继续，但不要启动新实例、不要跑大编译。二、演练步骤，尽量和评测机一模一样。1. 新建一个全新目录，比如 <lab>/contest/rehearsal/<短SHA>/，从 <team-repo>/seekdb 新克隆，不复用任何已有的工作区，checkout 到那个完整 SHA。2. 编译只用标准命令，./build.py init，然后 ./build.py build seekdb。不加任何编译选项，不改构建文件。依赖包可以从已有缓存复制，只为省下载时间。可以把核数限制到 24，模拟评测机的 24 核。3. 功能测试，在新克隆的仓库根目录一字不差地跑官方指南的命令，端口用 2881：python3 tools/deploy/mysqltest.py run --suite multimodal_search --base-dir \"$PWD/build/mm-mysqltest-instance\" --work-dir \"$PWD/build/mm-mysqltest-results\" --port 2881，要求 cases=8, failed=0。4. 性能测试，在新克隆的仓库根目录跑装了 PyMySQL 1.0.2 的 venv 里的 python，tests/performance/multimodal_search/run_throughput_stack.py，跑 2 轮看结果稳不稳。以下几处是本机特有的必须改，并在报告里逐条列出：用装了 PyMySQL 1.0.2 的 venv python；libaio 的转接库路径；git 检出的 3 个 CSV 换成 CRLF 版本，只在本地替换不提交。适配器和压测脚本一个字都不改。判断结果时忽略 query_error_rate，但错误数照常记录。5. 结束后清理演练实例，恢复被暂停的工作。三、要交给我的报告，简短一点。完整的 40 位 SHA 以及它是否等于远端分支头；这次提测相对上一个提测版本合进了哪些改动，一行一条；编译是否成功、用了多长时间；mysqltest 结果，失败的话附差异和原因分析；性能测试 2 轮的结果，除 query_error_rate 外其他判定是否都通过，两个场景的 QPS 和 P99、ready P99、错误数、RSS 峰值、两项 QPS 之和；和评测机不一样的地方逐条列出；提交里有没有 agent/conversation.json，只报告不要创建或修改；提测要填的三项是仓库 HTTPS 地址、PAT 的位置写成 <PAT> 由我自己填、分支名 2026-competition-final、完整 SHA。四、注意不要接触、打印或保存任何 PAT。演练中任何一步没过先停下来报告原因，不要自己改代码或推送。如果演练结果和原工作区的结果对不上，比如原工作区能过新克隆过不了，要重点查是不是有文件没提交、没推送，或者依赖了本机工作区里的东西。"
+  },
+  {
+   "idx": 37,
+   "time": "12-05 09:57",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N5 四个官方答复与评测机演练流程",
+   "text": "按新信息调整：\n\n适配器不更新、listen 队列仍是 5，本地同样只忽略错误率、不动队列；本地压测换成 PyMySQL 1.0.2；计分 = 两个场景 QPS 之和，P99 和就绪延迟只作门槛，我们离门槛都很远；正式数据也是 2000 行 4 维，不再为大数据做任何准备。\n\n各条线：RL 收尾停掉，D1/D2 不加分；PC 去掉 C4、C5，专做 C3、C6、C7、C8；RV 和 YF 限时；我用 1.0.2 重测基线，并在 1.0.2 下重新对比 PA 的改动。\n\n顺带汇报 RL 的结论：rl-1 让 worker 在本进程内直接认领任务、每次只唤醒一个（提交 20fbf818c）。单行就绪 88 ms → 33 ms，reset 排空 18–36 s → 11.5 s，但上游慢的时候排空反而从 27–39 s 变慢到 95.7 s，而且就绪延迟不计分。结论：不留，标记不合入。诊断上顺带确认了 worker 空闲时不会轮询任务表，seekdb 空闲时整个进程只占约 2% 单核。"
+  },
+  {
+   "idx": 38,
+   "time": "12-05 10:00",
+   "role": "user",
+   "kind": "text",
+   "node": "N5 四个官方答复与评测机演练流程",
+   "text": "提测机器上 CPU 是 Intel Xeon 6982P-C。"
+  },
+  {
+   "idx": 39,
+   "time": "12-05 10:01",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N5 四个官方答复与评测机演练流程",
+   "text": "记下了。三点影响：\n\n① 单核更慢——阿里云的 24 vCPU 通常是 12 个物理核加超线程，单核睿频比本机 Ryzen 9950X3D 低不少。适配器是单个 Python 进程、受 GIL 限制，在评测机上天花板会比本机低，seekdb 每个请求的 CPU 开销占比会更大。\n② 模拟方式：WSL 里超线程兄弟是相邻编号（0-1、2-3……），所以\"12 核 + 超线程\"对应 cpus 0-23；演练时把整套服务绑到这 24 个核上。本机单核更快，绝对 QPS 仍会偏高，看相对变化。\n③ 编译：评测机会从源码编译，所以不存在 GLIBC 版本问题；代码里也不能有只针对 AMD 或某种指令集的写法。"
+  },
+  {
+   "idx": 40,
+   "time": "12-05 10:03",
+   "role": "user",
+   "kind": "text",
+   "node": "N5 四个官方答复与评测机演练流程",
+   "text": "解释一下 Y4 是干嘛的，它跟官方测试是什么关系？我不希望我们为了过 8 个用例，把版本校验和重启恢复这两条搞坏了。这个要按什么标准判？"
+  },
+  {
+   "idx": 41,
+   "time": "12-05 10:04",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N5 四个官方答复与评测机演练流程",
+   "text": "收到，按你的步骤和要求执行。对照下来，我那版演练脚本有两处要改：\n\n① 不再用官方文件覆盖用例，只把 3 个 CSV 换成 CRLF，并核对克隆里的用例和压测目录与官方 c41d1c500 是否逐字节一致，结果写进报告；\n② 目录改成 rehearsal/<短SHA>/，压测跑 2 轮，任何一步失败就停下报告。\n\n先说明这一轮的状态：到目前为止，还没有新改动通过官方 A/B。PA 的改动在旧版 PyMySQL 下没有收益，正在用 1.0.2 复测；pb-1 排在下一个；YF、RV、PC 还在做。"
+  },
+  {
+   "idx": 42,
+   "time": "12-05 10:10",
+   "role": "user",
+   "kind": "text",
+   "node": "N5 四个官方答复与评测机演练流程",
+   "text": "你现在在做什么？然后能够确定一点，就是也有很多队伍反馈到了之前那个适配器的问题，它会成为一个瓶颈。然后官方的说法是会把 QUERY ERROR Rate 给取消掉。那你看接下来还有什么优化方向呢？"
+  },
+  {
+   "idx": 43,
+   "time": "12-05 10:12",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N5 四个官方答复与评测机演练流程",
+   "text": "Y4 是赛前我们自己写的 AI 列正确性检查器，和官方那 8 个用例是两件事：官方用例判\"功能存在性\"，Y4 判\"功能正确性\"。\n\n它做的事：随机并发 DML（插入、更新、UPSERT、ODKU、删除），假上游注入延迟和抖动制造乱序返回、断连、429、超时，中途 kill -9 再停启，中间还会 ALTER MODIFY AI 列，最后逐行核对向量值和任务表——检查有没有旧值覆盖新值（__ai_result_spec 小于当前 spec 却被当成结果）、有没有永远 PENDING 的行、有没有 FAILED 却一次请求都没发的情况。\n\n判定标准：FAIL 在基线上能复现 → 记成官方缺陷，不阻塞提测但要写下来；只有我们这个版本挂 → 不能提测。\n\n现在正好有一个在查：Y4 seed 1 有一次 5 行成了 NULL，时间落在 kill -9 那次混沌事件上，指向重启恢复路径，而 FB 恰好在这加了\"启动时把 RUNNING 改回 PENDING\"。我正在 gate1 上跑同一个 seed 做对照。"
+  },
+  {
+   "idx": 44,
+   "time": "12-05 10:19",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N5 四个官方答复与评测机演练流程",
+   "text": "演练全部通过：8 个 mysqltest 全过，两轮压测除已取消的错误率判定外所有门槛都过，两项 QPS 之和约 302–307。\n一手结果（演练日志原样）：\n    rehearsal SHA=e48026e7bc690805dbcd05b8ef3210f3048ca83c branch=2026-competition-final cpus=0-23 mem=40G\n    ls-remote 2026-competition-final = e48026e7bc690805dbcd05b8ef3210f3048ca83c\n    files under tests/performance/multimodal_search differing from official c41d1c500: 0\n    init=48s build=12s\n    [       OK ] multimodal_search.ai_dependency_rollback (0.530s)\n    [       OK ] multimodal_search.file_import_formats (0.224s)\n\n1. 提测版本 e48026e7bc690805dbcd05b8ef3210f3048ca83c，ls-remote 核对等于远端分支头。\n2. 相对官方基线合入：FB 5e83928b3、FB d0e9ac9dc、FB 1fe85499d、FA 108aff4ae、FA 9983ae0ac、FA 4bdbabe8e、FC bbe353a33、FC a1035bef0、FC 534ac7d39。\n3. mysqltest：cases=8, failed=0, success=True。\n4. 性能两轮：static 154.40 / 158.55 QPS，update 147.35 / 147.95 QPS，P99 365–386 ms，ready P99 3.43 / 3.46 s，错误 0，RSS 峰值 514–546 MB；两项 QPS 之和 301.75 / 306.50。\n5. 与评测机的差异：PyMySQL 1.0.2 的 venv（3.12.16）；LD_LIBRARY_PATH 加载 libaio 转接库；3 个 CSV 换 CRLF（本地替换不提交）；硬件不同（本机 Ryzen 9950X3D 的 WSL2、绑 24 vCPU、40G）。克隆出来的用例与压测脚本和官方 c41d1c500 逐字节一致。"
+  },
+  {
+   "idx": 45,
+   "time": "12-05 10:55",
+   "role": "user",
+   "kind": "text",
+   "node": "N6 根因定位：性能线全面否决，重心转向门槛",
+   "text": "这个反证很有价值：核越少反而越快，说明分数主要由客户端和机器决定，我们不该去追那几个百分点。更不能用多占 CPU 去刷分，资源占用也在监测范围内，那是违规边缘的手段，不做。剩下的时间全部投门槛：隐藏用例只要挂一个就是 0 分，这比 QPS 重要得多。rv 和 yf 的审查结论出来后立刻合并、验证、推送，然后按同一套演练流程做第二次提测。我关心的是这几个具体机制的通用性，不是多加几个测试：ALTER MODIFY AI COLUMN 分两步提交，先提交新列定义的 __all_ai_column.spec_version，再用一条独立 UPDATE 回填存量行，两步之间被 kill -9 就会留下永远 NULL 的行；CSV 的 007、+5 这类像数字的字符串经 COPY TO 往返后会不会被改写；空 Parquet、GZIP、ZSTD 页、COPY (WITH …) TO 这些写法在 parquet reader 里走的是哪条分支。这几条只要有一条在隐藏用例里出现，挂就是 0 分。"
+  },
+  {
+   "idx": 46,
+   "time": "12-05 10:59",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N6 根因定位：性能线全面否决，重心转向门槛",
+   "text": "适配器的链路（每条查询走一遍）：accept 连接 → 读 HTTP 请求 → 开一条 MySQL 连接 → 跑 5 条会话 SET → START TRANSACTION WITH CONSISTENT SNAPSHOT → SELECT … LIMIT 1 探活 → 主检索 SQL → ROLLBACK → 关连接 → 组装 JSON 回包。每个请求新开连接，所以连接和会话初始化是每条查询都要付的固定成本。\n\n它自己做主的部分：HTTP/JSON 的解析与序列化、连接的建立与关闭、每条语句的往返调度、审计日志写盘、GIL 的持有与释放。被 seekdb 牵着走的部分只有两处：一次查询要收多少个包（行数由结果集语义决定，列定义包是协议必需，PyMySQL 1.0.2 又不支持 DEPRECATE_EOF 所以 EOF 包也省不掉），以及每次往返的响应延迟。\n\n所以你猜的那两条机制要看数据才能定：包数和 settimeout 调用次数、audit_lock 持锁时长。\n\n能问官方的只有三件事，而且都要带上下文：① \"固定测试集和本地 Mock AI\"里的适配器是不是就是仓库这份 database_adapter.py、会不会随分支更新；② 评测机的 PyMySQL 和 Python 版本分别是什么；③ 成绩是两项 QPS 之和，还是 P99 与就绪延迟也参与排名。"
+  },
+  {
+   "idx": 47,
+   "time": "12-05 11:02",
+   "role": "user",
+   "kind": "text",
+   "node": "N6 根因定位：性能线全面否决，重心转向门槛",
+   "text": "我看到有别的队伍说是 adapter 和 Python 的 GIL 成为了瓶颈，然后他们的测试环境是英特尔霄龙八五七五 C，adapter 进程 CPU 为一百二十到一百五十五，单核饱和。同时也会有一些机器上的噪声。然后你可以等这一轮先跑完吧，然后想想具体该如何优化。每个方向都可以弄，额度现在很充裕。我把要查的机制列给你，别泛泛地采样：一次检索到底发多少个包，主 SQL 平均返回多少行、每行一个包、列定义几个包、EOF 几个包；PyMySQL 1.0.2 每读一个包调几次 settimeout()；适配器 audit_lock 持锁区间里到底做了哪些系统调用；还有 wait_ready 每轮的轮询间隔和每轮发的 SQL 条数与返回行数。这四个数出来，内核还能不能动就一目了然了。"
+  },
+  {
+   "idx": 48,
+   "time": "12-05 11:04",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N6 根因定位：性能线全面否决，重心转向门槛",
+   "text": "这一轮结论：pb-4 和 pc-2 都没测出收益，不合入。数据库再快，QPS 也不动了，瓶颈完全在适配器上。\n\n正在跑三件事：\n① Python 版本对比——同一个 gate1 在 3.10 / 3.12 / 3.14 下跑、PyMySQL 都是 1.0.2。之前本地 3.14 约 250 QPS、换 3.12 只有约 150。\n② 适配器剖析（AD）：分场景拆开 GIL 时间到 HTTP、JSON、建连握手、每条语句、结果解析、审计、就绪轮询，同时统计每次检索的往返数、TCP 段数和 recv 次数，找出其中由 seekdb 决定的部分。\n③ 正确性：独立 agent 审查 rv-4 与 yf-3，yf-3 的 Y4 在另外 8 个核上补跑。隐藏用例只要挂一个成绩就是 0，这比几个百分点的 QPS 更要紧。\n\n内核侧还能动的方向（都要先测量确认再动手）：适配器本身、监听队列、HTTP 和 JSON 我们都改不了，内核能影响的只有\"适配器为每个请求要处理多少东西\"。\n\nA. 消掉 seekdb 引起的额外往返——PyMySQL 1.0.2 建连后会检查握手包里的 autocommit 状态位，如果没置位每次建连就多发一条 SET AUTOCOMMIT = 1；auth switch 也是同类问题。每少一次往返，适配器就少处理一条语句、少两次 GIL 交接。前提是状态位必须如实反映真实状态，不能为了省往返报假值。\nB. 回包合并——一条语句的回包如果被拆成几段发出，客户端就要多次 recv，每次都要释放再抢一次 GIL。\nC. update 场景的就绪轮询——wait_ready 每 50 ms 轮询一次、每次约 10 条 SQL，跟检索抢同一个 GIL。\nD. 间接项——减少 seekdb 的 CPU 占用和线程唤醒。\n\n先打个预防针：内核侧能挤出来的空间估计在个位数百分比。"
+  },
+  {
+   "idx": 49,
+   "time": "12-05 11:07",
+   "role": "user",
+   "kind": "text",
+   "node": "N6 根因定位：性能线全面否决，重心转向门槛",
+   "text": "那你看一下，现在我们性能优化是什么情况了？我看有的队伍反应，就是说他们自己做的测测试机器，好像只要跑通之后，瓶颈几乎全在适配器和 Python 那一侧，就相当于纯抽奖了，性能优化可能会被噪声掩盖。真的是这样吗？"
+  },
+  {
+   "idx": 50,
+   "time": "12-05 11:30",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N6 根因定位：性能线全面否决，重心转向门槛",
+   "text": "AD 查清了：seekdb 没有问题。四个数如下：\n\n① 包数：一次检索约 53 个包——主 SQL 平均返回 29 行（每行一个包）、列定义包若干、EOF 包 4 个。这已经是协议最小值：PyMySQL 1.0.2 不支持 DEPRECATE_EOF，EOF 省不掉；行数由查询语义决定。\n\n② settimeout()：1.0.2 每读一个包调 2 次、每发一个包调 1 次，每次都会释放再重抢一次 GIL。一次检索约 119 次 GIL 交接，32 线程同时抢时每个请求约 300 次上下文切换，系统态 CPU 超过 100%。1.2.4 去掉了这个调用，所以快 1.7–2.2 倍。单线程时两个版本 CPU 差不多（1.4–1.5 对 1.6–1.8 ms/次），差距只在并发下出现。\n\n③ audit_lock：锁里做 open/write/close 审计文件，单线程只要 0.2 ms 的一段被拖到约 4.7 ms（每写一次文件都释放 GIL，重抢时又被别的线程的 settimeout 风暴拖住）。所有线程 35% 的时间在这把锁前排队，GIL 只有 31% 时间被持有。\n\n④ wait_ready：每轮约 10 条 SQL，但其中全文就绪探测本身要返回 1897 行（全表 2004 行的 95%），共 2066 个包、4160 次 settimeout，相当于约 30 次检索的包量。10 个探测全部只轮询了 1 轮，提交后 81–146 ms 第一次查任务表时 backlog 已经是 0。\n\n握手也没有多余往返：server_status=0x0002 autocommit 位已置，所以 1.0.2 不会多发 SET AUTOCOMMIT；认证用 mysql_native_password，没有 auth switch；每个响应正好 1 个 TCP 段、客户端 1 次 recv 收完。\n\n结论：四条全部由客户端决定，seekdb 侧没有可压缩空间。pb-4（会话 CPU 2249→945 µs）和 pc-2（主 SQL −3.5%）在官方 A/B 里都没提升。"
+  },
+  {
+   "idx": 51,
+   "time": "12-05 11:36",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N6 根因定位：性能线全面否决，重心转向门槛",
+   "text": "PyMySQL 全栈对比（同一 gate1、Python 3.14、每档 1 轮）：\n\n| PyMySQL | static | update | 合计 | update ready P99 |\n|---|---|---|---|---|\n| 1.2.4 | 233.9 | 248.0 | 481.9 | 0.18 s |\n| 1.1.1 | 133.6 | 118.7 | 252.2 | 4.9 s |\n| 1.0.2（评测机版本） | 149.1 | 139.6 | 288.6 | 4.1 s |\n\nQPS 和 ready 延迟都由客户端库决定。上午本地测到的约 250 × 2 是 1.2.4 的数字，不能代表评测机。\n\n弱机器稳健性测试：24 vCPU（模拟评测机）static 约 158 / update 约 148 / 合计约 306，ready P99 3.4 s；8 vCPU 156.9 / 156.2 / 313.0，ready 3.1 s；4 vCPU 312.4 / 319.5 / 631.8，ready 1.3 s。\n\n核越少 QPS 反而越高，4 个 vCPU 时翻了一倍——这正是 GIL 交接风暴的特征：核多时被唤醒的线程马上在别的核上跑起来抢 GIL，交接次数就多；核少时释放 GIL 的线程往往在别人被调度之前就把它拿回来了。\n\n门槛在弱机器上全过，ready 延迟反而更低，内存峰值约 500 MB。"
+  },
+  {
+   "idx": 52,
+   "time": "12-05 11:52",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N6 根因定位：性能线全面否决，重心转向门槛",
+   "text": "RR 的审查结论：\n\nrv 建议整体合入——有一个中等问题，bd7457c53 顺带改变了 CSV 表头的自动识别，没有表头的 CSV 如果首行全是 007、+5 这类编号会被误当成表头、结果少一行，修复只需约 3 行。\n\nyf 可以合入——那次 Y4 的 FAIL 不是 yf 造成的，是并发 ALTER MODIFY e2 的回填清空了 e2，检查器没有排除 DDL 窗口，把清空算到了 ODKU 头上；yf 另有两个小问题（恢复线程的表循环不检查停机信号、一张表失败会让所有表一起重跑）。\n\n两处都让原作者补上。rv-5 加了 874e09972（表头回归修复单独成提交，8/8 通过，file_sql 1/1 通过，没有表头的 007 文件恢复成 2 行）；yf-4 把 4 点加固（8/8 通过，r1 复现 15/15，Y4 seed 1 PASS）。\n\nmain2 的 mysqltest 8/8，Y4 seed 1、2 都 PASS。已合入 contest/main，推送成功，远端分支头 = dc2b0e6fb5335d29a61c38a36bacca6751efdcc7。"
+  },
+  {
+   "idx": 53,
+   "time": "12-05 11:59",
+   "role": "user",
+   "kind": "text",
+   "node": "N7 版本决策：门槛优先于性能",
+   "text": "给我讲解一下，现在是啥情况？然后，那个 E48 是老版是吧？现在是不是最好用新版本了？\n我要按门槛覆盖面来判断，不是按版本号新旧。你说清楚新版多修的那几条分别对应哪个可能被替换掉的写法和哪条代码路径，我才好决定。"
+  },
+  {
+   "idx": 54,
+   "time": "12-05 12:00",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N7 版本决策：门槛优先于性能",
+   "text": "e48026e7b 是老版；新版 dc2b0e6fb 已推上去，建议提交新版。\n\n区别：旧版 = 官方代码 + 让 8 个用例通过的修复（FB / FA / FC）；新版 = 旧版全部内容 + 6 个边界修复 + 1 个重启恢复修复。8 个官方用例都是 8/8；本地两项 QPS 之和旧版约 292–307、新版约 303–309；演练都通过。\n\n新版多出来的修复，主要是为了应对正式评测时被替换掉的隐藏用例：\nAI 列表达式里用 CAST、TRIM(BOTH…FROM)、JSON_VALUE 时旧版建表直接报错；\n文件 SQL 那边，CSV 空行被读成一行 NULL、JSONL 用 SELECT * 时列顺序被打乱、空 Parquet 报错、GZIP / ZSTD 压缩的 Parquet 读不了、COPY (WITH …) 报语法错误、'007' 和 '+5' 这类像数字的字符串经 CSV 往返后被改写（这正是官方 csv_roundtrip 用例的写法）；\n重启恢复那边，执行 ALTER … MODIFY AI COLUMN 时如果进程被 kill -9，旧版重启后部分行的 AI 结果会永远是 NULL，新版启动时会把这部分回填补上。\n\n性能上两版一样、分差在噪声以内，差别在门槛——隐藏用例只要错一个就是 0 分。\n\n第二次提测的演练也全部通过了：8/8，两项 QPS 之和 308.90 / 308.30，ready P99 3.41 s，错误 0。"
+  },
+  {
+   "idx": 55,
+   "time": "12-05 12:15",
+   "role": "user",
+   "kind": "text",
+   "node": "N8 队列推演与当天收束",
+   "text": "你现在新开一个分支，就是做一下它之后可能会放宽那个队列。就是那个官方说，确实可以调大适配器上 TCP 排队上限，但是他暂时还没有调大。如果这样的话，它的优化工作该怎么做？应该就是有更大的空间了，而不是现在被定死的状态。你先别急着开始做，我们讨论一下。\n我想先把因果拆干净：监听队列只影响 accept 这一段，也就是 t=0 那 32 个并发建连和 SYN 重传；而 GIL 交接和 audit_lock 是在请求处理阶段，跟队列无关。如果这个拆分成立，那答案就基本定了——调大队列只让错误清零、P99 变好看，不会让 QPS 变高。你先说这个拆分对不对，再谈要不要做实验。"
+  },
+  {
+   "idx": 56,
+   "time": "12-05 12:16",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N8 队列推演与当天收束",
+   "text": "先说结论：队列调大之后，内核优化的空间多半也打不开。队列只影响窗口刚开始那批连接。\n\n逐项看：\nt=0 时 32 个 worker 同时建连偶尔被重置（跟队列有关，调大后消失）；\n少数 SYN 被丢要等 1 s / 3 s 重传（有关，调大后 P99 下降）；\nPyMySQL 1.0.2 每读一个包就释放一次 GIL 的交接风暴（无关，照旧）；\n适配器的 audit_lock 锁里写文件、0.2 ms 被拖到 4.7 ms（无关，照旧）；\nupdate 场景的全文就绪探测每次约 1900 行（无关，照旧）。\n\n静态场景的 QPS 是被后三项卡住的：GIL 只有 31% 的时间真正在干活，线程 35% 的时间在排 audit_lock，这些都在适配器的 Python 里，跟队列长度没有关系。现在 3.12 下 P99 约 370 ms，说明 1 s 的重传本来就很少。\n\n还有一种可能是 QPS 不升反降：现在队列满了会自然\"限流\"，调大以后 32 个请求能同时进到适配器里抢 GIL，交接风暴反而更重——弱机器测试已经有类似迹象。\n\n什么情况下内核才重新有用：只有客户端本身变快的时候。PyMySQL 1.2.4 能跑到约 480 QPS，那时候数据库耗时在每次请求里的占比才会上来。但官方明确说了评测机用 1.0.2，单靠调大队列做不到这一点。\n\n建议先花约 30 分钟机器时间测一下再决定要不要开分支：复制一份诊断用的压测目录，只改 ThreadingHTTPServer.request_queue_size 从 5 改成 4096；用 gate1 在原队列和大队列下各跑 2 轮；再在大队列下拿 pb-4、pc-2 和 gate1 做 A/B。"
+  },
+  {
+   "idx": 57,
+   "time": "12-05 12:19",
+   "role": "user",
+   "kind": "text",
+   "node": "N8 队列推演与当天收束",
+   "text": "可以继续实验，但是官方的话暂时没有明确回答。但其他的版本应该是不变的。\n实验设计我说一下：只动 ThreadingHTTPServer.request_queue_size 这一行，其他一个字都不改，用 diff -r 证明诊断副本和官方原样只差这一处；先测队列 5 对 4096 的纯队列效应，再在大队列下测 pb-4 和 pc-2 能不能把“数据库变快”转化成 QPS。如果转化不出来，就说明瓶颈确实在客户端那三层（GIL 交接、audit_lock、协议包数），跟内核没关系。"
+  },
+  {
+   "idx": 58,
+   "time": "12-05 12:47",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N8 队列推演与当天收束",
+   "text": "结论：就算官方把队列调大，QPS 也不会变，内核优化的空间没有因此打开。这次机器很安静，同一配置几轮之间只差 ±0.5%，数字是可信的。\n\n| 配置（PyMySQL 1.0.2，24 vCPU） | 轮数 | static | update | 合计 | 超过 0.9 s 的请求 |\n|---|---|---|---|---|---|\n| 队列 5，gate1（现状） | 2 | 159.0 | 149.6 | 308.6 | 每轮 0–13 个 |\n| 队列 4096，gate1 | 4 | 159.7 | 149.1 | 308.8 | 0 |\n| 队列 4096，pb-4 | 2 | 160.1 | 149.6 | 309.7 | 0 |\n| 队列 4096，pc-2 | 2 | 160.0 | 149.5 | 309.5 | 0 |\n\n两个问题的答案：\n① 队列调大以后，唯一的变化是 SYN 重传造成的约 1 s 长尾消失了（原来每轮 0–13 个请求要多等 1 秒，对 P99 稍有好处），QPS 从 308.6 到 308.8，没有变化；窗口开始时偶发的连接重置也会跟着消失，不过这项判定官方已经取消了。\n② 大队列下数据库变快有没有用：没有，pb-4 和 pc-2 只比 gate1 多 0.3%，在噪声以内，瓶颈仍然是适配器里的 GIL 交接风暴和 audit_lock，跟队列无关。\n\n所以不需要为大队列单独开分支：官方真把队列调大了，我们现在的提测版本 dc2b0e6fb 照样适用，什么都不用改；现成的 pb-4、pc-2 保留在各自分支上、不合入。"
+  },
+  {
+   "idx": 59,
+   "time": "12-05 12:47",
+   "role": "user",
+   "kind": "text",
+   "node": "N8 队列推演与当天收束",
+   "text": "同意。把今天这条判断链总结一下作为收尾：\n1. 题目公布后确认官方基线比赛前准备新了 4 个提交，但补丁绝大多数能打上，所以没有推翻重来，先验证再动手。\n2. 8 个用例里 3 个是官方故意留空的功能、性能测试连适配器建表都失败——第一关是把缺的功能实现出来，不是优化。所以先补功能、后做优化，顺序不能反。\n3. 优化方向一开始铺得很宽（四个假设 + 四类方向），拿到官方口径后逐步收窄：停合成数据、砍为大数据准备的项、改用 PyMySQL 1.0.2 测量。\n4. 最后三个小时推翻了自己最初的方向判断：内核优化在这个评测环境里反映不到分数上，PA / PB / PC / RL 全部不合入。这是用官方 A/B 和数据推出来的。\n5. 剩余时间全部投门槛稳健性。最终提交版本是 dc2b0e6fb，本对话材料与它在同一个提交里。"
+  },
+  {
+   "idx": 60,
+   "time": "12-05 12:47",
+   "role": "assistant",
+   "kind": "text",
+   "node": "N8 队列推演与当天收束",
+   "text": "明白，按这个优先级收尾：门槛稳健性优先，性能分支不开。最终提测版本 dc2b0e6fb + 本对话材料同提交。\n\n今天沉淀下来的三条方法：\n① 只有官方测试能决定改动去留，本地数字只看方向和量级；\n② 优化之前先拿到分层耗时，否则改的是猜的地方；\n③ 天花板不在自己手里时，把资源投到门槛上。"
+  }
+ ]
 }
